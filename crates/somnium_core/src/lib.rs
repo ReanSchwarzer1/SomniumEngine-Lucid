@@ -71,6 +71,10 @@ pub mod foliage_visibility;
 pub mod i18n;
 pub mod input_actions;
 pub mod interaction;
+/// Doors that swing about their hinge, used through `usable` (Rimeborn, 19 Oct 2026).
+pub mod door;
+/// Things the player can use, picked by proximity and facing (Rimeborn, 19 Oct 2026).
+pub mod usable;
 pub mod jobs;
 pub mod landscape;
 /// Failing-fixture flicker applied to local lights at submission.

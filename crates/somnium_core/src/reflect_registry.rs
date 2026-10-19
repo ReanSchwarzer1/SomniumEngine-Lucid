@@ -643,6 +643,8 @@ fn mesh_kind_schema() -> ComponentSchema {
 pub fn component_registry() -> TypeRegistry {
     let mut registry = TypeRegistry::new();
     crate::interaction::register_schema(&mut registry);
+    crate::usable::register(&mut registry);
+    crate::door::register(&mut registry);
     crate::work::register(&mut registry);
     crate::staged_mirror::register(&mut registry);
     registry.register(audio_emitter_schema());
@@ -1558,7 +1560,7 @@ mod tests {
     #[test]
     fn every_built_in_schema_registers_without_a_clash() {
         let registry = component_registry();
-        assert_eq!(registry.len(), 51);
+        assert_eq!(registry.len(), 53);
         let names: Vec<_> = registry.iter().map(|s| s.stable_id.as_str()).collect();
         assert_eq!(
             names,
@@ -1575,6 +1577,7 @@ mod tests {
                 "somnium.Cutaway",
                 "somnium.CutawayViewer",
                 "somnium.Decal",
+                "somnium.Door",
                 "somnium.EditorFlags",
                 "somnium.Foliage",
                 "somnium.ImportedMesh",
@@ -1608,6 +1611,7 @@ mod tests {
                 "somnium.TimeOfDay",
                 "somnium.Transform",
                 "somnium.UiCanvas",
+                "somnium.Usable",
                 "somnium.VertexPaint",
                 "somnium.VoxelTerrain",
                 "somnium.Water",
