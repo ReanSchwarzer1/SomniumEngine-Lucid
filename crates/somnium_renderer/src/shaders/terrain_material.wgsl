@@ -1364,6 +1364,21 @@ fn terrain_generate_texel(
         blend_sum += b;
     }
     blend_sum = max(blend_sum, 0.0001);
+    // A texel metres wide (a far clipmap ring's) took one crisp height-blended layer, and bilinear sampling between
+    // such texels drew every layer edge as a staircase on the ring's grid: 8-16 m steps of pale rock against dark
+    // grass on a hill 300-600 m off (Sunscar, 7 Nov 2026). A height blend's crisp edge is detail no such texel can
+    // hold, so past 1 m it fades into the splat's own weights, which are the area's true mix, fully by 4 m.
+    let footprint = max(length(world_ddx), length(world_ddy));
+    let soften = saturate((footprint - 1.0) / 3.0);
+    if soften > 0.0 {
+        var soft_sum = 0.0;
+        for (var s = 0u; s < 4u; s = s + 1u) {
+            let plain = select(0.0, sel_w[s], sel_w[s] >= epsilon);
+            blend[s] = mix(blend[s] / blend_sum, plain, soften);
+            soft_sum += blend[s];
+        }
+        blend_sum = max(soft_sum, 0.0001);
+    }
     var albedo = vec3<f32>(0.0);
     var n_ts = vec3<f32>(0.0, 0.0, 1.0);
     var roughness = 0.0;
