@@ -325,7 +325,25 @@ fn ign(pixel: vec2<f32>, frame: f32) -> f32 {
 /// then composited, because applying it once after compositing is wrong: the
 /// scene behind a cloud is further away than the cloud is, and one fetch
 /// cannot be right for both.
-fn cloud_aerial(view_uv: vec2<f32>, distance: f32) -> vec4<f32> {
+/// The haze past the froxel volume's range (Sunscar, 7 Nov 2026). `t_range` and `inscatter_range` are the volume's
+/// transmittance and in-scatter over its whole range `range` along this ray; the air beyond is taken as like it, thinning
+/// with height: its optical depth compounds, and its in-scatter grows toward the medium's own colour
+/// (inscatter_range / (1 - t_range)), the colour every far ridge and the deck fade to. Returns the far segment's
+/// (in-scatter, transmittance) from `range` to `distance`; nothing within the range. `dir_y` is the ray's rise per metre.
+fn haze_beyond(t_range: f32, inscatter_range: vec3<f32>, range: f32, distance: f32, dir_y: f32) -> vec4<f32> {
+    if distance <= range || range <= 0.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    // Volume-lengths past the range, fewer where the ray has climbed (the haze's scale height ~1.5 km).
+    let climb = max(dir_y, 0.0) * 0.5 * (range + distance);
+    let k = (distance - range) / range * exp(-climb / 1500.0);
+    let t = clamp(t_range, 1.0e-4, 1.0);
+    let t_far = pow(t, k);
+    let gain = select((1.0 - t_far) / (1.0 - t), k, 1.0 - t < 1.0e-4);
+    return vec4<f32>(inscatter_range * gain, t_far);
+}
+
+fn cloud_aerial(view_uv: vec2<f32>, distance: f32, dir_y: f32) -> vec4<f32> {
     if cp.volumetric_range <= 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
@@ -333,7 +351,56 @@ fn cloud_aerial(view_uv: vec2<f32>, distance: f32) -> vec4<f32> {
     let sample = textureSampleLevel(
         cloud_volumetrics, lut_sampler, vec3<f32>(view_uv, w), 0.0);
     // Log-space inscatter, matching `volumetric.wgsl`'s storage.
-    return vec4<f32>(exp(sample.rgb), clamp(sample.a, 0.0, 1.0));
+    let near = vec4<f32>(exp(sample.rgb), clamp(sample.a, 0.0, 1.0));
+    // Past the volume the deck 10-60 km out took only its first kilometre's haze, and stood crisp and bright against
+    // the horizon, its far edge a ruled line (Sunscar, 7 Nov 2026): the air beyond hazes it too.
+    let far = haze_beyond(near.a, near.rgb, cp.volumetric_range, distance, dir_y);
+    return vec4<f32>(far.rgb * near.a + near.rgb, far.a * near.a);
+}
+
+/// The volume's haze colour toward infinity along this ray: what a deck past the march, or the sky under a deck that
+/// reaches the horizon, fades into. Zero when the volume is off.
+fn haze_limit(view_uv: vec2<f32>) -> vec3<f32> {
+    if cp.volumetric_range <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let sample = textureSampleLevel(cloud_volumetrics, lut_sampler, vec3<f32>(view_uv, 1.0), 0.0);
+    return exp(sample.rgb) / max(1.0 - clamp(sample.a, 0.0, 1.0), 1.0e-3);
+}
+
+/// The deck past the march (`max_distance`) along this ray, as (colour, opacity): where the slab goes on beyond it, a
+/// cloud layer of the weather map's coverage there, seen through the haze that far. Before, the march ended at 60 km
+/// and the deck with it, in a ruled line over a band of clear sky, under any overcast (Sunscar, 7 Nov 2026). `deck` is
+/// the cloud's own colour where this ray's march saw some, else the haze's.
+fn deck_beyond(ray_dir: vec3<f32>, view_uv: vec2<f32>, deck: vec3<f32>) -> vec4<f32> {
+    let reach = cp.max_distance;
+    if cp.density <= 0.0 || reach <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let bottom = cp.layer_bottom;
+    let top = cp.layer_bottom + cp.layer_thickness;
+    let y = cp.camera_pos.y;
+    var enter = 0.0;
+    var exit = 1.0e9;
+    if abs(ray_dir.y) > 1.0e-5 {
+        let t0 = (bottom - y) / ray_dir.y;
+        let t1 = (top - y) / ray_dir.y;
+        enter = max(min(t0, t1), 0.0);
+        exit = max(t0, t1);
+    } else if y < bottom || y > top {
+        return vec4<f32>(0.0);
+    }
+    let start = max(enter, reach);
+    if exit <= start {
+        return vec4<f32>(0.0);
+    }
+    // A long grazing path through a layer of this coverage is opaque where it is covered.
+    let p = cp.camera_pos + ray_dir * start;
+    let coverage = clamp(sample_weather(p.xz).r, 0.0, 1.0);
+    let path = min(exit - start, 1.0e5);
+    let alpha = coverage * clamp(path / 4000.0, 0.0, 1.0);
+    let air = cloud_aerial(view_uv, start * 1.25, ray_dir.y);
+    return vec4<f32>(deck * air.a + air.rgb, alpha);
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -504,7 +571,16 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var interval = slab_interval(cp.camera_pos, ray_dir);
     if interval.y <= interval.x {
-        textureStore(scatter_out, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        // Nothing within the march; the deck may still go on past it (a ray entering the layer beyond 60 km), where
+        // no geometry stands in front (the depth test below; far land is drawn by then).
+        let d = textureLoad(scene_depth, min(vec2<i32>((vec2<f32>(gid.xy) + 0.5) * vec2<f32>(textureDimensions(scene_depth))
+            / vec2<f32>(dims)), vec2<i32>(textureDimensions(scene_depth)) - 1), 0);
+        var out = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        if d <= 0.0 {
+            let far = deck_beyond(ray_dir, uv, haze_limit(uv));
+            out = vec4<f32>(far.rgb * far.a, 1.0 - far.a);
+        }
+        textureStore(scatter_out, vec2<i32>(gid.xy), out);
         return;
     }
 
@@ -553,13 +629,22 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Aerial perspective, at the cloud's own transmittance-weighted depth.
     let cloud_distance = cloud.depth;
-    let aerial = cloud_aerial(uv, cloud_distance);
-    scatter = scatter * aerial.a + aerial.rgb * (1.0 - transmittance);
+    let aerial = cloud_aerial(uv, cloud_distance, ray_dir.y);
+    // The cloud's own colour, before the haze, for the deck past the march.
+    let opacity = 1.0 - transmittance;
+    let deck = select(haze_limit(uv), scatter / max(opacity, 1.0e-3), opacity > 0.05);
+    scatter = scatter * aerial.a + aerial.rgb * opacity;
+    var transmittance_out = transmittance;
+    if sky_seen && transmittance > 0.01 {
+        let far = deck_beyond(ray_dir, uv, deck);
+        scatter += transmittance * far.rgb * far.a;
+        transmittance_out = transmittance * (1.0 - far.a);
+    }
 
     textureStore(
         scatter_out,
         vec2<i32>(gid.xy),
-        vec4<f32>(scatter, clamp(transmittance, 0.0, 1.0)),
+        vec4<f32>(scatter, clamp(transmittance_out, 0.0, 1.0)),
     );
 }
 

@@ -3682,7 +3682,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // the haze of one at the range, and the far view read as cut-outs (ENGINE_AUDIT E21, E52: real ridges grow
         // paler and bluer layer by layer). The rest of the ray loses its light to the air (the atmosphere's own
         // Rayleigh and Mie extinction at the eye's height) and to the height fog (its exponential, integrated
-        // exactly), and gains the sky's colour toward that horizon, the limit long air scatters toward.
+        // exactly), and gains the medium's own colour: the volume's in-scatter over its range divided by what it took
+        // out (Sunscar, 7 Nov 2026), the colour the clouds' haze tends to as well (clouds.wgsl `haze_limit`), so a far
+        // ridge and the deck over it fade into one grey under an overcast, one blue under a clear sky. The clear sky's
+        // horizon it took before was not the colour of a deck's haze.
         let beyond = dist - volumetric_range.x;
         if beyond > 0.0 {
             let dir = (hit_point - view.camera_pos) / max(dist, 1e-3);
@@ -3700,13 +3703,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 depth += vec3<f32>(start * along);
             }
             let air_t = exp(-depth);
-            let horizon = normalize(vec3<f32>(dir.x, max(dir.y, 0.02), dir.z));
-            // With clouds, mip 1: the first mip the clouds' capture is laid over (mip 0 is the bare sky the
-            // background draws under them), so the far land fades to the horizon the deck leaves, not the clear
-            // sky's blue behind it (Sunscar, 6 Nov 2026).
-            let sky_mip = select(0.0, 1.0, cloud_shadow_params.w > 0.0);
-            let sky = textureSampleLevel(env_cube, env_sampler, horizon, sky_mip).rgb;
-            result = result * air_t + sky * (vec3<f32>(1.0) - air_t);
+            let haze = exp(sample.rgb) / max(1.0 - clamp(sample.a, 0.0, 1.0), 1e-3);
+            result = result * air_t + haze * (vec3<f32>(1.0) - air_t);
             fog_transmittance *= dot(air_t, vec3<f32>(0.2126, 0.7152, 0.0722));
         }
     }
