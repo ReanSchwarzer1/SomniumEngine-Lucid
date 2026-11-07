@@ -39,6 +39,9 @@ const GENERATE_MS_PER_FRAME: f32 = 2.0;
 /// Most time one terrain's plan spends reading cells' layers ([`Ground::layer_mask`]) in a frame, nearest first; the
 /// rest are read by the next frames' plans. A tile's first plan reads a thousand cells or more.
 const LAYER_READ_MS_PER_FRAME: f32 = 2.0;
+/// Most candidates of one cell tried in one go: a denser cell is made a slice a frame (7 Nov 2026: one lawn cell,
+/// 14,000 candidates, took 20-58 ms of a frame, past the generation time it could not stop inside).
+const CANDIDATES_PER_SLICE: u64 = 2048;
 /// Most copies of parts (slots) set in batches in one frame, nearest cells first (the rest wait a frame): a tile
 /// streaming in beside the player once set 100,000+ in one frame (40 MB of slots, a 350 ms frame).
 const SLOTS_SET_PER_FRAME: i64 = 48_000;
@@ -171,6 +174,8 @@ struct TerrainCover {
     plan_partial: bool,
     /// Plans made, for the slow-frame line and the tests.
     plans: u64,
+    /// The dense cell being made a slice at a time: its key, its next candidate and its copies so far.
+    building: Option<((u16, i32, i32), u64, Vec<Cover>)>,
 }
 
 /// One generated instance: where it stands (its yaw and tilt as a painted one's) and its whole rotation.
@@ -352,14 +357,37 @@ impl GroundCover {
             if !made.is_empty() && generating.elapsed().as_secs_f32() * 1000.0 > GENERATE_MS_PER_FRAME {
                 break;
             }
-            done += 1;
             let (kind, entry, density, radius, inner) = kinds[i];
+            let key = (kind, cx, cz);
             // The plan is kept while the view walks its cell: a job the view has since left behind is not made.
             let d = cell_distance(cx, cz, camera);
-            if d > radius + CELL || inside_inner(d, inner) || cover.cells.contains_key(&(kind, cx, cz)) {
+            if d > radius + CELL || inside_inner(d, inner) || cover.cells.contains_key(&key) {
+                done += 1;
                 continue;
             }
-            made.push(((kind, cx, cz), generate(seed_key, terrain, kind, entry, density, cx, cz, area, origin)));
+            // A slice of the cell's candidates at a time: a dense cell carries on next frame where this one stopped.
+            let (from, mut copies) = match cover.building.take() {
+                Some((k, next, copies)) if k == key => (next, copies),
+                _ => (0, Vec::new()),
+            };
+            let next = generate_into(
+                &mut copies,
+                seed_key,
+                terrain,
+                kind,
+                entry,
+                density,
+                (cx, cz),
+                area,
+                origin,
+                from..from.saturating_add(CANDIDATES_PER_SLICE),
+            );
+            if let Some(next) = next {
+                cover.building = Some((key, next, copies));
+                break;
+            }
+            done += 1;
+            made.push((key, copies));
         }
         cover.plan_at += done;
         changed |= !made.is_empty();
@@ -460,6 +488,7 @@ fn cell_seed(seed_key: u64, kind: u16, cx: i32, cz: i32) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn generate(
     seed_key: u64,
     terrain: &impl Ground,
@@ -471,6 +500,26 @@ fn generate(
     area: Option<glam::Vec4>,
     origin: glam::Vec2,
 ) -> Vec<Cover> {
+    let mut out = Vec::new();
+    generate_into(&mut out, seed_key, terrain, kind, entry, density, (cx, cz), area, origin, 0..u64::MAX);
+    out
+}
+
+/// [`generate`]'s candidates in `slice` (those the cell has) onto `out`: `Some(next)` while the cell has more past it,
+/// so a dense cell can be made over several frames, each candidate as one pass makes it.
+#[allow(clippy::too_many_arguments)]
+fn generate_into(
+    out: &mut Vec<Cover>,
+    seed_key: u64,
+    terrain: &impl Ground,
+    kind: u16,
+    entry: &ProjectEntry,
+    density: f32,
+    (cx, cz): (i32, i32),
+    area: Option<glam::Vec4>,
+    origin: glam::Vec2,
+    slice: std::ops::Range<u64>,
+) -> Option<u64> {
     let b = &entry.brush;
     let [wx, wz] = terrain.world_size();
     let seed = cell_seed(seed_key, kind, cx, cz);
@@ -479,18 +528,20 @@ fn generate(
     let min_slope_cos = b.max_slope_deg.to_radians().cos();
     let least = b.min_layer_weight.max(1e-3);
     let clump = entry.ground_cover.as_ref().and_then(|g| g.clump);
-    let mut out = Vec::new();
-    // A cell with none of the kind's layer on a metre grid grows nothing: skip its candidates.
-    let present = (0..=16).any(|j| {
-        (0..=16).any(|i| {
-            let (x, z) = ((cx as f32 + i as f32 / 16.0) * CELL, (cz as f32 + j as f32 / 16.0) * CELL);
-            terrain.layer_weight(x.clamp(0.0, wx), z.clamp(0.0, wz), b.layer) >= least
-        })
-    });
-    if !present {
-        return out;
+    // A cell with none of the kind's layer on a metre grid grows nothing: skip its candidates (asked on the first slice).
+    if slice.start == 0 {
+        let present = (0..=16).any(|j| {
+            (0..=16).any(|i| {
+                let (x, z) = ((cx as f32 + i as f32 / 16.0) * CELL, (cz as f32 + j as f32 / 16.0) * CELL);
+                terrain.layer_weight(x.clamp(0.0, wx), z.clamp(0.0, wz), b.layer) >= least
+            })
+        });
+        if !present {
+            return None;
+        }
     }
-    for i in 0..count {
+    let end = slice.end.min(count);
+    for i in slice.start..end {
         let h = mix(seed ^ (i + 1).wrapping_mul(0xA24B_AED4_963E_E407));
         let (x, z) = ((cx as f32 + unit(h)) * CELL, (cz as f32 + unit(mix(h))) * CELL);
         if !(0.0..wx).contains(&x) || !(0.0..wz).contains(&z) || !area.is_none_or(|a| inside(a, x, z)) {
@@ -525,7 +576,7 @@ fn generate(
         }
         out.push(Cover { instance, rotation, rank: unit(mix(h ^ 5)) });
     }
-    out
+    (end < count).then_some(end)
 }
 
 /// How many copies of `kind` a square metre at a terrain-local point grows on average, by its rules: its density
@@ -1057,6 +1108,31 @@ mod tests {
             let d = cell_distance(cx, cz, camera);
             d <= g.radius + CELL && !inside_inner(d, g.inner)
         }), "and the cells past their reach dropped with it");
+    }
+
+    #[test]
+    fn a_dense_cell_is_made_a_slice_a_frame_and_holds_what_one_pass_makes() {
+        let mut palette = grass();
+        palette.get_mut(&132).unwrap().ground_cover.as_mut().unwrap().density = 30.0;
+        let mut cover = GroundCover::default();
+        let ground = Plain { revision: 1 };
+        let camera = Vec3::new(64.0, 2.0, 64.0);
+        cover.update_seeded(3, 3, &ground, &palette, camera, None, glam::Vec2::ZERO, "");
+        assert!(cover.terrains[&3].building.is_some(), "7,680 candidates: the first cell takes more than a slice");
+        for _ in 0..2000 {
+            let t = &cover.terrains[&3];
+            if t.plan_at == t.plan.len() && t.building.is_none() {
+                break;
+            }
+            cover.update_seeded(3, 3, &ground, &palette, camera, None, glam::Vec2::ZERO, "");
+        }
+        let t = &cover.terrains[&3];
+        assert!(t.building.is_none() && t.cells.len() > 4);
+        for (&(kind, cx, cz), copies) in &t.cells {
+            let once = generate(3, &ground, kind, &palette[&kind], 30.0, cx, cz, None, glam::Vec2::ZERO);
+            assert_eq!(copies.len(), once.len(), "cell {cx},{cz}");
+            assert!(copies.iter().zip(&once).all(|(a, b)| a.instance.position == b.instance.position && a.rank == b.rank));
+        }
     }
 
     fn grass() -> std::collections::BTreeMap<u16, ProjectEntry> {
