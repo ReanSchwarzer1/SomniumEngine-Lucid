@@ -318,10 +318,11 @@ fn evaluate_clipmap_material(
         tap.valid = true;
     }
     var albedo = tap.albedo;
-    // The macro tier, faded with the eye's distance as on the live path. The cache holds (detail x octaves)^2 x
-    // wet darkening; the lerp goes between the octave-tinted detail and the octave-tinted far colour in the same
-    // perceptual space, so the result is the live path's: o * lerp(d, m, f) = lerp(d * o, m * o, f).
-    if terrain_clipmap_source < 2.0 {
+    // The macro tier, where it fades with the eye's distance (MACRO_FADES; otherwise the cache has it baked), as on the
+    // live path. The cache holds (detail x octaves)^2 x wet darkening; the lerp goes between the octave-tinted detail
+    // and the octave-tinted far colour in the same perceptual space, so the result is the live path's:
+    // o * lerp(d, m, f) = lerp(d * o, m * o, f).
+    if terrain_clipmap_source < 2.0 && (tm.macro_mode & MACRO_FADES) != 0u {
         let local_xz = world_xz - tm.terrain_origin;
         let macro_c = terrain_macro_sample(
             tm, local_xz * tm.inv_world_size, world_ddx * tm.inv_world_size, world_ddy * tm.inv_world_size);
@@ -330,7 +331,7 @@ fn evaluate_clipmap_material(
             let darken = mix(1.0, tm.wetness_darken, tap.wetness);
             let octaves = terrain_macro_octaves(local_xz, tm.macro_octave_strength.xyz);
             let detail = sqrt(albedo / max(darken, 1e-3));
-            let blended = terrain_macro_blend(detail, macro_c.rgb * octaves, tm.macro_mode, fade);
+            let blended = terrain_macro_blend(detail, macro_c.rgb * octaves, terrain_macro_mode(tm), fade);
             albedo = blended * blended * darken;
         }
     }

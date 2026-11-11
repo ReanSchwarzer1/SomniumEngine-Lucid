@@ -476,6 +476,13 @@ pub fn with_far_colours(
     out
 }
 
+/// Whether a layer set names its layers' colours from afar (`layer_far_colour.json`, [`with_far_colours`]): then the
+/// macro tier fades in with distance ([`super::MACRO_FADES`]); without, it holds at every distance as it always has.
+#[must_use]
+pub fn has_far_colours(asset_dir: &Path) -> bool {
+    asset_dir.join("layer_far_colour.json").is_file()
+}
+
 /// The layers a steep wall may wear (`layer_rock.json` beside the layers: a list of material names, as
 /// [`LAYER_MATERIALS`] spells them, or slot numbers), one bit per slot. A wall takes the splat's strongest layer where
 /// it is one of these, so a canyon's walls show each bed's own scan; elsewhere, and with no file, the cliff layer

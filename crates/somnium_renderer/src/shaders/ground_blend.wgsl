@@ -1,13 +1,14 @@
 // Meshes blending into the ground they stand on (sunscar-photoreal, 11 Nov 2026). Included by shading.wgsl, which calls
 // `apply_ground_blend` once per opaque mesh surface (never terrain) whose blend height is above zero: the material's own
 // (`Material::ground_blend`, glTF extra `somnium_ground_blend`, metres; negative never blends) or, where it says
-// nothing, the scene's (`ground_blend.params.y`, PostProcess `ground_blend_m`; 0 is off), times the instance's scale.
+// nothing and the mesh does not sway, the scene's (`ground_blend.params.y`, PostProcess `ground_blend_m`; 0 is off),
+// times the instance's scale.
 //
-// Within that height of the terrain under the pixel, the mesh's colour, roughness and normal cross-fade to the terrain's
-// own surface at that point, on a ragged line (height plus noise), and the normal bends to the ground's: a boulder, a
-// wall foot or a rubble heap sits in the ground instead of on it. The terrain under a pixel comes from binding 36, the
-// live terrains of the frame: each one's world rectangle, the bindless id of its heights (R32Float metres above its
-// origin, one texel per vertex) and its terrain index.
+// Within that height of the terrain under the pixel, the mesh's colour, roughness, occlusion and normal cross-fade to
+// the terrain's own surface, on a ragged line (height plus noise): a boulder, a wall foot or a rubble heap sits in the
+// ground instead of on it. The terrain under a pixel comes from binding 36, the live terrains of the frame: each one's
+// world rectangle, the bindless id of its heights (R32Float metres above its origin, one texel per vertex) and its
+// terrain index.
 
 struct GroundTerrain {
     rect: vec4<f32>,  // world x, z of its corner, 1 / its size along x, z
@@ -15,7 +16,7 @@ struct GroundTerrain {
     grid: vec4<f32>,  // vertices along z, unused
 }
 struct GroundBlendList {
-    params: vec4<f32>,  // live terrains in the list, the scene's blend height m, unused
+    params: vec4<f32>,  // live terrains in the list, the scene's blend height m, every height's scale, unused
     terrains: array<GroundTerrain, 32>,
 }
 @group(1) @binding(36) var<storage, read> ground_blend: GroundBlendList;
@@ -44,8 +45,8 @@ fn ground_height(t: GroundTerrain, uv: vec2<f32>) -> f32 {
 fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, blend_m: f32) -> Surface {
     var s = surface_in;
     // Taken before any pixel of the quad leaves, so the ground's texture footprint stays defined at the band's edge.
-    let ddx = dpdx(world.xz);
-    let ddy = dpdy(world.xz);
+    let dwx = dpdx(world);
+    let dwy = dpdy(world);
     let found = ground_terrain_at(world.xz);
     if found < 0 {
         return s;
@@ -53,68 +54,63 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
     let t = ground_blend.terrains[found];
     let uv = (world.xz - t.rect.xy) * t.rect.zw;
     let ground_y = ground_height(t, uv);
-    // Soil banks higher against faces turned up than against walls, and its edge is ragged: two octaves of noise over
-    // the ground move the line by up to half the blend height either way.
-    let reach = blend_m * mix(0.7, 1.25, saturate(geo_n.y * 0.5 + 0.5));
-    let ragged = (snow_noise(world.xz, 0.45) - 0.5) * 0.7 + (snow_noise(world.xz + vec2<f32>(31.7), 0.13) - 0.5) * 0.35;
-    var w = 1.0 - smoothstep(0.35, 1.0, (world.y - ground_y) / reach + ragged);
-    if w <= 0.0 {
-        return s;
-    }
-    // The ground's normal, by central differences one vertex apart.
+    // The ground's slope and normal, by central differences one vertex apart.
     let step = vec2<f32>(1.0) / (vec2<f32>(t.info.w, t.grid.x) - 1.0);
     let span = step / t.rect.zw;
     let hx = ground_height(t, uv + vec2<f32>(step.x, 0.0)) - ground_height(t, uv - vec2<f32>(step.x, 0.0));
     let hz = ground_height(t, uv + vec2<f32>(0.0, step.y)) - ground_height(t, uv - vec2<f32>(0.0, step.y));
-    let ground_n = normalize(vec3<f32>(-hx / (2.0 * span.x), 1.0, -hz / (2.0 * span.y)));
+    let slope = vec2<f32>(hx / (2.0 * span.x), hz / (2.0 * span.y));
+    let ground_n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+    // How high the pixel stands, measured across the ground rather than straight up (on a slope the vertical overstates
+    // it), against the reach: lower on faces turned up, which would otherwise read as buried, and the line rises in the
+    // mesh's own crevices (its material occlusion), where soil collects first. The edge is ragged: two octaves of noise
+    // over the ground move the line by up to half the reach either way.
+    let above = world.y - ground_y;
+    let reach = blend_m * (1.0 - 0.4 * saturate(geo_n.y));
+    let ragged = (snow_noise(world.xz, 0.45) - 0.5) * 0.7 + (snow_noise(world.xz + vec2<f32>(31.7), 0.13) - 0.5) * 0.35;
+    let crevice = (1.0 - micro_occlusion) * 0.5;
+    var w = 1.0 - smoothstep(0.35, 1.0, above * ground_n.y / reach + ragged - crevice);
     // A face lying along the ground (a floor, paving, a road) is ground already: only faces meeting it at an angle
     // (a boulder's flank, a wall foot, a heap's sides) take the ground's surface.
-    w *= smoothstep(0.985, 0.9, dot(geo_n, ground_n));
+    w *= 1.0 - smoothstep(0.9, 0.985, dot(geo_n, ground_n));
     if w <= 0.0 {
         return s;
     }
-    // The terrain's own surface at this point, by the path the terrain itself is shaded with.
+    // The face unfolded onto the ground: a point some way up it reads the ground as far out from its foot as it stands
+    // along the face. So the band wears the terrain's own surface as the terrain shows it beside the foot (its layers,
+    // far colour, octaves and wetness, at its own scale), meets it on the same texel at the foot, and carries no
+    // vertical streaks, which the ground sampled straight down drew up every wall (11 Nov). Up the face by `above`
+    // is out along its horizontal normal by above / |n.xz|, less the face's own run: k = n.xz (1 + n.y) / |n.xz|^2,
+    // clamped where the face lies nearly flat, which the line above has faded out already. The footprint follows by
+    // the chain rule, the ground's height moving with the slope.
+    let k = geo_n.xz * (1.0 + geo_n.y) / max(dot(geo_n.xz, geo_n.xz), 0.06);
+    let fold = world.xz + k * max(above, 0.0);
+    let fold_dx = dwx.xz + k * (dwx.y - dot(slope, dwx.xz));
+    let fold_dy = dwy.xz + k * (dwy.y - dot(slope, dwy.xz));
+    // The terrain's own surface there, by the path the terrain itself is shaded with.
     let tm_idx = u32(t.info.z);
     let tm = terrain_materials[tm_idx];
-    let ground_pos = vec3<f32>(world.x, ground_y, world.z);
-    let terrain_xz = world.xz - tm.terrain_origin;
+    let ground_pos = vec3<f32>(fold.x, ground_y + dot(slope, fold - world.xz), fold.y);
+    let terrain_xz = fold - tm.terrain_origin;
     let splat_uv = terrain_xz * tm.inv_world_size;
     var ground: TerrainSurface;
     if !enable_live_terrain || (enable_clipmap && tm.clipmap_enabled != 0u) {
-        ground = evaluate_clipmap_material(tm, tm_idx, ground_pos, ground_n, splat_uv, ddx, ddy);
+        ground = evaluate_clipmap_material(tm, tm_idx, ground_pos, ground_n, splat_uv, fold_dx, fold_dy);
     } else {
-        ground = evaluate_terrain_material(tm_idx, ground_pos, terrain_xz, ground_n, splat_uv, ddx, ddy);
-    }
-    // Steep faces take the ground's strongest layer projected along their own normal, as the terrain's cliffs do: the
-    // ground's texels sampled at x, z would stand in vertical streaks up a wall or a boulder's flank.
-    let side = smoothstep(0.3, 0.7, 1.0 - abs(geo_n.y));
-    if side > 0.0 {
-        var weight = terrain_unpack_splats_painted(
-            terrain_fetch_splats(tm, tm_idx, splat_uv, ddx * tm.inv_world_size, ddy * tm.inv_world_size),
-            tm, terrain_xz);
-        let selected = terrain_strongest_four(&weight);
-        var strongest = selected[0];
-        for (var k = 1u; k < 4u; k = k + 1u) {
-            if weight[selected[k]] > weight[strongest] {
-                strongest = selected[k];
-            }
-        }
-        let local_pos = world - vec3<f32>(tm.terrain_origin.x, 0.0, tm.terrain_origin.y);
-        let proj = terrain_projected_pbr(
-            tm, tm_idx, strongest, local_pos, geo_n, terrain_layer_tiling(tm, tm_idx, strongest), ddx, ddy);
-        let tangent = terrain_stable_tangent(geo_n);
-        let proj_n = resolve_surfgrad(
-            geo_n, ts_to_surfgrad(normalize(proj.normal_ts), tangent, cross(geo_n, tangent)));
-        ground.albedo = mix(ground.albedo, proj.albedo, side);
-        ground.roughness = mix(ground.roughness, proj.roughness, side);
-        ground.occlusion = mix(ground.occlusion, proj.occlusion, side);
-        ground.normal = normalize(mix(ground.normal, proj_n, side));
+        ground = evaluate_terrain_material(tm_idx, ground_pos, terrain_xz, ground_n, splat_uv, fold_dx, fold_dy);
     }
     s.albedo = mix(s.albedo, ground.albedo, w);
     s.roughness = mix(s.roughness, ground.roughness, w);
     s.metallic = mix(s.metallic, 0.0, w);
+    // Lit as the ground where it is the ground, so the foot meets the terrain without a step in the light; the sky is
+    // gathered along the ground's normal there too.
     s.normal = normalize(mix(s.normal, ground.normal, w));
     s.bent_normal = normalize(mix(s.bent_normal, ground_n, w));
-    s.occlusion = mix(s.occlusion, s.occlusion * ground.occlusion, w);
+    // The ground's own occlusion in place of the mesh's, the screen's term kept, as paint swaps it: a scan's baked
+    // contact shadow at its foot is the shadow of the ground it was scanned on. Multiplied together, the two put the
+    // band below both sides (the lead, 11 Nov: 0.043 between a wall at 0.213 and ground at 0.090).
+    let occlusion = mix(micro_occlusion, ground.occlusion, w);
+    s.occlusion = s.occlusion / max(micro_occlusion, 0.05) * occlusion;
+    micro_occlusion = occlusion;
     return s;
 }

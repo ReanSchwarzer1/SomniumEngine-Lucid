@@ -1047,10 +1047,25 @@ fn terrain_macro_fade(world_pos: vec3<f32>) -> f32 {
     return smoothstep(TERRAIN_MACRO_NEAR, TERRAIN_MACRO_FAR, distance(world_pos, view.camera_pos));
 }
 
-/// The macro tier's weight at a point: the macro map's own alpha, faded in with distance, up to the far weight in
-/// Lerp mode and the terrain's macro strength in the others; 0 strength stays the off switch (SOMNIUM_TERRAIN_MACRO).
+/// `TerrainMaterial::macro_mode` bit 4 (`terrain::MACRO_FADES`): the macro map holds the layers' colours seen from afar
+/// (`layer_far_colour.json` in the layer set), so the tier fades in with distance. Without it the tier holds at every
+/// distance and the clipmap bakes it, as before 11 Nov 2026 (TSF's terrains).
+const MACRO_FADES: u32 = 16u;
+
+/// The blend mode alone (`MacroBlendMode`), without the fade bit.
+fn terrain_macro_mode(tm: TerrainMaterial) -> u32 {
+    return tm.macro_mode & 15u;
+}
+
+/// The macro tier's weight at a point: the macro map's own alpha times the terrain's macro strength, or, where the set
+/// has far colours, faded in with distance up to the far weight in Lerp mode and the strength in the others; 0
+/// strength stays the off switch (SOMNIUM_TERRAIN_MACRO).
 fn terrain_macro_weight(tm: TerrainMaterial, alpha: f32, world_pos: vec3<f32>) -> f32 {
-    let top = select(tm.macro_strength, TERRAIN_MACRO_FAR_WEIGHT, tm.macro_mode == MACRO_LERP && tm.macro_strength > 0.0);
+    if (tm.macro_mode & MACRO_FADES) == 0u {
+        return alpha * tm.macro_strength;
+    }
+    let top = select(
+        tm.macro_strength, TERRAIN_MACRO_FAR_WEIGHT, terrain_macro_mode(tm) == MACRO_LERP && tm.macro_strength > 0.0);
     return alpha * top * terrain_macro_fade(world_pos);
 }
 
@@ -1408,10 +1423,13 @@ fn terrain_generate_texel(
         height += samples[s].height * b;
         moisture += terrain_layer_moisture(tm, terrain_index, selected[s]) * b;
     }
-    // No macro lerp here: it fades with the eye's distance, which a cached texel cannot know, so
-    // `evaluate_clipmap_material` applies it at shading time over these octaves (exact for Lerp and Multiply).
-    _ = splat_ddx;
-    _ = splat_ddy;
+    // The macro tier is baked here unless it fades with the eye's distance (MACRO_FADES), which a cached texel cannot
+    // know: then `evaluate_clipmap_material` applies it at shading time over these octaves (exact for Lerp and
+    // Multiply).
+    if (tm.macro_mode & MACRO_FADES) == 0u {
+        let macro_c = terrain_macro_sample(tm, splat_uv, splat_ddx, splat_ddy);
+        albedo = terrain_macro_blend(albedo, macro_c.rgb, tm.macro_mode, macro_c.a * tm.macro_strength);
+    }
     // Same octaves, same world frame, same place in the chain as the live path.
     // A terrain shades through whichever of the two the distance picks, and a
     // clipmap ring that disagreed with live terrain about the tint would put a
@@ -1594,7 +1612,8 @@ fn evaluate_terrain_material(
     }
 
     let macro_c = terrain_macro_sample(tm, splat_uv, splat_ddx, splat_ddy);
-    albedo = terrain_macro_blend(albedo, macro_c.rgb, tm.macro_mode, terrain_macro_weight(tm, macro_c.a, world_pos));
+    albedo = terrain_macro_blend(
+        albedo, macro_c.rgb, terrain_macro_mode(tm), terrain_macro_weight(tm, macro_c.a, world_pos));
     // TSUSHIMA-H, in the same approximately-perceptual space the macro blend
     // above already works in — between the `sqrt` and the squaring, not after.
     // Applied later it would be a second, independent gain on linear radiance
