@@ -385,8 +385,22 @@ pub struct SomniumRenderer {
     /// Tone-mapping curve index; matches `Tonemapper::as_index`.
     pub tonemapper: u32,
     /// Snow lying on surfaces (snow.wgsl's uniform, shading group 1 binding 34); all zero is none.
-    /// Its third vector (toward the sun) is filled from the light each frame.
+    /// Its third vector (toward the sun) is filled from the light each frame, or from `snow_sun`.
     pub snow: [f32; 16],
+    /// The sun the snow turns from (its facing bias), toward the sun; `None` is the light's. A day clock sets the
+    /// climate's sun here, so snow lies where a year of suns leaves it and does not creep round the slopes by the hour.
+    pub snow_sun: Option<glam::Vec3>,
+    /// A day clock is running: the sun moves a little every frame. The sky light (`IblPass`) is then rebuilt a few
+    /// faces a frame and crossfaded, and the clouds' sky capture re-marched when the sun has turned a quarter degree,
+    /// instead of both being rebuilt whole on every change. False, the default, rebuilds on change as always.
+    pub sun_moving: bool,
+    /// The sky, the clouds and the fog take the sun above the air (`sun_above_air`) and do their own transmittance
+    /// and planet shadow, so the sky keeps its light after sunset and twilight exists; stars are always there, outshone
+    /// by day. A day clock sets it. False, the default: they take the light on the ground (`light_color`), as always.
+    pub sky_above_air: bool,
+    /// The sun's light above the air (the directional light's own colour times its lux, before `sun::transmittance`),
+    /// set by the game layer with the light; read only under `sky_above_air`.
+    pub sun_above_air: glam::Vec3,
     /// The snowline map's placement for snow.wgsl (x0, z0, 1 / cell, on; width, height, -, -), set by `set_snow_map`
     /// (all zero is none), and its project path as last asked for.
     pub snow_map_params: [f32; 8],
@@ -1705,6 +1719,10 @@ impl SomniumRenderer {
             render_height: ctx.config.height,
             tonemapper: 0,
             snow: [0.0; 16],
+            snow_sun: None,
+            sun_moving: false,
+            sky_above_air: false,
+            sun_above_air: glam::Vec3::ZERO,
             snow_map_params: [0.0; 8],
             snow_map_source: String::new(),
             surfaces_ab_was_off: false,
@@ -2810,7 +2828,7 @@ impl SomniumRenderer {
         let mut snow = [0.0f32; 24];
         snow[..16].copy_from_slice(&self.snow);
         snow[16..].copy_from_slice(&self.snow_map_params);
-        snow[8..11].copy_from_slice(&self.light_direction.normalize_or_zero().to_array());
+        snow[8..11].copy_from_slice(&self.snow_sun.unwrap_or(self.light_direction).normalize_or_zero().to_array());
         // Metres per pixel per metre of distance: the snow's finer patterns fade where a pixel cannot hold them.
         snow[11] = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1e-6) * self.render_height.max(1) as f32);
         // SOMNIUM_SNOW_AB=1 (measuring its cost): the layer is off for alternate 120-frame stretches, offset by 60, so a
@@ -2899,6 +2917,12 @@ impl SomniumRenderer {
             b: f64::from(sky.z),
             a: 1.0,
         }
+    }
+
+    /// The sun the sky, the clouds and the fog are lit by: above the air under `sky_above_air` (they do their own
+    /// transmittance), else the light on the ground, as always.
+    fn sky_sun(&self) -> glam::Vec3 {
+        if self.sky_above_air { self.sun_above_air } else { self.light_color }
     }
 
     /// Set the directional light parameters for this frame.
@@ -5385,9 +5409,11 @@ impl SomniumRenderer {
             &ctx.device,
             &ctx.queue,
             self.light_direction,
-            self.light_color,
+            self.sky_sun(),
             overcast,
             self.cloud_pass.sky_light_clouds(),
+            self.sun_moving,
+            self.sky_above_air.then_some(self.light_color),
         );
 
         // ── 1. Compute cascades and upload light buffer ───────────────────────
@@ -5429,7 +5455,7 @@ impl SomniumRenderer {
             direction: self.light_direction.to_array(),
             _pad0: 0.0,
             color: self.light_color.to_array(),
-            _pad1: 0.0,
+            sky_above_air: f32::from(u8::from(self.sky_above_air)),
             view_proj: std::array::from_fn(|i| cascades[i].view_proj.to_cols_array_2d()),
             cascade_splits: [
                 cascades[0].split_depth,
@@ -6621,6 +6647,7 @@ impl SomniumRenderer {
         );
         self.profiler.end(&mut encoder);
         self.profiler.begin(&mut encoder, "Volumetrics");
+        self.volumetric_pass.above_air = self.sky_above_air;
         self.volumetric_pass.record(
             &mut encoder,
             &ctx.queue,
@@ -6629,7 +6656,7 @@ impl SomniumRenderer {
             self.view_matrix,
             self.camera_pos,
             self.light_direction,
-            self.light_color,
+            self.sky_sun(),
             self.cloud_pass.sky_light_clouds().is_some(),
         );
         self.profiler.end(&mut encoder);
@@ -6661,13 +6688,15 @@ impl SomniumRenderer {
         );
         self.cloud_pass.sky_eye = self.sky_eye;
         self.cloud_pass.time = self.time;
+        self.cloud_pass.sun_moving = self.sun_moving;
+        self.cloud_pass.above_air = self.sky_above_air;
         self.cloud_pass.record(
             &mut encoder,
             &ctx.queue,
             self.view_proj_unjittered_rel.inverse(),
             self.camera_pos,
             self.light_direction,
-            self.light_color,
+            self.sky_sun(),
             self.volumetric_pass.max_distance(),
         );
         self.profiler.end(&mut encoder);
