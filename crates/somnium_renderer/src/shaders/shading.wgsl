@@ -1619,7 +1619,8 @@ fn gathered_light(surface: Surface, traced: TracedLight, sky: vec3<f32>) -> vec3
     }
     let fine = surface.occlusion / (max(screen_occlusion, 0.004) * max(baked_sky_vis, 0.05));
     gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
-    var gathered = sky * min(traced.sky, traced.contact) + traced.bounce;
+    // A blended mesh's band shades as the ground: its share of the sky opens toward the ground's (ground_blend.wgsl).
+    var gathered = sky * mix(min(traced.sky, traced.contact), 1.0, ground_blend_open) + traced.bounce;
     if traced.through > 0.0 {
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
             * (light.ibl_intensity * traced.through);

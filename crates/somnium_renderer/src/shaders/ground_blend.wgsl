@@ -16,10 +16,16 @@ struct GroundTerrain {
     grid: vec4<f32>,  // vertices along z, unused
 }
 struct GroundBlendList {
-    params: vec4<f32>,  // live terrains in the list, the scene's blend height m, every height's scale, unused
+    params: vec4<f32>,  // live terrains in the list, the scene's blend height m, every height's scale, open
     terrains: array<GroundTerrain, 32>,
 }
 @group(1) @binding(36) var<storage, read> ground_blend: GroundBlendList;
+
+/// How far this pixel's screen-space occlusion and traced share of the sky open toward the ground's: the band's weight
+/// times `ground_blend.params.w`, 0 off the band. Both were measured over the mesh's own hemisphere, which counts the
+/// ground below the band as an occluder, while the band shades as that ground (the lead, 11 Nov: the band read darker
+/// than the ground beside it). `gathered_light` opens the traced share by it.
+var<private> ground_blend_open: f32 = 0.0;
 
 /// The list entry whose rectangle holds `xz`, or -1.
 fn ground_terrain_at(xz: vec2<f32>) -> i32 {
@@ -112,5 +118,10 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
     let occlusion = mix(micro_occlusion, ground.occlusion, w);
     s.occlusion = s.occlusion / max(micro_occlusion, 0.05) * occlusion;
     micro_occlusion = occlusion;
+    let open = w * ground_blend.params.w;
+    ground_blend_open = open;
+    let screen = mix(screen_occlusion, 1.0, open);
+    s.occlusion = s.occlusion / max(screen_occlusion, 0.004) * screen;
+    screen_occlusion = screen;
     return s;
 }
