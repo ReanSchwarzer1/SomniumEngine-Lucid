@@ -2616,6 +2616,30 @@ impl<G: GameApp> Engine<G> {
                         None => warn!(x, z, "editor script: no ground loaded under the eye"),
                     }
                 }
+                // A picture of the scene alone (no editor) at this frame: several in one launch.
+                Some(("shot", path)) => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        if let Err(error) = renderer.request_authoring_capture(std::path::Path::new(path), false) {
+                            warn!(path, %error, "editor script: shot not taken");
+                        }
+                    }
+                }
+                // A debug view by its id (`somnium_ui::debug::DEBUG_VIEWS`): lit, sun_only, ambient_only, albedo, ...
+                Some(("view", id)) => match somnium_ui::debug::debug_view(id) {
+                    Some(view) => {
+                        self.terrain_debug_view = view.code;
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.shading_debug = view.code;
+                        }
+                    }
+                    None => warn!(id, "editor script: no such debug view"),
+                },
+                // EXPERIMENT: shading off-switches (`SomniumRenderer::experiment`, shading.wgsl `xbit`).
+                Some(("x", bits)) => {
+                    if let (Some(renderer), Ok(bits)) = (self.renderer.as_mut(), bits.trim().parse::<u32>()) {
+                        renderer.experiment = bits;
+                    }
+                }
                 Some(("select", part)) => {
                     let found = self.world.iter_with::<Name>().find(|(_, name)| name.as_str().contains(part)).map(|(e, _)| e);
                     if found.is_none() {

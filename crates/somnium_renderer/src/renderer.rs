@@ -468,6 +468,8 @@ pub struct SomniumRenderer {
     terrain_materials: crate::material::pool::TerrainMaterialPool,
     /// Inspector override for `SOMNIUM_SHADOW_DEBUG` (0 = use env).
     pub shading_debug: f32,
+    /// EXPERIMENT: off-switches for a proof run (shading.wgsl `xbit`), in lighting_extra's bits 8 and up.
+    pub experiment: u32,
     /// CONTROL-G: the named pipeline switches, seeded from the environment.
     ///
     /// The individual fields below stay as they are — every pass reads them
@@ -1780,6 +1782,7 @@ impl SomniumRenderer {
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .unwrap_or(0.0),
+            experiment: std::env::var("SOMNIUM_EXPERIMENT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
             frame_view_state: FrameViewState::default(),
             view_stage,
             view_slot: 0,
@@ -6414,6 +6417,7 @@ impl SomniumRenderer {
             } else if self.path_tracer_pass.reflections && self.path_tracer_pass.supported() {
                 lighting_params[0] = f32::from_bits(lighting_params[0].to_bits() | crate::pass::lighting_extra::FLAG_SPECULAR);
             }
+            lighting_params[0] = f32::from_bits(lighting_params[0].to_bits() | (self.experiment << 8));
             self.shading_pass
                 .set_lighting_extra(&ctx.queue, lighting_params);
         }

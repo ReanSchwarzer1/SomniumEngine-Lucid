@@ -301,6 +301,14 @@ fn cloud_shadow_at(world_pos: vec3<f32>) -> f32 {
     return mix(near, clamp(mean / 16.0, 0.0, 1.0), saturate(past * 2.0));
 }
 
+/// EXPERIMENT (splotch hunt, not for landing): whether a proof run set this off-switch (`x=<bits>` in the editor
+/// script). 1 weathering, 2 cloud shadow on surfaces, 4 material occlusion maps, 8 GTAO, 16 baked sky visibility,
+/// 32 micro-shadowing, 64 bent normal, 128 fog and haze, 256 traced GI ignored, 512 traced sun ignored, 1024 sky
+/// specular, 2048 cascades ignored, 4096 snow, 8192 wetness, 16384 far ground.
+fn xbit(b: u32) -> bool {
+    return ((bitcast<u32>(lighting_extra.x) >> 8u) & b) != 0u;
+}
+
 /// CONTROL-N: what rain does to a surface, following Lagarde's *Water drop 3b*.
 ///
 /// Three effects, one authored material channel (`porosity`) and two driven
@@ -1691,7 +1699,7 @@ fn evaluate_ibl_ms(surface: Surface, traced_diffuse: vec4<f32>) -> vec3<f32> {
         * (1.0 - surface.metallic);
 
     let spec_ao = specular_occlusion(n_dot_v, surface.occlusion, surface.roughness);
-    return fss_ess * radiance * light.ibl_intensity * spec_ao * gi_sky_seen
+    return select(fss_ess * radiance * light.ibl_intensity * spec_ao * gi_sky_seen, vec3<f32>(0.0), xbit(1024u))
         + (fms_ems + k_d) * irradiance * surface.occlusion;
 }
 
@@ -1703,6 +1711,9 @@ fn evaluate_ibl(surface: Surface, traced_diffuse: vec4<f32>) -> vec3<f32> {
     // maps, and multiplying it by AO as well double-darkens lit surfaces.
     // Diffuse first: it notes how much sky the traced GI saw, which the specular then reads.
     let diffuse = evaluate_ibl_diffuse(surface, traced_diffuse);
+    if xbit(1024u) {
+        return diffuse;
+    }
     return diffuse + evaluate_ibl_specular(surface) * light.ibl_intensity;
 }
 
@@ -2706,7 +2717,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // a trunk meeting terrain, one object resting against another. Taking the
     // minimum would discard whichever is more informative at any given pixel.
     let gtao = textureLoad(gtao_tex, pixel_coords, 0);
-    surface.occlusion = surface.occlusion * gtao.a;
+    if !xbit(8u) {
+        surface.occlusion = surface.occlusion * gtao.a;
+    }
 
     // GTAO works in view space; the gather happens in world space.
     let bent_view = gtao.rgb * 2.0 - 1.0;
@@ -2715,7 +2728,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Two horizon slices give weak directional evidence at low occlusion.
     // Fade their normal override with occlusion so sample rotation cannot tint
     // an almost-open wall in bands. Scalar contact visibility remains intact.
-    let bent_weight = select(0.0, 1.0 - gtao.a, length(bent_view) > 0.1);
+    let bent_weight = select(0.0, 1.0 - gtao.a, length(bent_view) > 0.1 && !xbit(64u));
     surface.bent_normal = normalize(mix(geo_normal, bent_world, bent_weight));
 
     // Occlusion comes from its own texture, never from the metallic-roughness
@@ -2730,7 +2743,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             uv_ddy, analytic_grad).r;
         // GTAO and the authored map see different scales. Keep both instead of
         // replacing the screen-space visibility on every mapped material.
-        surface.occlusion *= material_occlusion;
+        if !xbit(4u) {
+            surface.occlusion *= material_occlusion;
+        }
         // Phase TSUSHIMA-F1: the *material-scale* half, kept separately.
         micro_occlusion = material_occlusion;
     }
@@ -2766,7 +2781,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // Authored weathering; see `apply_weathering`. After the maps and the
     // normal-variance widening, before any path that overrides the surface.
-    if material.weathering > 0.0 {
+    if material.weathering > 0.0 && !xbit(1u) {
         let up_axis = instance.model[1].xyz;
         let local_height = dot(hit_point - instance.model[3].xyz, up_axis)
             / max(dot(up_axis, up_axis), 1.0e-6);
@@ -2775,7 +2790,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             hit_point, geo_normal, local_height, micro_occlusion);
     }
     // Far ground; see `apply_far_ground`.
-    if (material.flags & 64u) != 0u {
+    if (material.flags & 64u) != 0u && !xbit(16384u) {
         apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos));
     }
 
@@ -2885,7 +2900,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // Phase 25K: the material's own occlusion, folded into the screen-space
         // term the same way a glTF occlusion map is — the two know different
         // things, and GTAO cannot see detail below a pixel.
-        surface.occlusion = surface.occlusion * terrain.occlusion;
+        if !xbit(4u) {
+            surface.occlusion = surface.occlusion * terrain.occlusion;
+        }
         // Phase TSUSHIMA-F1: the terrain material's own AO, on its own. See
         // `micro_occlusion` for why GTAO must not be in here.
         micro_occlusion = terrain.occlusion;
@@ -3017,8 +3034,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // the same pixels would read as a painted-on shadow.
         surface.albedo = surface.albedo * mix(vec3(1.0), vec3(0.88, 0.97, 0.78), sheltered);
 
-        surface.occlusion = surface.occlusion * sky_vis;
-        baked_sky_vis = sky_vis;
+        if !xbit(16u) {
+            surface.occlusion = surface.occlusion * sky_vis;
+            baked_sky_vis = sky_vis;
+        }
         // The landscape-scale bent normal, **composed with** the contact-scale
         // one GTAO already wrote rather than replacing it. The two see
         // different occluders — GTAO sees the boulder a metre away and cannot
@@ -3105,12 +3124,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // CONTROL-N. Meshes only: terrain already has XV-H's own wetness
         // path, driven by the same weather state one level up, and applying
         // both would darken the ground twice.
-        apply_wetness(&surface, material.porosity);
+        if !xbit(8192u) {
+            apply_wetness(&surface, material.porosity);
+        }
     }
 
     // Snow lying on the finished surface (snow.wgsl; sunscar-photoreal, 6 Nov 2026): before specular antialiasing
     // and f0, after terrain, decals and wetness. Off unless a scene has a SnowCover.
-    if snow_params.p0.x > 0.5 {
+    if snow_params.p0.x > 0.5 && !xbit(4096u) {
         surface = apply_snow(surface, hit_point, geo_normal);
     }
     // ── Geometric specular antialiasing (TSUSHIMA-E) ─────────────────────────
@@ -3173,9 +3194,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // what it does not: cut-out leaf and grass cards (alpha-tested in the shadow pass, so light dapples through
         // them at a fraction of an alpha-tested ray's cost) and whatever is left out of the traced scene, as ground
         // cover is (`rays_shade_opaque`, renderer.rs). Faded out over the last cascade's last 15%.
-        let raster = sample_shadow(hit_point, shadow_normal, view_depth, in.clip_pos.xy);
+        let raster = select(sample_shadow(hit_point, shadow_normal, view_depth, in.clip_pos.xy), 1.0, xbit(2048u));
         let reach = smoothstep(0.85, 1.0, view_depth / max(light.cascade_splits.w, 1.0));
-        shadow_factor = traced.r * mix(raster, 1.0, reach) * terrain_parallax_shadow_factor;
+        shadow_factor = select(traced.r, 1.0, xbit(512u)) * mix(raster, 1.0, reach) * terrain_parallax_shadow_factor;
     } else {
         shadow_factor = sample_shadow(hit_point, shadow_normal, view_depth, in.clip_pos.xy)
             * terrain_parallax_shadow_factor;
@@ -3211,7 +3232,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // then GTAO, now foliage AO. The pattern is the same every time: a hard
     // cutoff is only as well behaved as the field it thresholds, and every
     // occlusion channel in this renderer measures something different.
-    if brdf_micro_shadow && (material.flags & 2u) == 0u {
+    if brdf_micro_shadow && (material.flags & 2u) == 0u && !xbit(32u) {
         let ms_ndl = saturate(dot(surface.normal, normalize(light.direction)));
         shadow_factor = shadow_factor
             * micro_shadow(ms_ndl, micro_occlusion, micro_shadow_opacity);
@@ -3220,7 +3241,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // CONTROL-M. Folded into `shadow_factor` rather than applied separately,
     // so every consumer of the sun's visibility — direct, transmitted and the
     // cel path — picks it up from one place and none of them can be missed.
-    shadow_factor *= cloud_shadow_at(hit_point);
+    if !xbit(2u) {
+        shadow_factor *= cloud_shadow_at(hit_point);
+    }
 
     // 9 = albedo, 10 = shading normal, 11 = terrain_index as a flag.
     // Material-path probes: a surface that renders black is either unlit or
@@ -3516,7 +3539,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
 
-        let gi_texel = gi_upsample(in.clip_pos.xy, length(hit_point - view.camera_pos));
+        var gi_texel = gi_upsample(in.clip_pos.xy, length(hit_point - view.camera_pos));
+        if xbit(256u) {
+            gi_texel = vec4<f32>(0.0);
+        }
         var ambient = evaluate_ibl(surface, gi_texel);
         if (material.flags & 8u) != 0u {
             ambient += eye_glint(surface, ambient);
@@ -3722,7 +3748,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // The path tracer's bounced light is added after this pass, through the same transmittance (written below), so
     // the fog lies over it as over this (17 Oct: a traced picture composited after the fog wiped the fog out).
     var fog_transmittance = 1.0;
-    if volumetric_range.x > 0.0 {
+    if volumetric_range.x > 0.0 && !xbit(128u) {
         let dist = length(hit_point - view.camera_pos);
         let slices = f32(textureDimensions(volumetrics).z);
 
