@@ -124,11 +124,30 @@ struct FrameViewState {
     overlays: bool,
 }
 
-/// `SOMNIUM_SURFACES_AB=captures` (proof stills): photoreal's surface changes on the ground, the macro tier fading with
-/// distance and steep ground wearing its own bed's rock, are off until the run's first capture is written, then on,
-/// off, ... by each one written. A walk naming every view twice shoots each pair, before and after, in one launch (one
-/// launch per turn at Sunscar's window lock, 11 Nov 2026). `=1` (cost) turns them off in the frame=120, 360, ... blocks
-/// of a run with SOMNIUM_PROFILE_EVERY=120, as SOMNIUM_SNOW_AB.
+/// How far a blended band's occlusion and traced share of the sky open toward the ground's (`ground_blend.wgsl`
+/// `ground_blend_open`). Fully: at the piazza's wall foot the band then lies between the wall and the ground (0.077
+/// against 0.104 and 0.067 linear); at 0.5 it read 0.067, darker than both (the lead's band test, gx4, 12 Nov).
+const GROUND_BLEND_OPEN: f32 = 1.0;
+
+/// `SOMNIUM_SHADING_DEBUG_CYCLE=0,2,3`: the shading debug view for this pair of captures (proof stills, as
+/// SOMNIUM_GROUND_BLEND_OPENS), the list wrapping round; `None` when it is unset.
+fn debug_cycle_view() -> Option<f32> {
+    static DEBUGS: std::sync::LazyLock<Option<Vec<f32>>> =
+        std::sync::LazyLock::new(|| env_floats("SOMNIUM_SHADING_DEBUG_CYCLE"));
+    DEBUGS.as_ref().map(|views| views[(crate::capture::captures_written() / 2) % views.len()])
+}
+
+/// A comma list of numbers from the environment, or `None` when it is unset or holds none.
+fn env_floats(name: &str) -> Option<Vec<f32>> {
+    let list: Vec<f32> = std::env::var(name).ok()?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// `SOMNIUM_SURFACES_AB=captures` (proof stills): photoreal's surface changes, meshes blending into the ground, the
+/// macro tier fading with distance and steep ground wearing its own bed's rock, are off until the run's first capture is
+/// written, then on, off, ... by each one written. A walk naming every view twice shoots each pair, before and after, in
+/// one launch (one launch per turn at Sunscar's window lock, 11 Nov 2026). `=1` (cost) turns them off in the frame=120,
+/// 360, ... blocks of a run with SOMNIUM_PROFILE_EVERY=120, as SOMNIUM_SNOW_AB.
 fn surfaces_ab_off(frame: u64) -> bool {
     static AB: std::sync::LazyLock<u8> =
         std::sync::LazyLock::new(|| match std::env::var("SOMNIUM_SURFACES_AB").as_deref() {
@@ -141,6 +160,18 @@ fn surfaces_ab_off(frame: u64) -> bool {
         2 => crate::capture::captures_written() % 2 == 0,
         _ => false,
     }
+}
+
+/// A proof schedule for the night camera: `NAME=a,b,c` in the environment gives the value for the capture now being
+/// shot (one per capture written, the list wrapping round); `None` when it is unset. Read once per name.
+fn camera_cycle(name: &'static str) -> Option<f32> {
+    static LISTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<&'static str, Vec<f32>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut lists = LISTS.lock().ok()?;
+    let list = lists.entry(name).or_insert_with(|| {
+        std::env::var(name).map_or_else(|_| Vec::new(), |s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect())
+    });
+    (!list.is_empty()).then(|| list[crate::capture::captures_written() % list.len()])
 }
 
 pub struct SomniumRenderer {
@@ -308,6 +339,8 @@ pub struct SomniumRenderer {
     pub taa_pass: crate::pass::taa::TaaPass,
     pub gtao_pass: crate::pass::gtao::GtaoPass,
     pub bloom_pass: crate::pass::bloom::BloomPass,
+    /// Far lamps as steady points (`light_glints.wgsl`), drawn when `light_glints` is above 0.
+    pub light_glints_pass: crate::pass::light_glints::LightGlintsPass,
     pub dof_pass: crate::pass::dof::DofPass,
     pub raytrace_pass: crate::pass::raytrace::RaytracePass,
     rt_debug_pass: crate::pass::raytrace::RtDebugPass,
@@ -405,6 +438,15 @@ pub struct SomniumRenderer {
     /// (all zero is none), and its project path as last asked for.
     pub snow_map_params: [f32; 8],
     pub snow_map_source: String,
+    /// The scene's height, in metres, within which meshes blend into the ground where their material says nothing
+    /// (`ground_blend.wgsl`, PostProcess `ground_blend_m`); 0 is off.
+    pub ground_blend_default: f32,
+    /// Point and spot lamps drawn as their own light where they fall under a pixel (PostProcess `light_glints`, 1 the
+    /// physical amount); 0 (default) is off.
+    pub light_glints: f32,
+    /// The local lights the cluster grid took this frame, for the lamp points: `local_lights` is cleared after that
+    /// upload, long before the points draw.
+    glint_lights: u32,
     /// Last frame's [`surfaces_ab_off`], so a clipmap regenerates when its fade flips.
     surfaces_ab_was_off: bool,
     /// Radial vignette strength (0 = off, 1 = default, higher = stronger).
@@ -1340,6 +1382,7 @@ impl SomniumRenderer {
         );
 
         // Phase 24T: built before the post-process pass, which samples its result.
+        let light_glints_pass = crate::pass::light_glints::LightGlintsPass::new(&ctx.device, &shaders);
         let bloom_pass = crate::pass::bloom::BloomPass::new(
             &ctx.device,
             &shaders,
@@ -1657,6 +1700,7 @@ impl SomniumRenderer {
             taa_pass,
             gtao_pass,
             bloom_pass,
+            light_glints_pass,
             dof_pass,
             raytrace_pass,
             rt_debug_pass,
@@ -1733,6 +1777,9 @@ impl SomniumRenderer {
             sun_above_air: glam::Vec3::ZERO,
             snow_map_params: [0.0; 8],
             snow_map_source: String::new(),
+            ground_blend_default: 0.0,
+            light_glints: 0.0,
+            glint_lights: 0,
             surfaces_ab_was_off: false,
             vignette_strength: 0.0,
             chromatic_aberration: 0.0,
@@ -2365,7 +2412,7 @@ impl SomniumRenderer {
                         detile: if mat.detile { 1.0 } else { 0.0 },
                         wind: [mat.wind_bend, mat.wind_flutter],
                         subsurface: mat.subsurface,
-                        reserved: 0.0,
+                        reserved: mat.ground_blend,
                     },
                 );
                 // Phase 17D: remember double-sidedness so the visibility pass can
@@ -4140,6 +4187,10 @@ impl SomniumRenderer {
             .strata_gpu
             .as_ref()
             .map_or(-1, |(_, view)| self.add_terrain_texture(ctx, view.clone()) as i32);
+        ids.height = terrain
+            .height_gpu
+            .as_ref()
+            .map_or(-1, |(_, view)| self.add_terrain_texture(ctx, view.clone()) as i32);
         let hero = crate::terrain::textures::TERRAIN_HERO_LAYERS;
         // Virtual mode deliberately leaves every legacy layer id at -1. The
         // 4x4 arrays only keep the struct/fallback shape valid; publishing
@@ -5249,6 +5300,10 @@ impl SomniumRenderer {
         if let Some(debug_view) = view.debug_view {
             self.shading_debug = debug_view as f32;
         }
+        // After the view's own, which would put it back every frame.
+        if let Some(debug_view) = debug_cycle_view() {
+            self.shading_debug = debug_view;
+        }
         self.editor_overlays_enabled = self.frame_view_state.overlays && view.overlays;
     }
 
@@ -5362,6 +5417,7 @@ impl SomniumRenderer {
             shading_mode,
         );
         self.restir_gi_pass.update_local_lights(&self.local_lights);
+        self.glint_lights = self.local_lights.len().min(crate::cluster::MAX_LOCAL_LIGHTS) as u32;
         self.local_lights.clear();
 
         // Phase CONTROL-O: the same grid geometry, the same matrices, the same
@@ -5777,6 +5833,67 @@ impl SomniumRenderer {
             self.terrain_materials
                 .write(&ctx.queue, terrain_index, &mat);
         }
+        // Meshes blending into the ground (ground_blend.wgsl): the live terrains' rectangles, heights and indices.
+        // ponytail: a terrain's model is a translation (Sunscar's tiles); a turned or scaled one needs its inverse.
+        let mut ground = [0.0f32; 4 + 32 * 12];
+        let mut count = 0;
+        for &(id, model) in &self.terrain_queue {
+            let Some(terrain) = self.terrains.get(id as usize) else {
+                continue;
+            };
+            if terrain.texture_ids.height < 0 || count == 32 {
+                continue;
+            }
+            let [wx, wz] = terrain.desc.world_size();
+            let o = model.w_axis;
+            ground[4 + count * 12..4 + (count + 1) * 12].copy_from_slice(&[
+                o.x,
+                o.z,
+                1.0 / wx,
+                1.0 / wz,
+                o.y,
+                terrain.texture_ids.height as f32,
+                terrain.terrain_index as f32,
+                terrain.desc.total_vertices_x() as f32,
+                terrain.desc.total_vertices_z() as f32,
+                0.0,
+                0.0,
+                0.0,
+            ]);
+            count += 1;
+        }
+        // SOMNIUM_GROUND_BLEND_AB=1 (measuring its cost), as SOMNIUM_SNOW_AB: no blending in the frame=120, 360, ...
+        // blocks of a run with SOMNIUM_PROFILE_EVERY=120. `=captures` (proof stills): off until the run's first capture
+        // is written, then on, off, ... by each one written, so a walk naming every view twice shoots each pair, before
+        // and after, in one launch.
+        static GROUND_AB: std::sync::LazyLock<u8> =
+            std::sync::LazyLock::new(|| match std::env::var("SOMNIUM_GROUND_BLEND_AB").as_deref() {
+                Ok("1") => 1,
+                Ok("captures") => 2,
+                _ => 0,
+            });
+        let ab_off = match *GROUND_AB {
+            1 => (self.profiler.frame_index() + 60) / 120 % 2 == 1,
+            2 => crate::capture::captures_written() % 2 == 0,
+            _ => false,
+        };
+        ground[0] = if ab_off || surfaces_off { 0.0 } else { count as f32 };
+        ground[1] = self.ground_blend_default;
+        // SOMNIUM_GROUND_BLEND_SCALE=0.5 (tuning stills): every blend height, the materials' own and the scene's, times
+        // this, so a proof can show 0.3 m against 0.6 m without anyone's assets changing. 1 by default.
+        static GROUND_SCALE: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+            std::env::var("SOMNIUM_GROUND_BLEND_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0f32).max(0.0)
+        });
+        ground[2] = *GROUND_SCALE;
+        // Proof schedules by pair of captures (SOMNIUM_SURFACES_AB=captures shoots each view off, then on): pair k takes
+        // the k-th of SOMNIUM_GROUND_BLEND_OPENS (how far the band's occlusion and traced sky open toward the ground's)
+        // and of SOMNIUM_SHADING_DEBUG_CYCLE (a debug view), each list wrapping round.
+        static OPENS: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| {
+            env_floats("SOMNIUM_GROUND_BLEND_OPENS").unwrap_or_else(|| vec![GROUND_BLEND_OPEN])
+        });
+        let pair = crate::capture::captures_written() / 2;
+        ground[3] = OPENS[pair % OPENS.len()];
+        self.shading_pass.set_ground_blend(&ctx.queue, &ground);
 
         self.profiler.cpu_end();
         self.profiler.cpu_begin("Draw sort");
@@ -7595,6 +7712,46 @@ impl SomniumRenderer {
                 );
                 self.profiler.end(&mut encoder);
             }
+        }
+
+        // Proof schedules for the night camera (`camera_cycle`): one value per capture written, so one launch shoots
+        // today's camera and a night camera at the same eye.
+        if let Some(v) = camera_cycle("SOMNIUM_MIN_EV_CYCLE") {
+            self.eye_adaptation.min_ev100 = v.min(self.eye_adaptation.max_ev100);
+        }
+        if let Some(v) = camera_cycle("SOMNIUM_LOW_LIGHT_CYCLE") {
+            self.grading.low_light = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = camera_cycle("SOMNIUM_NOISE_CYCLE") {
+            self.grading.sensor_noise = v.clamp(0.0, 4.0);
+        }
+        if let Some(v) = camera_cycle("SOMNIUM_GLARE_CYCLE") {
+            self.grading.lens_glare = v.clamp(0.0, 0.2);
+        }
+        if let Some(v) = camera_cycle("SOMNIUM_GLINTS_CYCLE") {
+            self.light_glints = v.max(0.0);
+        }
+
+        // ── 7.85 Far lamps as steady points (sunscar-photoreal, 12 Nov 2026) ─────────
+        // Onto the resolved HDR, before the capture, the meter, bloom and the upscale: a lamp under a pixel lands as its
+        // own light shared among four pixels, so it holds steady and the lens's glare gives it a halo.
+        if self.light_glints > 0.0 {
+            self.profiler.begin(&mut encoder, "Light glints");
+            self.light_glints_pass.record(
+                &ctx.device,
+                &ctx.queue,
+                &mut encoder,
+                &self.postprocess_pass.hdr_view,
+                &self.vis_pass.depth_view,
+                &self.global_pool.cluster_grid.light_buffer,
+                self.glint_lights,
+                self.view_matrix,
+                self.proj_matrix,
+                self.camera_pos,
+                (self.render_width, self.render_height),
+                self.light_glints,
+            );
+            self.profiler.end(&mut encoder);
         }
 
         if capture_now && capture_after_taa {
