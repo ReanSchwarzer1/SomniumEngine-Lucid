@@ -59,6 +59,7 @@ impl<G: GameApp> Engine<G> {
             match cells::read_manifest(&manifest) {
                 Ok(list) => self.cell_streamer.cells = list,
                 Err(error) => {
+                    self.report_manifest_failure(&manifest, &error);
                     self.set_cell_status(owner, error);
                     return;
                 }
@@ -761,6 +762,22 @@ impl<G: GameApp> Engine<G> {
         self.cell_streamer.free_terrains = old.free_terrains;
         self.cell_streamer.terrain_resets = old.terrain_resets;
         somnium_asset::share_decoded_images(0);
+    }
+
+    /// The world's cell list could not be read, so no cell will load. The only trace used to be the streaming
+    /// component's status line (on 26-27 Nov a list naming 167 far tiles twice was dropped for 40 minutes and nobody
+    /// saw why the land was empty). Say it where the author looks: a toast, the Output Log and the log file. Once per
+    /// list: this branch runs when the list is first read.
+    fn report_manifest_failure(&mut self, manifest: &Path, error: &str) {
+        warn!(manifest = %manifest.display(), error, "cell streaming: the world's cell list could not be read; no cells will load");
+        let message = format!(
+            "The world's cells cannot load: {} could not be read ({error}). Nothing streams in until it is mended and the scene is opened again.",
+            manifest.display()
+        );
+        if let Some(ui) = self.ui_manager.as_mut() {
+            ui.append_log(&format!("[cells] {message}"));
+            ui.push_toast(&message);
+        }
     }
 
     fn set_cell_status(&mut self, owner: Entity, status: String) {
