@@ -1,6 +1,7 @@
 //!include "spot_cookie.wgsl"
 //!include "snow.wgsl"
 //!include "standing_water.wgsl"
+//!include "ground_blend.wgsl"
 // MORROWIND-C: composition is declared here rather than assembled by a
 // `format!` of `include_str!` calls at this pass's construction site. The
 // resolver (`somnium_shader`) emits each module once, in this order, and
@@ -1664,8 +1665,10 @@ fn gathered_light(surface: Surface, traced: TracedLight, sky: vec3<f32>) -> vec3
         return untraced;
     }
     let fine = surface.occlusion / (max(screen_occlusion, 0.004) * max(baked_sky_vis, 0.05));
-    gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
-    var gathered = sky * min(traced.sky, traced.contact) + traced.bounce;
+    // A blended mesh's band shades as the ground: its share of the sky, for the light it gathers and the sky it
+    // reflects, opens toward the ground's (ground_blend.wgsl).
+    gi_sky_seen = mix(1.0, saturate(mix(traced.sky, 1.0, ground_blend_open) / max(baked_sky_vis, 0.05)), traced.trust);
+    var gathered = sky * mix(min(traced.sky, traced.contact), 1.0, ground_blend_open) + traced.bounce;
     if traced.through > 0.0 {
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
             * (light.ibl_intensity * traced.through);
@@ -3228,6 +3231,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // made of. Both are true, but stacking two full-strength darkenings on
         // the same pixels would read as a painted-on shadow.
         surface.albedo = surface.albedo * mix(vec3(1.0), vec3(0.88, 0.97, 0.78), sheltered);
+        ground_blend_debug = vec3<f32>(sheltered,
+            log2(max(max(length(world_ddx), length(world_ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
 
         surface.occlusion = surface.occlusion * sky_vis;
         baked_sky_vis = sky_vis;
@@ -3310,6 +3315,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         apply_decals(&surface, hit_point, decal_froxel);
     }
 
+    // Meshes blending into the ground under them (ground_blend.wgsl; sunscar-photoreal, 11 Nov 2026): after paint and
+    // decals, before f0, wetness and snow. Off unless the material or the scene gives a blend height; never for cut-outs,
+    // foliage, hair, far ground (flags 2, 4, 16, 32, 64) or skin. The scene's height skips whatever sways: a plant's
+    // trunk carries its wind bend (`somnium_wind_bend`), and its root flare is geometry (the lead, 11 Nov); a material's
+    // own height still applies. ponytail: instances carry no moving/static flag, so the scene's default suits a world
+    // of static meshes; anything that moves near the ground (first-person arms, a carried lamp) sets
+    // somnium_ground_blend -1.
+    if material.terrain_index < 0 && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
+        && (material.flags & 118u) == 0u && material.subsurface <= 0.0 {
+        let scene_m = select(ground_blend.params.y, 0.0, material.wind_bend > 0.0);
+        let blend_m = select(scene_m, material.ground_blend, material.ground_blend != 0.0)
+            * length(instance.model[0].xyz) * ground_blend.params.z;
+        if blend_m > 0.0 {
+            surface = apply_ground_blend(surface, hit_point, geo_normal, blend_m);
+        }
+    }
     surface.f0       = mix(vec3<f32>(0.04), surface.albedo, surface.metallic);
     if material.terrain_index >= 0 {
         surface.f0 = surface.f0 + vec3<f32>(terrain_wet_f0);
@@ -3317,7 +3338,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // CONTROL-N. Meshes only: terrain already has XV-H's own wetness
         // path, driven by the same weather state one level up, and applying
         // both would darken the ground twice.
-        apply_wetness(&surface, material.porosity);
+        // A blended band's share is the ground's, whose albedo comes wet from the terrain's own material: the mesh's
+        // wetness on top darkened it twice, a third darker than the ground beside it in a dry noon (the looks keep
+        // the ground damp: MESH_BLENDING.md, step 0's albedo view).
+        apply_wetness(&surface, material.porosity * (1.0 - ground_blend_w));
     }
 
     // Water standing on level ground, and rain's rings on it (standing_water.wgsl; Sunscar weather, 11 Nov 2026):
@@ -3395,18 +3419,33 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // blocker loads + 24 compares (and the 12-step contact march inside
     // `sample_shadow`) still ran on every terrain pixel. That is why turning
     // hex/POM off did not move Shading ms — those were not the 40 ms.
-    let traced = textureLoad(restir_vis, pixel_coords, 0);
+    // A blended band stands for the ground beside its foot, and is lit as that ground: where its ground point is seen
+    // (ground_blend.wgsl), the sun's visibility is looked up there, as its sky and its gathered light already are. At
+    // the face the contact march grazes along the wall and the cascades see the wall's own depth, which left the band
+    // 5% under the soil's sun beside it (19 Nov). Over the band's top edge (weight under a half) the face keeps its own.
+    var sun_at = hit_point;
+    var sun_normal = shadow_normal;
+    var sun_depth = view_depth;
+    var sun_pixel = in.clip_pos.xy;
+    var traced = textureLoad(restir_vis, pixel_coords, 0);
+    if ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
+        sun_at = ground_blend_point;
+        sun_normal = ground_blend_normal;
+        sun_depth = -(view.view * vec4<f32>(ground_blend_point, 1.0)).z;
+        sun_pixel = ground_blend_pixel;
+        traced = textureLoad(restir_vis, vec2<i32>(ground_blend_pixel), 0);
+    }
     var shadow_factor: f32;
     if (cluster_params.shading_mode & 16u) != 0u {
         // Hybrid (Sunscar, 6 Nov 2026): the traced sun covers opaque casters (TLAS mask 0x1); the cascades hold only
         // what it does not: cut-out leaf and grass cards (alpha-tested in the shadow pass, so light dapples through
         // them at a fraction of an alpha-tested ray's cost) and whatever is left out of the traced scene, as ground
         // cover is (`rays_shade_opaque`, renderer.rs). Faded out over the last cascade's last 15%.
-        let raster = sample_shadow(hit_point, shadow_normal, view_depth, in.clip_pos.xy);
-        let reach = smoothstep(0.85, 1.0, view_depth / max(light.cascade_splits.w, 1.0));
+        let raster = sample_shadow(sun_at, sun_normal, sun_depth, sun_pixel);
+        let reach = smoothstep(0.85, 1.0, sun_depth / max(light.cascade_splits.w, 1.0));
         shadow_factor = traced.r * mix(raster, 1.0, reach) * terrain_parallax_shadow_factor;
     } else {
-        shadow_factor = sample_shadow(hit_point, shadow_normal, view_depth, in.clip_pos.xy)
+        shadow_factor = sample_shadow(sun_at, sun_normal, sun_depth, sun_pixel)
             * terrain_parallax_shadow_factor;
     }
     // Phase TSUSHIMA-F1: micro-shadowing. Folded in here for the same reason
@@ -3758,8 +3797,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // held under it the crowns went black. A leaf here is any two-sided cut-out. The foliage flag will not do:
         // it marks a sidecar mask, and a grown tree's leaves are cut out by their glTF's own alpha mode.
         let thin_leaf = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0;
-        let gi_texel = gi_upsample(in.clip_pos.xy, length(hit_point - view.camera_pos),
+        var gi_texel = gi_upsample(in.clip_pos.xy, length(hit_point - view.camera_pos),
             select(screen_occlusion, 1.0, thin_leaf), select(0.0, material.transmission, thin_leaf));
+        // A blended band gathers what its ground point's own pixel gathered (ground_blend.wgsl): the face's rays saw
+        // the sky and the bounce of a wall, not of the ground at its foot.
+        if ground_blend_seen > 0.0 {
+            let g = gi_upsample(ground_blend_pixel, ground_blend_dist, ground_blend_contact, 0.0);
+            gi_texel = TracedLight(mix(gi_texel.bounce, g.bounce, ground_blend_w), mix(gi_texel.sky, g.sky, ground_blend_w),
+                mix(gi_texel.trust, g.trust, ground_blend_w), mix(gi_texel.contact, g.contact, ground_blend_w),
+                gi_texel.through);
+        }
         var ambient = evaluate_ibl(surface, gi_texel);
         if (material.flags & 8u) != 0u {
             ambient += eye_glint(surface, ambient);
@@ -3801,7 +3848,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if (extra_flags & 2u) != 0u {
             let aux_uv = (vec2<f32>(pixel_coords) + 0.5) / vec2<f32>(textureDimensions(vis_buffer));
             let spec_gi = textureSampleLevel(lighting_aux, default_sampler, aux_uv, 0.0);
-            let spec_w = spec_gi.a * saturate(1.0 - surface.roughness);
+            // A blended band reflects the sky along its own normal, not the face's traced mirror (ground_blend.wgsl).
+            let spec_w = spec_gi.a * saturate(1.0 - surface.roughness) * (1.0 - ground_blend_w);
             let n_dot_v = max(dot(surface.normal, surface.view_dir), 1e-4);
             let traced_spec = spec_gi.rgb
                 * env_brdf_approx(surface.f0, surface.roughness, n_dot_v)
@@ -4045,6 +4093,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let leaf = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0;
         let gi = gi_upsample(in.clip_pos.xy, length(hit_point - view.camera_pos), 1.0, 1.0);
         return vec4<f32>(material.transmission, select(0.0, 1.0, leaf), gi.through, 1.0);
+    }
+
+    // 38: the blended band, as numbers for a linear capture (`.somcap`): red its weight w, green how far its sky and
+    // occlusion opened toward the ground's (ground_blend.wgsl; 0 off the band, and 0 where the ground point is seen),
+    // blue 1 where its ground point shows on screen and lends it its light.
+    if dbg > 37.5 && dbg < 38.5 {
+        return vec4<f32>(ground_blend_w, ground_blend_open, ground_blend_seen, 1.0);
+    }
+    // 39: the band against the ground beside it (ground_blend.wgsl `ground_blend_debug`): red the sheltered share of
+    // the ground's tint, green the texture footprint's longer side (log2 mm / 10), blue the terrain's index / 64.
+    if dbg > 38.5 && dbg < 39.5 {
+        return vec4<f32>(ground_blend_debug, 1.0);
     }
 
     // Phase 24AB: lighting debug views (24–31). 0–23 remain the existing
