@@ -32,7 +32,12 @@ isometric RPG.
   </tr>
 </table>
 
-<!-- editor screenshot: to come -->
+<p align="center">
+  <img src="docs/media/lucid_editor_sunscar.jpg" width="100%"
+       alt="The Lucid editor open on Sunscar's world: the Tools and agent panel on the left, the viewport on ruins below a chalk hill, the Outliner and Details on the right, the Content Drawer below">
+</p>
+<p align="center"><em>The editor as it opens on Sunscar's world (33,674 objects streamed in), at the game's Play start.
+The Outliner, Details, Content Drawer and the agents' authoring bridge sit around the viewport.</em></p>
 
 ## Lucid or Somnium?
 
