@@ -104,6 +104,8 @@ struct VOut {
     @location(5) @interpolate(flat) flake: f32,
     /// Its sprite layer, and 1 or -1: a flake's shape is mirrored on half the flakes.
     @location(6) @interpolate(flat) sprite: vec2<f32>,
+    /// How much of a flake is left where the picture behind it is open sky: 1 near the eye, less far off.
+    @location(7) sky_fade: f32,
 }
 
 @vertex
@@ -238,16 +240,6 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         // by pi; sunscar-particles, 27 Nov), and by the sun through them.
         radiance = 0.85 * (0.65 * sky + 0.35 * land + sun * (0.25 + 0.5 * max(dot(toward, normalize(pp.sun_direction)), 0.0)) / PRECIP_PI);
     }
-    if pp.kind > 0.5 {
-        // Seen through the air between: a flake or a grain far off takes the colour of what lies behind it, as the
-        // haze does, and only the near ones stand out. Without it the far box's flakes were as crisp as the near ones
-        // and read as dark dashes against a white-out (play_e59's blizzard at the piazza, 28 Nov), and dust grains as
-        // scratches over a clear sky from the summit (p22). Not rain: a drop is a lens and shows that already.
-        let behind = textureSampleLevel(env_cube, env_sampler, toward, 4.0).rgb;
-        let near = max(pp.extent.x, 1.0);
-        let haze = 0.85 * pow(clamp((distance - near) / (near * 8.0), 0.0, 1.0), 0.7);
-        radiance = mix(radiance, behind, haze);
-    }
     for (var i = 0; i < 4; i = i + 1) {
         if pp.flash_pos[i].w > 0.5 {
             let to_flash = pp.flash_pos[i].xyz - (here + pp.camera_pos);
@@ -279,6 +271,11 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     out.flake = select(0.0, 1.0, (pp.kind > 0.5 && pp.kind < 1.5) || pp.kind > 2.5);
     let pick = hash3(drop * 7u + 3u);
     out.sprite = vec2<f32>(pp.extra.z + min(floor(pick.x * pp.extra.w), max(pp.extra.w - 1.0, 0.0)), select(1.0, -1.0, pick.y < 0.5));
+    // Against the open sky a flake far off is lost in the bright air it falls through, as in a white-out: only the
+    // near ones show (in play_e59's blizzard every far flake read as a dark dash on the sky; the lead, 28 Nov 05:10).
+    // Not rain: a drop already shows the sky it refracts.
+    let near = max(pp.extent.x, 1.0);
+    out.sky_fade = select(1.0, 1.0 - 0.9 * smoothstep(0.25 * near, 1.5 * near, distance), pp.kind > 0.5);
     return out;
 }
 
@@ -304,7 +301,12 @@ fn fs_main(in: VOut) -> FOut {
     let shape = textureSample(sprites, sprite_sampler, uv, i32(in.sprite.x)).a;
     body = select(body, shape, pp.extra.y > 0.5);
     // The shape after the clamp: a far drop that stands for many covers fully, and its edge must still fall away.
-    let cover = min(in.cover * 1.5, 1.0) * body;
+    var cover = min(in.cover * 1.5, 1.0) * body;
+    // Reversed depth: 0 where nothing of the scene lies behind the pixel, the sky.
+    let behind = textureLoad(scene_depth, vec2<i32>(in.clip.xy), 0);
+    if behind <= 0.0 {
+        cover = cover * in.sky_fade;
+    }
     if cover <= 0.0 {
         discard;
     }
