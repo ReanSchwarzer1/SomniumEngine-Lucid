@@ -22,6 +22,23 @@ pub enum ToastMessage {
     PushError(String),
     /// Dismiss the oldest sticky toast — what a click on one does.
     DismissOldest,
+    /// The 3D view's rectangle: toasts stack in its lower right corner, so they never lie over the Content Drawer's
+    /// buttons or a panel's controls.
+    Anchor(Rect),
+}
+
+/// Room left under the lowest toast in the 3D view: its axis widget sits in the lower right corner.
+const VIEW_BOTTOM_CLEARANCE: f32 = 96.0;
+/// A view smaller than this cannot hold a toast stack; they go to the window's corner then.
+const VIEW_MIN: Vec2 = Vec2::new(240.0, 200.0);
+
+/// Where the toasts stack, and the y the lowest one ends at: the 3D view's lower right corner above its axis widget
+/// when the view is known and big enough, otherwise the window's corner above the status bar.
+fn stack_area(window: Rect, view: Option<Rect>) -> (Rect, f32) {
+    match view.filter(|v| v.w >= VIEW_MIN.x && v.h >= VIEW_MIN.y && v.w.is_finite() && v.h.is_finite()) {
+        Some(v) => (v, v.y + v.h - VIEW_BOTTOM_CLEARANCE),
+        None => (window, window.y + window.h - 48.0),
+    }
 }
 
 /// One toast. `sticky` is the whole of the CONTROL-I change: a sticky toast is
@@ -47,6 +64,8 @@ fn lifetime() -> Duration {
 pub struct ToastHost {
     items: Vec<Toast>,
     font_id: u8,
+    /// The 3D view's rectangle, once the shell has said it.
+    anchor: Option<Rect>,
 }
 
 impl ToastHost {
@@ -93,7 +112,7 @@ impl Control for ToastHost {
                 toast.sticky || now.duration_since(toast.raised) < lifetime()
             })
             .collect();
-        let mut bottom = b.y + b.h - 48.0;
+        let (area, mut bottom) = stack_area(b, self.anchor);
         for toast in visible.iter().rev() {
             let text = &toast.text;
             let age = now.duration_since(toast.raised).as_secs_f32();
@@ -104,7 +123,7 @@ impl Control for ToastHost {
             } else {
                 230
             };
-            let width = (b.w - 32.0).clamp(80.0, 420.0);
+            let width = (area.w - 32.0).clamp(80.0, 420.0);
             let lines = crate::widgets::text::wrap_lines(text, width - 24.0, |line| {
                 ctx.font_atlas.measure_text(line, 12.0, self.font_id).x
             });
@@ -121,9 +140,9 @@ impl Control for ToastHost {
                 .fold(0.0, f32::max)
                 + 24.0)
                 .clamp(120.0f32.min(width), width);
-            let x = b.x + b.w - w - 16.0;
+            let x = area.x + area.w - w - 16.0;
             let y = bottom - h;
-            if y < b.y {
+            if y < area.y {
                 break;
             }
             bottom = y - 8.0;
@@ -202,6 +221,10 @@ impl Control for ToastHost {
                 }
                 msg.handled = true;
             }
+            Some(ToastMessage::Anchor(view)) => {
+                self.anchor = Some(*view);
+                msg.handled = true;
+            }
             None => {}
         }
         self.prune();
@@ -230,6 +253,7 @@ impl ToastHostBuilder {
             Box::new(ToastHost {
                 items: Vec::new(),
                 font_id: self.font_id,
+                anchor: None,
             }),
         )
     }
@@ -243,7 +267,26 @@ mod tests {
         ToastHost {
             items: Vec::new(),
             font_id: 0,
+            anchor: None,
         }
+    }
+
+    /// Toasts stack in the 3D view's lower right corner, above its axis widget: before, they stood in the window's
+    /// corner, over the Content Drawer's buttons. With no view, or one too small, the window's corner stays.
+    #[test]
+    fn toasts_stack_in_the_view_not_over_the_drawer() {
+        let window = Rect::new(0.0, 0.0, 1600.0, 900.0);
+        // The gym's layout: the view between the side panels, the drawer below it from y 655.
+        let view = Rect::new(286.0, 68.0, 969.0, 584.0);
+        let (area, bottom) = stack_area(window, Some(view));
+        assert_eq!(area, view);
+        assert!(bottom < 655.0 - 90.0, "the lowest toast must end above the axis widget and the drawer");
+        assert!(bottom > view.y + view.h / 2.0, "toasts stay in the lower half of the view");
+        assert_eq!(stack_area(window, None), (window, 852.0));
+        assert_eq!(stack_area(window, Some(Rect::new(0.0, 0.0, 100.0, 50.0))).0, window);
+        let mut anchored = host();
+        push(&mut anchored, ToastMessage::Anchor(view));
+        assert_eq!(anchored.anchor, Some(view));
     }
 
     fn push(host: &mut ToastHost, message: ToastMessage) {
