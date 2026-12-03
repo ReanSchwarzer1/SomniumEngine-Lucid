@@ -39,4 +39,24 @@ fn refused_bodies_destroy_quietly() {
     });
     assert!(again.is_valid());
     world.destroy_body(again);
+    drop(world);
+
+    // The default cap holds Celestine at the film's peak: 18,118 building boxes plus a margin (20,000), all given.
+    let mut city = PhysicsWorld::new(PhysicsConfig::default());
+    let boxes: Vec<BodyId> = (0..20_000)
+        .map(|i| {
+            city.create_body(RigidBodyDescriptor {
+                shape: ColliderShape::Box { half_extents: Vec3::new(2.0, 3.0, 0.3) },
+                position: Vec3::new((i % 200) as f32 * 5.0, 0.0, (i / 200) as f32 * 5.0),
+                motion_type: MotionType::Static,
+                object_layer: LAYER_NON_MOVING,
+                ..Default::default()
+            })
+        })
+        .collect();
+    assert!(boxes.iter().all(|b| b.is_valid()), "the default cap refused a city box");
+    city.optimize_broad_phase();
+    for b in boxes {
+        city.destroy_body(b);
+    }
 }
