@@ -2905,11 +2905,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 tint = mix(mix(vec3<f32>(0.15, 0.13, 0.065), grass_tint, 0.25), top, smoothstep(head_from, head_from + 0.04, along));
             }
             tint = mix(tint, tint * vec3<f32>(1.2, 1.0, 0.62), 0.5 * smoothstep(0.8, 1.0, along) * grass_green);
-            // The foot, by the blade's root shade (the habitat's, deeper in a tuft and under tall grass): from 0.55 of
-            // the tint in thin short turf to 0.3 under a dense tall tuft. The power is 0.7: with 0.85 and a straight
-            // occlusion the middle of a blade was a quarter darker than round 3's and the swards went grey (4c, 4e).
-            let foot = mix(0.55, 0.3, saturate((grass_root_ao - 0.3) / 0.4));
-            surface.albedo *= tint * mix(foot, 1.25, pow(along, 0.7));
+            surface.albedo *= tint * mix(0.55, 1.2, pow(along, 0.6));
         } else {
             surface.albedo *= grass_tint * mix(0.6, 1.1, pow(saturate(uv.y), 0.6));
         }
