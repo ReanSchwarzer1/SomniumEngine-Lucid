@@ -3103,6 +3103,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let foliage_roughness_floor = mix(0.6, 0.35, foliage_ndv);
         surface.roughness = max(surface.roughness, foliage_roughness_floor);
     }
+    // A leaf card is any two-sided cut-out (as `thin_leaf` below; the foliage flag marks a sidecar mask only).
+    // Debug view 48 keeps the plain Fresnel on it, to compare in one exe.
+    brdf_leaf_card = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0 && dbg != 48.0;
 
     // ── Terrain (Phase 25A-2) ────────────────────────────────────────────────
     //

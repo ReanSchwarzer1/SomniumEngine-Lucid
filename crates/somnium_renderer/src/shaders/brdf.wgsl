@@ -71,6 +71,12 @@ fn get_angular_info(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> AngularInfo {
 var<private> brdf_multiscatter: bool = false;
 var<private> brdf_rough_diffuse: bool = false;
 var<private> brdf_micro_shadow: bool = false;
+/// The surface is a leaf card: one flat sheet standing for many leaves at many angles. A light's lobe on it then
+/// takes the Fresnel `evaluate_ibl_ms` gives the sky's reflection, bounded by roughness. With plain Schlick a whole
+/// card seen towards the sun turned pale grey-white (evidence/weather/w64_churn/c_churn_a.png, 3 Dec 2026): about
+/// 0.07 of the sun's light, colourless, against 0.03 at most for the leaf's own colour. Off by default, as the three
+/// above; `shading.wgsl` sets it a pixel.
+var<private> brdf_leaf_card: bool = false;
 
 /// The split-sum scale/bias pair — Karis' mobile approximation, via Lazarov.
 ///
@@ -263,7 +269,11 @@ fn evaluate_brdf_area_lobe(surface: Surface, l: vec3<f32>, angular_radius: f32) 
 
     let D = D_GGX(angular.n_dot_h, spec_roughness);
     let V = V_SmithGGX(angular.n_dot_v, angular.n_dot_l, spec_roughness);
-    let F = F_Schlick(surface.f0, angular.v_dot_h);
+    var F = F_Schlick(surface.f0, angular.v_dot_h);
+    if brdf_leaf_card {
+        let f90 = max(vec3<f32>(1.0 - surface.roughness), surface.f0);
+        F = surface.f0 + (f90 - surface.f0) * pow(saturate(1.0 - angular.v_dot_h), 5.0);
+    }
     var Fr = D * V * F * energy;
 
     let kS = F;
