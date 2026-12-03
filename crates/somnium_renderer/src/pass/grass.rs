@@ -22,6 +22,8 @@
 //! `SOMNIUM_GPU_GRASS=0` turns it off (the A/B). `SOMNIUM_GRASS_CAP` (blades per m², 3000), `SOMNIUM_GRASS_LOD` (full
 //! density within, 5 m), `SOMNIUM_GRASS_RANGE` (300 m) and `SOMNIUM_GRASS_MIN_PX` (1.0) tune it;
 //! `SOMNIUM_GRASS_TABLE` names another table. `SOMNIUM_GRASS_LOG=1` logs the tile list every 240 frames.
+//! `SOMNIUM_GRASS_REAL=0` gives the look before 3 Dec 2026 exactly (no clumping, seed heads, flowers, per-blade
+//! light or gust field): `look.y` for the gen, the material's `reserved` for shading, and the record's signs.
 
 use crate::instance::GpuInstanceData;
 use crate::material::pool::{
@@ -330,6 +332,8 @@ struct Knobs {
     min_px: f32,
     width: f32,
     log: bool,
+    /// `SOMNIUM_GRASS_REAL` (on unless "0"): the 3 Dec variation and light.
+    real: bool,
 }
 
 fn env_f32(name: &str, default: f32) -> f32 {
@@ -346,6 +350,7 @@ impl Knobs {
             // 1.6 x the table's widths, 1/1.6 as many: true widths read as hair at 3-8 m (fr_gg_1, 19 Nov).
             width: env_f32("SOMNIUM_GRASS_WIDTH", 1.6),
             log: std::env::var("SOMNIUM_GRASS_LOG").as_deref() == Ok("1"),
+            real: std::env::var("SOMNIUM_GRASS_REAL").map(|v| v.trim() != "0").unwrap_or(true),
         }
     }
 
@@ -471,8 +476,8 @@ impl GrassPass {
             tracing::warn!("GPU grass: the geometry pool has no room for {total} blades; no grass");
             return None;
         };
-        let material_id = materials.add_material(queue, grass_material());
         let knobs = Knobs::from_env();
+        let material_id = materials.add_material(queue, grass_material(knobs.real));
         let compute = wgpu::ShaderStages::COMPUTE;
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let gen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -896,7 +901,7 @@ impl GrassPass {
             planes,
             lod: [k.d_lod, k.range, k.range * 0.82, k.cap],
             seg: [NEAR_M, MID_M, k.min_px, per_cell as f32],
-            look: [k.width, 0.0, 0.0, 0.0],
+            look: [k.width, if k.real { 1.0 } else { 0.0 }, 0.0, 0.0],
             hiz: [hiz_w as f32, hiz_h as f32, hiz_mips as f32, if hiz.is_some() { 1.0 } else { 0.0 }],
             base: [self.span, CAPACITY[0], CAPACITY[1], CAPACITY[2]],
             misc: [self.tile_scratch.len() as u32, self.chunk_count, self.table.habitats.len() as u32, self.frame],
@@ -1022,7 +1027,8 @@ fn rect_distance(origin: glam::Vec3, size: glam::Vec2, eye: glam::Vec3) -> f32 {
 }
 
 /// The grass instance's material: two-sided foliage (its pixels shade and count as foliage), wind on, no maps.
-fn grass_material() -> GpuMaterial {
+/// `real` sets `reserved` to 1: `shading.wgsl` then lights each blade by its own state (`SOMNIUM_GRASS_REAL`).
+fn grass_material(real: bool) -> GpuMaterial {
     GpuMaterial {
         base_color: [1.0, 1.0, 1.0, 1.0],
         roughness: 0.55,
@@ -1048,7 +1054,7 @@ fn grass_material() -> GpuMaterial {
         // 0.1 m in a 4 m/s wind.
         wind: [2.0, 0.03],
         subsurface: 0.0,
-        reserved: 0.0,
+        reserved: if real { 1.0 } else { 0.0 },
     }
 }
 
