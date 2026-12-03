@@ -72,7 +72,9 @@ impl DropAcceptance {
 pub enum DropRequest {
     SpawnModels {
         assets: Vec<AssetId>,
-        at: [f32; 3],
+        /// The terrain under the cursor, if any. The editor puts the model on the nearest surface under the cursor
+        /// (terrain, a rock, a roof), so a drop is never refused for want of terrain.
+        at: Option<[f32; 3]>,
     },
     AssignMaterial {
         asset: AssetId,
@@ -335,7 +337,7 @@ pub fn semantic_request(
             match db.get(first).map(|r| r.kind) {
                 Some(somnium_asset::database::AssetKind::Mesh) => Ok(DropRequest::SpawnModels {
                     assets,
-                    at: terrain_hit.ok_or("Point at terrain to place this model")?,
+                    at: *terrain_hit,
                 }),
                 // CONTROL-O's gesture. `Alt` is expressible here at all only
                 // because CONTROL-A1 put modifiers on the input message; the
@@ -405,11 +407,8 @@ pub fn acceptance_for(
                     somnium_asset::database::AssetKind::Material
                         | somnium_asset::database::AssetKind::Script
                 ),
-                DropTarget::Viewport {
-                    entity,
-                    terrain_hit,
-                } => match kind {
-                    somnium_asset::database::AssetKind::Mesh => terrain_hit.is_some(),
+                DropTarget::Viewport { entity, .. } => match kind {
+                    somnium_asset::database::AssetKind::Mesh => true,
                     somnium_asset::database::AssetKind::Material
                     | somnium_asset::database::AssetKind::Script => entity.is_some(),
                     somnium_asset::database::AssetKind::Scene => true,
@@ -587,7 +586,22 @@ mod tests {
             ),
             Ok(DropRequest::SpawnModels {
                 assets: vec![id("ship.glb"), id("hull.glb")],
-                at: [1.0, 2.0, 3.0],
+                at: Some([1.0, 2.0, 3.0]),
+            })
+        );
+        // A model needs no terrain: over a rock, a roof or the sky it is still taken, and the editor finds the
+        // surface itself.
+        assert_eq!(
+            drop(
+                DragPayload::Assets(vec![id("ship.glb")]),
+                DropTarget::Viewport {
+                    entity: None,
+                    terrain_hit: None
+                },
+            ),
+            Ok(DropRequest::SpawnModels {
+                assets: vec![id("ship.glb")],
+                at: None,
             })
         );
 
@@ -746,10 +760,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A mesh needs terrain under the pointer, and saying so is the adorner's
-    /// job. Rejecting before the button comes up is the whole point.
+    /// A mesh needs no terrain under the pointer (3 Dec 2026): over a rock, a
+    /// roof or the sky the drop is taken, and the editor puts the model on the
+    /// nearest surface under the cursor itself.
     #[test]
-    fn mesh_without_a_terrain_hit_is_rejected_with_a_reason() {
+    fn mesh_without_a_terrain_hit_is_taken() {
         let (root, db) = route_fixture();
         let payload = DragPayload::Assets(vec![id("ship.glb")]);
         let target = DropTarget::Viewport {
@@ -757,9 +772,8 @@ mod tests {
             terrain_hit: None,
         };
         let acceptance = acceptance_for(&db, &payload, target);
-        assert_eq!(acceptance.effect, DropEffect::Forbidden);
-        assert!(!acceptance.can_drop());
-        assert!(acceptance.reason.is_some());
+        assert!(acceptance.can_drop());
+        assert!(acceptance.reason.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

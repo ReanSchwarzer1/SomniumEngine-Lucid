@@ -567,6 +567,14 @@ impl<G: GameApp> Engine<G> {
         Some(Surfaces { members, index, terrains, boxes })
     }
 
+    /// The point on the nearest surface along a ray (terrain, any mesh in the loaded world, a static box): where a
+    /// model dropped from the Content Drawer lands. Builds the world's mesh index once: for a drop, not per frame.
+    pub(crate) fn surface_point(&mut self, origin: glam::Vec3, direction: glam::Vec3) -> Option<glam::Vec3> {
+        let surfaces = self.gather_surfaces(HashSet::new(), &[])?;
+        let hit = self.carry_ray(&surfaces, origin, direction, CARRY_REACH, false)?;
+        Some(origin + direction * hit.distance)
+    }
+
     /// The point on the nearest surface under the cursor, the carried things left out.
     fn carry_cursor_point(&mut self, surfaces: &Surfaces) -> Option<glam::Vec3> {
         let (origin, direction) = self.cursor_ray()?;

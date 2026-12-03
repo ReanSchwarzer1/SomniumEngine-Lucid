@@ -1300,7 +1300,7 @@ impl<G: GameApp> Engine<G> {
                     let path = host
                         .project
                         .resolve(Path::new(required(&request.params, "path")?))?;
-                    self.queue_import_model(path, vec3(&request.params, "position", [0.0; 3])?);
+                    self.queue_import_model(path, vec3(&request.params, "position", [0.0; 3])?, None);
                     if self.import_job.is_none() {
                         return Err("Import queue rejected the job".into());
                     }

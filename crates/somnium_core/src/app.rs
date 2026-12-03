@@ -1293,6 +1293,9 @@ pub struct Engine<G: GameApp> {
         )>,
     >,
     import_spawn_at: [f32; 3],
+    /// The cursor's ray when a model was dropped from the Content Drawer: the import lands on the nearest surface
+    /// along it.
+    import_spawn_ray: Option<(glam::Vec3, glam::Vec3)>,
     external_import_job: Option<JobHandle<Vec<(std::path::PathBuf, std::path::PathBuf)>>>,
     /// CONTROL-F: an ordered selection with a primary. Single-selection
     /// call sites read and write `selection.primary`; everything that means
@@ -2060,6 +2063,7 @@ impl<G: GameApp + 'static> Engine<G> {
             material_sessions: std::collections::HashMap::new(),
             import_job: None,
             import_spawn_at: [0.0; 3],
+            import_spawn_ray: None,
             external_import_job: None,
             selection: crate::selection::Selection::default(),
             outliner_order: Vec::new(),
@@ -8430,10 +8434,20 @@ impl<G: GameApp> Engine<G> {
         else {
             return; // cancelled
         };
-        self.queue_import_model(path, [0.0; 3]);
+        self.queue_import_model(path, [0.0; 3], None);
     }
 
-    fn queue_import_model(&mut self, path: std::path::PathBuf, at: [f32; 3]) {
+    /// A model dropped at the cursor (from the Content Drawer, or the editor script's `drop=`): it lands on the
+    /// nearest surface under the cursor; pointing at no surface at all, ten metres out along the cursor.
+    pub(crate) fn drop_model(&mut self, path: std::path::PathBuf, terrain: Option<[f32; 3]>) {
+        let ray = self.cursor_ray();
+        let at = terrain
+            .or_else(|| ray.map(|(origin, direction)| (origin + direction * 10.0).to_array()))
+            .unwrap_or([0.0; 3]);
+        self.queue_import_model(path, at, ray);
+    }
+
+    fn queue_import_model(&mut self, path: std::path::PathBuf, at: [f32; 3], ray: Option<(glam::Vec3, glam::Vec3)>) {
         if self.import_job.is_some() {
             if let Some(ui) = self.ui_manager.as_mut() {
                 ui.push_toast("An import is already running");
@@ -8441,6 +8455,7 @@ impl<G: GameApp> Engine<G> {
             return;
         }
         self.import_spawn_at = at;
+        self.import_spawn_ray = ray;
         let path_str = path.to_string_lossy().to_string();
         let worker_path = path_str.clone();
         let content_root = self.config.content_root.clone();
@@ -8541,6 +8556,12 @@ impl<G: GameApp> Engine<G> {
         material_assets: Vec<somnium_asset::database::AssetId>,
         stamp: Option<import_cache::SourceStamp>,
     ) {
+        // A drop lands on the nearest surface along the cursor's ray at the drop (terrain, a rock, a roof).
+        let offset = self
+            .import_spawn_ray
+            .take()
+            .and_then(|(origin, direction)| self.surface_point(origin, direction))
+            .unwrap_or(glam::Vec3::from_array(self.import_spawn_at));
         let Some((renderer, render_ctx)) = self.renderer.as_mut().zip(self.render_ctx.as_ref())
         else {
             warn!("Cannot import before the renderer is ready");
@@ -8575,9 +8596,10 @@ impl<G: GameApp> Engine<G> {
         }
 
         let count = uploaded.len();
-        let offset = glam::Vec3::from_array(self.import_spawn_at);
-        let mut commands: Vec<Box<dyn crate::editor_commands::EditorCommand>> =
-            Vec::with_capacity(count);
+        // More than one part: one object, its parts under a root at the drop point, so it is picked, moved and
+        // deleted whole.
+        let grouped = count > 1;
+        let mut parts: Vec<EntitySnapshot> = Vec::with_capacity(count);
         let source_path = std::path::Path::new(&path_str);
         let source = self
             .config
@@ -8614,7 +8636,7 @@ impl<G: GameApp> Engine<G> {
                     ]),
                 )],
                 transform: Some(Transform {
-                    translation: translation + offset,
+                    translation: if grouped { translation } else { translation + offset },
                     rotation,
                     scale,
                 }),
@@ -8647,16 +8669,32 @@ impl<G: GameApp> Engine<G> {
                 parent: None,
                 children: None,
             };
-            commands.push(Box::new(CreateEntityCmd::new(snapshot)));
+            parts.push(snapshot);
         }
-        self.undo_stack.push(
+        let command: Box<dyn crate::editor_commands::EditorCommand> = if grouped {
+            let mut root = parts[0].clone();
+            root.reflected = Vec::new();
+            root.mesh = None;
+            root.mat = None;
+            root.name = Some(Name::new(
+                &source_path.file_stem().map_or("Model".into(), |stem| stem.to_string_lossy()),
+            ));
+            root.transform = Some(Transform {
+                translation: offset,
+                rotation: glam::Quat::IDENTITY,
+                scale: glam::Vec3::ONE,
+            });
+            Box::new(crate::editor_commands::CreateModelCmd::new(root, parts))
+        } else {
             Box::new(crate::editor_commands::CommandGroup::new(
                 "Import Model",
-                commands,
-            )),
-            &mut self.world,
-            &mut self.selection.primary,
-        );
+                parts
+                    .into_iter()
+                    .map(|snapshot| Box::new(CreateEntityCmd::new(snapshot)) as Box<dyn crate::editor_commands::EditorCommand>)
+                    .collect(),
+            ))
+        };
+        self.undo_stack.push(command, &mut self.world, &mut self.selection.primary);
 
         info!("Imported {} ({} mesh nodes)", path_str, count);
         self.scene_dirty = true;
@@ -11697,7 +11735,7 @@ impl<G: GameApp> Engine<G> {
                             .and_then(|id| self.asset_gate.published().and_then(|db| db.get(*id)))
                             .map(|r| r.absolute_path.clone())
                         {
-                            self.queue_import_model(path, at);
+                            self.drop_model(path, at);
                         }
                     }
                     DropRequest::ImportExternal { files, folder } => {
