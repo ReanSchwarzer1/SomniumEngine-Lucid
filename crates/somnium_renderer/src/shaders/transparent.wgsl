@@ -153,6 +153,8 @@ struct ClusterParams {
 @group(1) @binding(2) var env_sampler: sampler;
 // The opaque scene as it stood before this pass, for refraction.
 @group(1) @binding(3) var scene_color: texture_2d<f32>;
+// The opaque depth (reversed-Z), bound read-only as the pass's own depth test is: what the panes reflect.
+@group(1) @binding(4) var scene_depth: texture_depth_2d;
 
 const ENV_MAX_MIP: f32 = 5.0;
 
@@ -205,6 +207,11 @@ struct Glass {
     /// How far the normal map bends it from the mesh's own, 0..1: flat glass
     /// does not visibly refract, a crack or a ripple does.
     bend: f32,
+    /// The sky cube's mirror reflection and the Fresnel that weighs it inside
+    /// `surface`, so the sorted path can put the scene in the sky's place.
+    env: vec3<f32>,
+    fresnel: vec3<f32>,
+    roughness: f32,
 }
 
 /// GGX normal distribution, with the lobe floored so a point light on
@@ -368,7 +375,96 @@ fn shade(in: VOut, front: bool) -> Glass {
     out.through = (vec3<f32>(1.0) - fresnel) * (1.0 - alpha) * tint;
     out.normal = n;
     out.bend = bend;
+    out.env = env;
+    out.fresnel = fresnel;
+    out.roughness = roughness;
     return out;
+}
+
+/// A view point's distance in front of the camera.
+fn glass_view_depth(p: vec3<f32>) -> f32 {
+    return -(view.view * vec4<f32>(p, 1.0)).z;
+}
+
+/// What the opaque scene shows along a pane's mirror ray, and how much of the
+/// sky cube it replaces (0 = nothing found, keep the sky).
+///
+/// The sky cube alone made every street's panes pale: seen 70-80 degrees off
+/// their normal they mirror the bright horizon at a Fresnel of 0.25-0.5, where
+/// real panes show the dark houses opposite (sunscar-photoreal, FIX_LATER
+/// 28 Nov 07:40). The ray is marched in world space in growing steps against
+/// the depth the pass already tests with, then refined; a hit returns the
+/// scene copy's colour there. Off-screen and past 60 m the sky stays.
+fn glass_ssr(p: vec3<f32>, r: vec3<f32>, frag: vec2<f32>) -> vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(scene_depth));
+    let dims_i = vec2<i32>(dims) - vec2<i32>(1);
+    // A per-pixel offset into the first step breaks the steps' banding into noise TAA settles.
+    let jitter = fract(52.9829189 * fract(dot(frag, vec2<f32>(0.06711056, 0.00583715))));
+    var t_prev = 0.0;
+    var t = 0.12 * (1.0 + jitter);
+    for (var i = 0; i < 28; i++) {
+        let q = p + r * t;
+        let clip = view.view_proj * vec4<f32>(q, 1.0);
+        if clip.w <= 0.05 {
+            break;
+        }
+        let ndc = clip.xy / clip.w;
+        if abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 {
+            break;
+        }
+        let uv = ndc * vec2<f32>(0.5, -0.5) + 0.5;
+        let d = textureLoad(scene_depth, clamp(vec2<i32>(uv * dims), vec2<i32>(0), dims_i), 0);
+        // Reversed-Z: 0 is the sky, which nothing reflected can be behind.
+        if d > 0.0 {
+            let s = view.inv_view_proj * vec4<f32>(ndc, d, 1.0);
+            let behind = clip.w - glass_view_depth(s.xyz / s.w);
+            // Behind the scene by no more than this step's length (plus a margin): a surface, not a gap behind one.
+            if behind > 0.0 && behind < (t - t_prev) * 1.5 + 0.25 {
+                // Bisect between the last point in front and this one.
+                var lo = t_prev;
+                var hi = t;
+                for (var k = 0; k < 5; k++) {
+                    let mid = 0.5 * (lo + hi);
+                    let cm = view.view_proj * vec4<f32>(p + r * mid, 1.0);
+                    let nm = cm.xy / cm.w;
+                    let um = nm * vec2<f32>(0.5, -0.5) + 0.5;
+                    let dm = textureLoad(scene_depth, clamp(vec2<i32>(um * dims), vec2<i32>(0), dims_i), 0);
+                    let sm = view.inv_view_proj * vec4<f32>(nm, dm, 1.0);
+                    if dm > 0.0 && cm.w > glass_view_depth(sm.xyz / sm.w) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let ch = view.view_proj * vec4<f32>(p + r * hi, 1.0);
+                let uh = (ch.xy / ch.w) * vec2<f32>(0.5, -0.5) + 0.5;
+                // Fade toward the frame's edges, where the scene beyond is unknown.
+                let edge = min(min(uh.x, 1.0 - uh.x), min(uh.y, 1.0 - uh.y));
+                let w = smoothstep(0.0, 0.06, edge);
+                let rgb = textureSampleLevel(scene_color, tex_sampler, clamp(uh, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
+                return vec4<f32>(rgb, w);
+            }
+        }
+        t_prev = t;
+        t = t * 1.22 + 0.05;
+        if t > 60.0 {
+            break;
+        }
+    }
+    return vec4<f32>(0.0);
+}
+
+/// The sorted path's reflection: the scene where the mirror ray finds it,
+/// the sky cube elsewhere. Rough glass keeps the blurred cube.
+fn glass_reflect(in: VOut, g: Glass) -> vec3<f32> {
+    let sharp = 1.0 - smoothstep(0.3, 0.6, g.roughness);
+    if sharp <= 0.0 {
+        return g.surface;
+    }
+    let v = normalize(view.camera_pos - in.world_pos);
+    let hit = glass_ssr(in.world_pos, reflect(-v, g.normal), in.clip.xy);
+    let w = hit.a * sharp;
+    return g.surface + (hit.rgb - g.env) * g.fresnel * w;
 }
 
 /// The sorted path: the scene behind the surface is read from the copy taken
@@ -377,7 +473,8 @@ fn shade(in: VOut, front: bool) -> Glass {
 /// unrefracted share of the destination.
 @fragment
 fn fs_main(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let g = shade(in, front);
+    var g = shade(in, front);
+    g.surface = glass_reflect(in, g);
     let through = dot(g.through, vec3<f32>(0.3333));
     if g.bend <= 0.0 {
         // Flat glass: let the blend show the destination itself, which keeps
