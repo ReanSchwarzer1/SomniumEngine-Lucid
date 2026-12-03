@@ -301,6 +301,22 @@ fn fs_main(in: VOut) -> FOut {
     var out: FOut;
     out.colour = vec4<f32>(in.radiance * cover, cover);
     out.reactive = vec4<f32>(clamp(cover * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
+    // DEBUG ONLY (lucid/blizzard-debug, sunscar-particles 3 Dec; never to be merged): what the depth picture holds
+    // behind each flake. Red: exactly 0 (the sky as reversed depth). Green: under 1e-4. Yellow: under 1e-2. Blue: the
+    // scene. Magenta: this pass's pixel lies outside the depth picture (another resolution). Flakes and grains only.
+    if pp.kind > 0.5 {
+        let dims = textureDimensions(scene_depth);
+        let px = vec2<i32>(in.clip.xy);
+        var tag = vec3<f32>(1.0, 0.0, 1.0);
+        if px.x < i32(dims.x) && px.y < i32(dims.y) {
+            let behind = textureLoad(scene_depth, px, 0);
+            tag = select(select(select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 1.0, 0.0), behind < 1e-2),
+                                vec3<f32>(0.0, 1.0, 0.0), behind < 1e-4),
+                         vec3<f32>(1.0, 0.0, 0.0), behind <= 0.0);
+        }
+        let lum = max(dot(in.radiance, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4) * 3.0;
+        out.colour = vec4<f32>(tag * lum * max(cover, 0.6), max(cover, 0.6));
+    }
     return out;
 }
 
