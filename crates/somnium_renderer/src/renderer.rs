@@ -2849,7 +2849,10 @@ impl SomniumRenderer {
         view_data.extend_from_slice(bytemuck::bytes_of(&debug_flag));
         view_data.extend_from_slice(bytemuck::bytes_of(&self.time));
         let tie_slope = crate::pass::visibility::depth_tie_slope(&self.proj_matrix, self.render_height);
-        view_data.extend_from_slice(bytemuck::bytes_of(&[self.fsr_pass.lod_scale(), tie_slope, 0.0]));
+        // The third float: the frame, 0..63, for screen-space noise that has to turn so TAA can average it
+        // (transparent.wgsl's glass_ssr reads it as `frame`; every other shader still names it padding).
+        let frame = (self.profiler.frame_index() % 64) as f32;
+        view_data.extend_from_slice(bytemuck::bytes_of(&[self.fsr_pass.lod_scale(), tie_slope, frame]));
         let mut wind = self.foliage_wind;
         let budget = self.graphics_budget();
         if !budget.foliage_wind {
