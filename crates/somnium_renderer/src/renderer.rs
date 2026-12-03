@@ -7851,6 +7851,9 @@ impl SomniumRenderer {
                 &self.cloud_pass.shadow_view,
                 &self.cloud_pass.shadow_params,
                 &self.vis_pass.depth_view,
+                &self.volumetric_pass.view,
+                &self.volumetric_pass.sampler,
+                self.shading_pass.volumetric_range_buffer(),
             );
             // The way the eye looks: the middle of the picture, unprojected (reversed depth: 1 near, 0 infinity).
             let inverse = self.view_proj_unjittered_rel.inverse();
