@@ -1319,9 +1319,11 @@ fn far_ground_noise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-fn apply_far_ground(surface: ptr<function, Surface>, world_pos: vec3<f32>, distance: f32) {
+fn apply_far_ground(surface: ptr<function, Surface>, world_pos: vec3<f32>, distance: f32, geo_normal: vec3<f32>) {
     // Metres a pixel spans there (about 1 mrad at 1440p after FSR), and a scale shows once it is 4+ pixels wide.
     let footprint = max(distance * 0.001, 0.01);
+    // On a steep face noise in x and z stands in columns down the wall: there it fades, and strata run across instead.
+    let steep = far_ground_steep(geo_normal);
     let scales = array<f32, 4>(8.0, 24.0, 72.0, 216.0);
     let colour_amp = array<f32, 4>(0.07, 0.08, 0.08, 0.06);
     var tone = 0.0;
@@ -1342,10 +1344,20 @@ fn apply_far_ground(surface: ptr<function, Surface>, world_pos: vec3<f32>, dista
         grad += w * 0.12 * vec2<f32>(nx - n0, nz - n0) / e;
     }
     let dry = far_ground_noise(world_pos.xz / 55.0 + vec2<f32>(3.7, 9.1));
-    (*surface).albedo = (*surface).albedo * (1.0 + tone)
-        * mix(vec3<f32>(1.0), vec3<f32>(1.06, 1.0, 0.9), saturate(dry * 2.0 - 1.0) * saturate(30.0 / footprint));
+    // Along the face, horizontally (as `apply_weathering`): beds 4 m high that wander over 60 m.
+    let along = world_pos.x * geo_normal.z - world_pos.z * geo_normal.x;
+    let strata = 0.12 * (2.0 * far_ground_noise(vec2<f32>(along / 60.0, world_pos.y / 4.0)) - 1.0);
+    let level = 1.0 - steep;
+    (*surface).albedo = (*surface).albedo * (1.0 + tone * level + strata * steep)
+        * mix(vec3<f32>(1.0), vec3<f32>(1.06, 1.0, 0.9), saturate(dry * 2.0 - 1.0) * saturate(30.0 / footprint) * level);
     let n = (*surface).normal;
-    (*surface).normal = normalize(vec3<f32>(n.x - grad.x, n.y, n.z - grad.y));
+    (*surface).normal = normalize(vec3<f32>(n.x - grad.x * level, n.y, n.z - grad.y * level));
+}
+
+/// How steep far ground is, 0 to 1 from 1 - |n.y| = 0.4 to 0.7 (about 53 to 73 degrees): its top-down colour map
+/// streaks there.
+fn far_ground_steep(geo_normal: vec3<f32>) -> f32 {
+    return smoothstep(0.4, 0.7, 1.0 - abs(geo_normal.y));
 }
 
 fn apply_weathering(
@@ -2872,6 +2884,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Skin's scatter, 0 for everything else. The albedo texture's alpha
     // scales it per texel (an ear more than a brow).
     var skin = material.subsurface;
+    // Far ground (flag 64) takes its colour map from above, so on a steep face one texel runs down the whole wall in a
+    // streak: there the map is read at level 3 instead, the slope's own tone without the smear (eyes_far21, 27 Nov).
+    var far_steep = 0.0;
+    var far_steep_albedo = vec3<f32>(1.0);
+    if (material.flags & 64u) != 0u && material.albedo_map >= 0 {
+        far_steep = far_ground_steep(geo_normal);
+        if far_steep > 0.0 {
+            far_steep_albedo = textureSampleLevel(textures[material.albedo_map], default_sampler, uv, 3.0).rgb;
+        }
+    }
     if material.albedo_map >= 0 {
         if detiled {
             let a = textureSampleGrad(textures[material.albedo_map], default_sampler, dt.a, uv_ddx, uv_ddy).rgb;
@@ -2881,11 +2903,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else if analytic_grad {
             let texel = textureSampleGrad(
                 textures[material.albedo_map], default_sampler, uv, uv_ddx, uv_ddy);
-            surface.albedo *= texel.rgb;
+            surface.albedo *= mix(texel.rgb, far_steep_albedo, far_steep);
             skin *= texel.a;
         } else {
             let texel = textureSample(textures[material.albedo_map], default_sampler, uv);
-            surface.albedo *= texel.rgb;
+            surface.albedo *= mix(texel.rgb, far_steep_albedo, far_steep);
             skin *= texel.a;
         }
     }
@@ -3019,7 +3041,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Far ground; see `apply_far_ground`.
     if (material.flags & 64u) != 0u {
-        apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos));
+        apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal);
     }
 
     // ── Foliage: curved card normals (Phase 17E, re-gated in TSUSHIMA-J) ─────
