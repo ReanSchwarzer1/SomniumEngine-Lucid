@@ -1,3 +1,13 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/brand/lucid-lockup-reversed.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/media/brand/lucid-lockup.svg">
+    <img src="docs/media/brand/lucid-lockup.svg" width="398" height="128"
+         alt="Lucid: a lens of five bands of light whose middle band leaves as one clear ray, beside the word LUCID">
+  </picture>
+</p>
+<p align="center"><em>An open-world game engine and editor, written from scratch in Rust.</em></p>
+
 # Somnium Engine: Lucid
 
 Lucid is the open-world fork of [Somnium Engine](https://github.com/ReanSchwarzer1/SomniumEngine), a 3D game engine and
