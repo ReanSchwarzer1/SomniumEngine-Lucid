@@ -1052,8 +1052,19 @@ impl<G: GameApp> Engine<G> {
                 Ok(json!({"ok":true,"status":"queued","command":id}))
             }
             "preset"=>{
-                host.session.observe(&mut self.world);
                 let label=required(params,"id")?;
+                // A preset that takes no arguments and makes nothing on an empty world (Sunscar's weather rows: they
+                // only ask the game for weather) runs there alone. Planning it took a snapshot of the whole world, 2 s
+                // on his (28 Nov log, `authoring=1938`), and it is no edit: no undo step, no unsaved mark.
+                if let Some(p)=crate::authoring::game_registration().presets.iter()
+                    .find(|p|p.id==label && p.schema["properties"].as_object().is_none_or(|o|o.is_empty()))
+                {
+                    let mut probe=World::new();
+                    if (p.build)(&mut probe,&json!({})).is_ok_and(|made|made.is_empty()){
+                        return Ok(json!({"ok":true,"status":"done","created":{},"changed":[]}));
+                    }
+                }
+                host.session.observe(&mut self.world);
                 let mut args=params.get("args").cloned().unwrap_or(json!({}));
                 if args.get("position").is_none() && crate::authoring::game_registration().presets.iter().any(|p|p.id==label && p.schema["properties"].get("position").is_some()) {
                     let (position,_,_)=camera_spawn_basis(self.renderer.as_ref(),5.0);args["position"]=json!(position.to_array());
@@ -1061,9 +1072,16 @@ impl<G: GameApp> Engine<G> {
                 let plan=host.session.plan(&mut self.world,PlanRequest { expected_revision:host.session.revision,
                     label:format!("Create {label}"),operations:vec![crate::authoring::Operation::Preset{id:label.into(),args}]
                 }).map_err(|e|e.message)?;
-                self.scene_dirty=true;
-                host.session.commit(&mut self.world,&mut self.undo_stack,&mut self.selection.primary,
-                    &json!({"request_id":format!("panel:{}",plan["plan_token"]),"plan_token":plan["plan_token"]})).map_err(|e|e.message)
+                // A preset that makes and changes nothing (Sunscar's weather: the game does it next frame, as a look)
+                // is not an edit: no undo step, no unsaved mark.
+                if plan["created"].as_object().is_some_and(|c|c.is_empty()) && plan["changed"].as_array().is_some_and(|c|c.is_empty()) {
+                    if let Some(token)=plan["plan_token"].as_str(){host.session.discard(token);}
+                    Ok(json!({"ok":true,"status":"done","changed":[]}))
+                } else {
+                    self.scene_dirty=true;
+                    host.session.commit(&mut self.world,&mut self.undo_stack,&mut self.selection.primary,
+                        &json!({"request_id":format!("panel:{}",plan["plan_token"]),"plan_token":plan["plan_token"]})).map_err(|e|e.message)
+                }
             }
             "select"|"protect"=>{
                 let id=required(params,"entity")?;

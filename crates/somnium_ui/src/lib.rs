@@ -4718,9 +4718,14 @@ impl UiManager {
         use crate::widgets::command_palette::PaletteCategory as Cat;
 
         let ctx = self.command_context();
+        // A game with its own weather (Sunscar) drives the sky and the weather itself: the engine's four
+        // "Weather: Clear/Drizzle/Storm/Snow" rows show nothing there and share labels with the game's rows (3 Dec:
+        // "when i ctrl + p and select a weather it doesnt happen"), so they leave the palette.
+        let game_weather = self.palette_presets.iter().any(|(_, _, category)| category.eq_ignore_ascii_case("weather"));
         let mut items: Vec<PaletteItem> = crate::commands::registry()
             .commands()
             .iter()
+            .filter(|command| !(game_weather && command.id.starts_with("editor.weather.")))
             .map(|command| {
                 let enablement = command.enabled(&ctx);
                 PaletteItem::command(
