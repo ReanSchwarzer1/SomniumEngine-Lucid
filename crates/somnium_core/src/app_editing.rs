@@ -1179,8 +1179,17 @@ impl<G: GameApp> Engine<G> {
         }
     }
 
+    /// Whether the game says a look is on: some object in its `authoring_state()` has `"look": true` (Sunscar's weather
+    /// while a pick from Ctrl+P is held). Then the sky, the weather, the exposure and the time of day are the look's.
+    fn game_look_on(&self) -> bool {
+        self.game.authoring_state().as_object().is_some_and(|state| {
+            state.values().any(|value| value.get("look").and_then(Value::as_bool) == Some(true))
+        })
+    }
+
     /// Fold this session's changes to the touched entities (all, or `only`) into the layer, and take fresh snapshots
-    /// of the ones still alive. `unloading`: they are about to go with their cell, not deleted.
+    /// of the ones still alive. `unloading`: they are about to go with their cell, not deleted. While a game's look is
+    /// on, the components it drives are folded as they were ([`without_look`]): a preview never reaches the save.
     fn fold_session(&mut self, only: Option<&HashSet<PersistentId>>, unloading: bool) {
         let Some(mut layer) = self.editing.layer.take() else {
             return;
@@ -1195,6 +1204,7 @@ impl<G: GameApp> Engine<G> {
         let alive: Vec<Entity> = ids.iter().filter_map(|id| self.world.entity_by_persistent_id(*id)).collect();
         let now = self.with_isolation_lifted(|engine| engine.snapshots(&alive));
         let gone: HashSet<String> = ids.iter().map(PersistentId::to_string).filter(|id| !now.contains_key(id)).collect();
+        let look = self.game_look_on();
         for id in ids {
             let hex = id.to_string();
             let Some(baseline) = self.editing.baselines.get_mut(&id) else {
@@ -1202,6 +1212,13 @@ impl<G: GameApp> Engine<G> {
             };
             match now.get(&hex) {
                 Some(current) => {
+                    let kept;
+                    let current = if look {
+                        kept = without_look(&baseline.json, current);
+                        &kept
+                    } else {
+                        current
+                    };
                     let added_before = layer.entry(&hex).is_some_and(|entry| entry.op == EditOp::Add);
                     if !self.editing.base.contains(&id) && !added_before {
                         scene_edits::record_add(&mut layer, current);
@@ -1275,6 +1292,9 @@ impl<G: GameApp> Engine<G> {
                     (0, _) => format!("Saved {plants_text} to {file}"),
                     _ => format!("Saved {objects_text} and {plants_text} to {file}"),
                 };
+                if self.game_look_on() {
+                    message.push_str(". The weather you picked stays on screen but is not saved: the scene keeps its own");
+                }
                 if ground_unsaved {
                     message.push_str(". The ground you sculpted or painted is NOT saved by Ctrl+S: use File > Save Scene As to keep it.");
                 }
@@ -1289,6 +1309,11 @@ impl<G: GameApp> Engine<G> {
 
     /// Write the whole scene, edits included, to a file the author picks; it becomes the opened scene.
     pub(super) fn save_scene_as(&mut self) {
+        // Save As writes the whole world as it stands, so a picked weather would become the scene's own.
+        if self.game_look_on() {
+            self.toast("Save As failed: a picked weather is on and would be saved as the scene's sky. Pick \"Weather: The scene's own weather (off)\" in Ctrl+P, then Save As again.");
+            return;
+        }
         let start = self
             .editing
             .scene
@@ -3941,9 +3966,45 @@ fn decal_slab_distance(world: &World, entity: Entity, origin: glam::Vec3, direct
     Some(origin.distance(model.transform_point3(local_origin + local_direction * t)))
 }
 
+/// The components a game's look drives (sky, weather, exposure, time of day).
+const LOOK_COMPONENTS: [&str; 4] = ["somnium.Sky", "somnium.Weather", "somnium.PostProcess", "somnium.TimeOfDay"];
+
+/// `current` with the look's components put back as `baseline` had them (dropped if the baseline had none), so a
+/// picked weather held on screen never reaches the edits layer.
+fn without_look(baseline: &Value, current: &Value) -> Value {
+    let mut out = current.clone();
+    if let Some(components) = out.get_mut("components").and_then(Value::as_object_mut) {
+        for key in LOOK_COMPONENTS {
+            match baseline.get("components").and_then(|c| c.get(key)) {
+                Some(was) => {
+                    components.insert(key.to_string(), was.clone());
+                }
+                None => {
+                    components.remove(key);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_weather_never_reaches_the_edits() {
+        let scene = serde_json::json!({"components": {"somnium.Sky": {"turbidity": 2.0}, "somnium.Transform": {"x": 0.0}}});
+        let now = serde_json::json!({"components": {
+            "somnium.Sky": {"turbidity": 9.0},
+            "somnium.Weather": {"rain": 1.0},
+            "somnium.Transform": {"x": 5.0}
+        }});
+        let kept = without_look(&scene, &now);
+        assert_eq!(kept["components"]["somnium.Sky"], scene["components"]["somnium.Sky"]);
+        assert!(kept["components"].get("somnium.Weather").is_none());
+        assert_eq!(kept["components"]["somnium.Transform"]["x"], 5.0, "a real edit still saves");
+    }
 
     #[test]
     fn a_house_and_a_pebble_are_framed_by_their_own_size() {
