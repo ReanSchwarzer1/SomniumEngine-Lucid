@@ -210,36 +210,51 @@ fn burn(
         // the top (the shader), white-yellow low down, orange, then deep red as they die; a bed of glowing coals
         // under them; sparks; smoke soot-dark close over the flame and lit from below at night.
         let lick = (radius * 0.75).clamp(0.07, 0.22);
-        let fire = ParticleEmitter {
-            additive: true,
-            world_up: true,
-            flame: true,
-            max_particles: 110,
-            spawn_rate: 170.0,
-            lifetime: 0.55,
-            // Thrown wider and fluttering harder, so the licks lean, cross and tear instead of standing in an even
-            // combed crown (the 13 Nov fault, still in p24).
-            initial_speed: 0.4,
-            spread_angle: 0.55,
-            gravity: -1.6,
-            size_start: lick,
-            size_end: lick * 0.2,
-            aspect: 1.7,
-            flutter: 0.38,
-            flutter_hz: 5.0,
-            tip_tint: Vec3::new(1.0, 0.3, 0.06),
-            spawn_extents: [radius * 0.7, 0.0, radius * 0.7],
-            color_over_life: ramp(&[
-                (0.0, [2.2, 1.9, 1.2, 0.0]),
-                (0.08, [2.2, 1.8, 1.0, 0.9]),
-                (0.35, [2.0, 1.1, 0.35, 0.8]),
-                (0.7, [1.3, 0.35, 0.06, 0.55]),
-                (1.0, [0.5, 0.08, 0.01, 0.0]),
-            ]),
-            spawn_accum: seed,
-            ..Default::default()
-        };
-        emitters.push(child(world, "fire: body", lick * 1.7 * 0.4, Some(fire), None));
+        // Three layers, not one: every lick of a single emitter is born the same size and lives the same time, so at
+        // 6 m they stood as a row of like tongues, a comb (p31, 3 Dec, still the 13 Nov fault). A few tall licks
+        // from the middle of the bed, the body round them, short small ones at the rim: the flame peaks in the middle
+        // and its edge is ragged. Unlike in width too (the lead, 3 Dec 19:05): the core's tongues tall and narrow, the
+        // rim's short and broad. (scale of the lick, its height over its width, life s, licks a second, cap, share of
+        // the bed, throw, flutter)
+        let layers = [
+            ("fire: core", 1.45, 2.3, 0.8, 45.0, 40, 0.3, 0.35, 0.3),
+            ("fire: body", 1.0, 1.7, 0.55, 85.0, 50, 0.6, 0.55, 0.38),
+            ("fire: rim", 0.6, 1.1, 0.33, 75.0, 28, 0.8, 0.8, 0.5),
+        ];
+        for (k, (name, scale, aspect, life, rate, cap, bed, throw, flutter)) in layers.into_iter().enumerate() {
+            let size = lick * scale;
+            let fire = ParticleEmitter {
+                additive: true,
+                world_up: true,
+                flame: true,
+                max_particles: cap,
+                spawn_rate: rate,
+                lifetime: life,
+                // Thrown wide and fluttering hard, so the licks lean, cross and tear (the 13 Nov fault, p24).
+                initial_speed: 0.4,
+                spread_angle: throw,
+                gravity: -1.6,
+                size_start: size,
+                size_end: size * 0.2,
+                aspect,
+                flutter,
+                flutter_hz: 5.0 - k as f32,
+                tip_tint: Vec3::new(1.0, 0.3, 0.06),
+                spawn_extents: [radius * bed, 0.0, radius * bed],
+                // A brighter foot (the lead, 3 Dec 19:05): white-yellow where the licks are born, over the coals.
+                color_over_life: ramp(&[
+                    (0.0, [3.4, 2.8, 1.7, 0.0]),
+                    (0.08, [3.2, 2.5, 1.4, 0.95]),
+                    (0.2, [2.5, 1.6, 0.6, 0.85]),
+                    (0.35, [2.0, 1.1, 0.35, 0.8]),
+                    (0.7, [1.3, 0.35, 0.06, 0.55]),
+                    (1.0, [0.5, 0.08, 0.01, 0.0]),
+                ]),
+                spawn_accum: seed + k as f32 * 0.31,
+                ..Default::default()
+            };
+            emitters.push(child(world, name, size * aspect * 0.4, Some(fire), None));
+        }
         let coals = ParticleEmitter {
             additive: true,
             max_particles: 16,
