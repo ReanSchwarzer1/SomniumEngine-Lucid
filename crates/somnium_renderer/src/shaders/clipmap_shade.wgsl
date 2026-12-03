@@ -235,7 +235,7 @@ fn evaluate_clipmap_material(
     let tangent = terrain_stable_tangent(geo_normal);
     let bitangent = cross(geo_normal, tangent);
     let steepness = 1.0 - abs(geo_normal.y);
-    let cliff_blend = smoothstep(0.45, 0.7, steepness);
+    let cliff_blend = smoothstep(tm.cliff_band.x, tm.cliff_band.y, steepness);
     let world_xz = world_pos.xz;
     var ring = clipmap_pick_detail_ring(tm, world_xz);
     terrain_clipmap_ring = select(

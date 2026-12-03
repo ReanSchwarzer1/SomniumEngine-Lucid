@@ -2798,11 +2798,12 @@ mod tests {
     }
 }
 
-/// `SOMNIUM_TERRAIN_CLIFF=start,end`, else 0.45 and 0.7 (`TerrainData::cliff_band`).
+/// `SOMNIUM_TERRAIN_CLIFF=start,end`, else 0.18 and 0.40 (`TerrainData::cliff_band`): rock from about
+/// 35 degrees, full by 53. The clipmap shade reads the same band.
 fn cliff_band_from_env() -> [f32; 2] {
     let parsed = std::env::var("SOMNIUM_TERRAIN_CLIFF").ok().and_then(|v| {
         let mut it = v.split(',').map(|s| s.trim().parse::<f32>().ok());
         Some([it.next()??, it.next()??]).filter(|[a, b]| (0.0..1.0).contains(a) && b > a && *b <= 1.0)
     });
-    parsed.unwrap_or([0.45, 0.7])
+    parsed.unwrap_or([0.18, 0.40])
 }
