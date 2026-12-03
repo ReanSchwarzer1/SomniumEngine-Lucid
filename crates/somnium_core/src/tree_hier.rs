@@ -48,6 +48,15 @@ pub(crate) fn load(project_root: Option<&std::path::Path>) -> std::collections::
     out
 }
 
+/// `SOMNIUM_TREE_VOXEL_PX` (4 Dec 2026): the voxel levels' own threshold in pixels, as a scale on their errors;
+/// the mesh levels keep `SOMNIUM_TREE_PX`. A voxel level's error is its voxel's side, so at the meshes' 3 px and
+/// more its blocks show (seen 4 Dec 04:13 at 4.5 px: pale blocky shrubs 60 to 120 m out). Unset: 1, no change.
+fn voxel_scale() -> f32 {
+    let px = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).filter(|&v| v > 0.0);
+    let tree = px("SOMNIUM_TREE_PX").unwrap_or(3.0);
+    tree / px("SOMNIUM_TREE_VOXEL_PX").unwrap_or(tree)
+}
+
 /// Variant `variant` of a cooked sidecar as the renderer takes it. `parts[i]` is the glTF's primitive `i` as
 /// uploaded: `(material_id, vertex_offset, index_offset)`. `None` when the sidecar does not hold it whole.
 pub(crate) fn tree_variant(sidecar: &serde_json::Value, variant: usize, parts: &[(u32, u32, u32)]) -> Option<TreeVariant> {
@@ -80,7 +89,10 @@ pub(crate) fn tree_variant(sidecar: &serde_json::Value, variant: usize, parts: &
     let levels: Vec<(f32, Vec<TreeRange>)> = v["levels"]
         .as_array()?
         .iter()
-        .map(|l| Some((l["error"].as_f64()? as f32, ranges(&l["ranges"])?)))
+        .map(|l| {
+            let scale = if l["kind"] == "voxel" { voxel_scale() } else { 1.0 };
+            Some((l["error"].as_f64()? as f32 * scale, ranges(&l["ranges"])?))
+        })
         .collect::<Option<_>>()?;
     let groups = v["groups"]
         .as_array()?
