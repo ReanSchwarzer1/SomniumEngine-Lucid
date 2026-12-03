@@ -222,6 +222,11 @@ struct CloudParams {
     /// The planet over the horizon (`CloudPass::planet`).
     planet_direction: [f32; 4],
     planet_light: [f32; 4],
+    /// Metres the cloud noise has risen through the layer (`CloudPass::advance_wind`): the field's slow churn.
+    churn: f32,
+    _churn_pad0: f32,
+    _churn_pad1: f32,
+    _churn_pad2: f32,
 }
 
 #[repr(C)]
@@ -416,6 +421,8 @@ pub struct CloudPass {
     /// Wind displacement accumulated in metres, so the sky keeps drifting the
     /// same way across a pause rather than snapping when time resumes.
     wind_offset: [f32; 2],
+    /// Metres the noise has risen through the layer, wrapped at the shape's period (`advance_wind`).
+    churn: f32,
     frame: u32,
     march_size: (u32, u32),
 }
@@ -1026,6 +1033,7 @@ impl CloudPass {
             weather_cpu: None,
             weather_painted: false,
             wind_offset: [0.0, 0.0],
+            churn: 0.0,
             frame: 0,
             march_size,
         }
@@ -1278,6 +1286,11 @@ impl CloudPass {
         let period = self.settings.weather_scale.max(1.0);
         self.wind_offset[0] = self.wind_offset[0].rem_euclid(period);
         self.wind_offset[1] = self.wind_offset[1].rem_euclid(period);
+        // The field churns: its noise rises through the layer at an eighth of the wind's speed, so heaps grow and
+        // fade as they drift ("the clouds barely change shape", 26 Nov). A storm's sky boils, a calm one hardly
+        // moves. Wrapped at the shape's period, where both the shape (1 repeat) and the detail (8) come round whole.
+        let speed = (self.settings.wind[0].powi(2) + self.settings.wind[1].powi(2)).sqrt();
+        self.churn = (self.churn + 0.125 * speed * dt).rem_euclid(self.settings.shape_scale.max(1.0));
     }
 
     /// `[centre_x, centre_z, extent, strength]` — what `shading.wgsl` needs to
@@ -1543,6 +1556,10 @@ impl CloudPass {
                 above_air: f32::from(u8::from(self.above_air)),
                 planet_direction: self.planet[0],
                 planet_light: self.planet[1],
+                churn: self.churn,
+                _churn_pad0: 0.0,
+                _churn_pad1: 0.0,
+                _churn_pad2: 0.0,
             }),
         );
         #[allow(clippy::cast_precision_loss)]

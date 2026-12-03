@@ -94,6 +94,8 @@ struct CloudParams {
     /// march goes toward the planet); its light above the air (rgb, lux), w 1 when there is one.
     planet_direction: vec4<f32>,
     planet_light: vec4<f32>,
+    /// Metres the noise has risen through the layer (`CloudPass::advance_wind`): the field's slow churn.
+    churn: f32,
 }
 
 @group(0) @binding(0) var<uniform> cp: CloudParams;
@@ -176,7 +178,8 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
     // The wind carries the *shape* as well as the weather field, and the two
     // move at slightly different rates so the sky does not read as one rigid
     // sheet sliding past.
-    let shape_uvw = (world_pos + vec3<f32>(cp.wind_offset.x, 0.0, cp.wind_offset.y) * 1.35)
+    // And the noise rises through the layer (`churn`), so the heaps grow and fade as they go.
+    let shape_uvw = (world_pos + vec3<f32>(cp.wind_offset.x * 1.35, -cp.churn, cp.wind_offset.y * 1.35))
         / max(cp.shape_scale, 1.0);
     let base = textureSampleLevel(base_noise_tex, cloud_sampler, shape_uvw, 0.0);
 
@@ -199,7 +202,7 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
     // Detail erosion, applied only near the edges. Schneider's trick: at the
     // core the high-frequency term is inverted so the interior gains billows
     // instead of being eaten away.
-    let detail_uvw = (world_pos + vec3<f32>(cp.wind_offset.x, 0.0, cp.wind_offset.y) * 2.1)
+    let detail_uvw = (world_pos + vec3<f32>(cp.wind_offset.x * 2.1, -0.88 * cp.churn, cp.wind_offset.y * 2.1))
         / max(cp.shape_scale * 0.11, 1.0);
     let detail = textureSampleLevel(detail_noise_tex, cloud_sampler, detail_uvw, 0.0);
     let detail_fbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
