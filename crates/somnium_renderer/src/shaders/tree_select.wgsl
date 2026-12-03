@@ -129,6 +129,11 @@ struct Params {
     tree_words: u32,
     cell_words: u32,
     bin_words: u32,
+    // 1 (`SOMNIUM_TREE_DEBUG`): every instance's word carries its level in bits 1..3 (shading.wgsl, debug 47).
+    debug: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 const NONE: u32 = 0xffffffffu;
@@ -186,8 +191,13 @@ fn stored_level(v: u32, scale: f32, centre: vec3<f32>, radius: f32) -> Pick {
     return Pick(n, 255u);
 }
 
-// The instance word of a form showing `q` of 255: 0 for all of it.
-fn share_word(q: u32, fades_in: bool) -> u32 {
+// The instance word of a form showing `q` of 255: 0 for all of it. With the debug view on, every word is a share
+// word (a full share is 255, which fades nothing) and carries `tag` in bits 1..3: a stored level's index (0 the
+// coarsest, at most 5), 6 a walked tree's far-mesh piece, 7 its full mesh.
+fn share_word(q: u32, fades_in: bool, tag: u32) -> u32 {
+    if params.debug != 0u {
+        return TREE_SHARE_WORD | (min(q, 255u) << 14u) | ((tag & 7u) << 1u) | select(0u, 1u, fades_in);
+    }
     if q >= 255u {
         return 0u;
     }
@@ -335,14 +345,14 @@ fn tree_walk(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var g = g0; g < g1; g = g + 1u) {
         let q = group_q(g, has_l1, model, scale);
         if q > 0u {
-            let word = share_word(q, true);
+            let word = share_word(q, true, 6u);
             for (var p = groups[g].l1_first; p < groups[g].l1_first + groups[g].l1_count; p = p + 1u) {
                 emit(slot, model, p, word);
                 slot = slot + 1u;
             }
         }
         if q < 255u {
-            let word = share_word(min(255u - q, out_q), false);
+            let word = share_word(min(255u - q, out_q), false, 7u);
             for (var p = groups[g].l0_first; p < groups[g].l0_first + groups[g].l0_count; p = p + 1u) {
                 emit(slot, model, p, word);
                 slot = slot + 1u;
@@ -468,8 +478,8 @@ fn tree_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q = (w >> 4u) & 255u;
     let v = trees[i].variant;
     let model = trees[i].model;
-    place(model, v, level, share_word(q, true));
+    place(model, v, level, share_word(q, true, min(level, 5u)));
     if ((w >> 12u) & 1u) != 0u {
-        place(model, v, level + 1u, share_word(255u - q, false));
+        place(model, v, level + 1u, share_word(255u - q, false, min(level + 1u, 5u)));
     }
 }

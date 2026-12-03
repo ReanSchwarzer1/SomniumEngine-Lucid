@@ -173,6 +173,8 @@ struct GpuParams {
     tree_words: u32,
     cell_words: u32,
     bin_words: u32,
+    debug: u32,
+    _pad: [u32; 3],
 }
 
 fn bin(r: &TreeRange) -> GpuBin {
@@ -209,6 +211,8 @@ struct Tables {
     bins: Vec<GpuBin>,
     groups: Vec<GpuGroup>,
     pieces: Vec<GpuPiece>,
+    /// A bin's level in its model (0 the coarsest) where it is that level's first bin, else 255: the counters'.
+    bin_level: Vec<u8>,
 }
 
 fn tables(variants: &[TreeVariant]) -> Tables {
@@ -233,6 +237,7 @@ fn tables(variants: &[TreeVariant]) -> Tables {
         for (l, (error, ranges)) in levels.iter().enumerate() {
             row.errors[l] = *error;
             row.bins[l] = at(t.bins.len());
+            t.bin_level.extend((0..ranges.len()).map(|r| if r == 0 { l as u8 } else { 255 }));
             t.bins.extend(ranges.iter().map(bin));
         }
         row.bins[levels.len()] = at(t.bins.len());
@@ -273,7 +278,7 @@ fn storage(device: &wgpu::Device, label: &str, size: u64, extra: wgpu::BufferUsa
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(64),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC | extra,
         mapped_at_creation: false,
     })
 }
@@ -299,6 +304,14 @@ fn buffer_ty(kind: wgpu::BufferBindingType) -> wgpu::BindingType {
 #[must_use]
 pub fn enabled() -> bool {
     std::env::var("SOMNIUM_TREE_HIER").is_ok_and(|v| v == "1")
+}
+
+/// `SOMNIUM_TREE_DEBUG=1`: every tree instance carries its level in its spare word (bits 1..3), which the shading
+/// pass colours under `SOMNIUM_SHADING_DEBUG=47`, and the tables' counts go to the log when they change.
+#[must_use]
+pub fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOMNIUM_TREE_DEBUG").is_ok_and(|v| v == "1"))
 }
 
 pub struct TreePass {
@@ -332,6 +345,20 @@ pub struct TreePass {
     piece_buffer: wgpu::Buffer,
     bin_args: wgpu::Buffer,
     scratch: wgpu::Buffer,
+    /// The counters (`SOMNIUM_TREE_DEBUG=1`): the walk's cursor, then every bin's draw arguments, copied back.
+    counts: wgpu::Buffer,
+    /// 0 idle, 1 copied in the frame just recorded, 2 mapping, 3 mapped.
+    counts_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    counts_frame: std::sync::atomic::AtomicU32,
+}
+
+fn counts_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Tree Counts"),
+        size: size.max(64).next_power_of_two(),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 impl TreePass {
@@ -426,6 +453,9 @@ impl TreePass {
             piece_buffer: storage(device, "Tree Pieces", 0, none),
             bin_args: storage(device, "Tree Bin Args", 0, wgpu::BufferUsages::INDIRECT),
             scratch: storage(device, "Tree Scratch", 0, none),
+            counts: counts_buffer(device, 64),
+            counts_state: std::sync::Arc::default(),
+            counts_frame: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -512,6 +542,45 @@ impl TreePass {
         !self.cells.is_empty()
     }
 
+    /// The counters: map what the last frame copied, log what an earlier one mapped, keep the buffer large enough.
+    // ponytail: a log line every 120th frame, not text on screen; the editor's stats panel when someone reads it there.
+    fn read_counts(&mut self, device: &wgpu::Device) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.counts_state.load(Relaxed) {
+            1 => {
+                let state = std::sync::Arc::clone(&self.counts_state);
+                state.store(2, Relaxed);
+                self.counts
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |res| state.store(if res.is_ok() { 3 } else { 0 }, Relaxed));
+            }
+            3 => {
+                {
+                    let view = self.counts.slice(..).get_mapped_range().expect("read once its map callback fired");
+                    let word = |i: usize| {
+                        view.get(i * 4..i * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+                    };
+                    // A draw's arguments are (vertices, instances, first vertex, first instance).
+                    let mut stored = [0u32; MAX_LEVELS];
+                    for (b, &level) in self.tables.bin_level.iter().enumerate() {
+                        if let Some(n) = stored.get_mut(usize::from(level)) {
+                            *n += word(1 + b * 4 + 1);
+                        }
+                    }
+                    let drawn: u32 = stored.iter().sum();
+                    tracing::info!(drawn, ?stored, walk_draws = word(0), "tree renderer: drawn (trees a stored level, coarsest first)");
+                }
+                self.counts.unmap();
+                self.counts_state.store(0, Relaxed);
+            }
+            _ => {}
+        }
+        let need = 4 + self.tables.bins.len() as u64 * 16;
+        if self.counts_state.load(Relaxed) == 0 && self.counts.size() < need {
+            self.counts = counts_buffer(device, need);
+        }
+    }
+
     /// Upload what changed and this frame's parameters.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &TreeFrame) {
         self.frame = None;
@@ -566,7 +635,17 @@ impl TreePass {
             tree_words,
             cell_words,
             bin_words,
+            debug: u32::from(debug()),
+            _pad: [0; 3],
         };
+        if debug() {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let now = (u64::from(trees) << 32) | u64::from(cells);
+            if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+                tracing::info!(trees, cells, bins, models = self.variants.len(), "tree renderer: in the tables");
+            }
+            self.read_counts(device);
+        }
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         self.frame = Some((trees, cells, bins));
     }
@@ -687,6 +766,17 @@ impl TreePass {
         }
         // ponytail: every bin two-sided and in table order; sort bins near to far if overdraw shows in the GPU ms.
         rpass.multi_draw_indirect(&self.bin_args, 0, bins);
+        drop(rpass);
+        use std::sync::atomic::Ordering::Relaxed;
+        if debug()
+            && self.counts_state.load(Relaxed) == 0
+            && self.counts.size() >= 4 + u64::from(bins) * 16
+            && self.counts_frame.fetch_add(1, Relaxed) % 120 == 0
+        {
+            encoder.copy_buffer_to_buffer(&self.scratch, 0, &self.counts, 0, 4);
+            encoder.copy_buffer_to_buffer(&self.bin_args, 0, &self.counts, 4, u64::from(bins) * 16);
+            self.counts_state.store(1, Relaxed);
+        }
     }
 }
 
@@ -706,7 +796,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuBin>(), 32);
         assert_eq!(std::mem::size_of::<GpuGroup>(), 48);
         assert_eq!(std::mem::size_of::<GpuPiece>(), 64);
-        assert_eq!(std::mem::size_of::<GpuParams>(), 240);
+        assert_eq!(std::mem::size_of::<GpuParams>(), 256);
     }
 
     #[test]

@@ -4047,6 +4047,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(material.transmission, select(0.0, 1.0, leaf), gi.through, 1.0);
     }
 
+    // 47: the tree renderer's levels (pass/tree.rs with SOMNIUM_TREE_DEBUG=1; the tag is bits 1..3 of the instance's
+    // share word): stored levels red (the coarsest), orange, yellow, green, cyan, blue; a walked tree's far-mesh
+    // pieces magenta, its full mesh white. Everything the tree pass did not draw stays as lit.
+    if dbg > 46.5 && dbg < 47.5 {
+        let word = instance._padding;
+        if (word & 0x40000000u) != 0u && ((word >> 4u) & 1023u) == 0u {
+            var tint = array<vec3<f32>, 8>(vec3<f32>(1.0, 0.1, 0.1), vec3<f32>(1.0, 0.5, 0.05),
+                vec3<f32>(1.0, 0.95, 0.1), vec3<f32>(0.15, 0.9, 0.15), vec3<f32>(0.1, 0.9, 0.9),
+                vec3<f32>(0.15, 0.3, 1.0), vec3<f32>(1.0, 0.1, 0.9), vec3<f32>(1.0, 1.0, 1.0));
+            // The level's colour at the pixel's own lit brightness: the frame is exposed for the lit world round the
+            // trees, so a colour of fixed brightness came out black (fr_tree2_*_levels, 3 Dec).
+            return vec4<f32>(tint[(word >> 1u) & 7u] * (2.0 * dot(result, vec3<f32>(0.2126, 0.7152, 0.0722))), 1.0);
+        }
+    }
+
     // Phase 24AB: lighting debug views (24–31). 0–23 remain the existing
     // material / terrain / shadow probes.
     if dbg > 23.5 && dbg < 31.5 {
