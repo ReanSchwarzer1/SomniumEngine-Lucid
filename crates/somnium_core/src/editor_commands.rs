@@ -1250,6 +1250,51 @@ impl EditorCommand for CreateLandscapeCmd {
     }
 }
 
+/// One undoable model from the Content Drawer: a root that is the object, its parts under it.
+pub struct CreateModelCmd {
+    root: EntitySnapshot,
+    parts: Vec<EntitySnapshot>,
+    spawned: Vec<u32>,
+}
+
+impl CreateModelCmd {
+    pub fn new(root: EntitySnapshot, parts: Vec<EntitySnapshot>) -> Self {
+        Self { root, parts, spawned: Vec::new() }
+    }
+}
+
+impl EditorCommand for CreateModelCmd {
+    fn execute(&mut self, world: &mut World, selected: &mut Option<Entity>) {
+        let mut root = self.root.clone();
+        root.children = Some(Children::empty());
+        let root = root.respawn(world);
+        self.spawned = vec![root.index()];
+        for part in &self.parts {
+            let mut part = part.clone();
+            part.parent = Some(Parent { entity: root });
+            let part = part.respawn(world);
+            if let Some(children) = world.get_mut::<Children>(root) {
+                children.push(part);
+            }
+            self.spawned.push(part.index());
+        }
+        *selected = Some(root);
+    }
+
+    fn undo(&mut self, world: &mut World, selected: &mut Option<Entity>) {
+        for index in self.spawned.drain(..).rev() {
+            if let Some(entity) = world.find_entity_by_index(index) {
+                world.despawn(entity);
+            }
+        }
+        *selected = None;
+    }
+
+    fn description(&self) -> &str {
+        "Import Model"
+    }
+}
+
 impl CreateEntityCmd {
     pub fn new(snapshot: EntitySnapshot) -> Self {
         Self {

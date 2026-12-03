@@ -3473,6 +3473,13 @@ impl<G: GameApp> Engine<G> {
                 // A gizmo gesture on the selection, through the code a mouse drag runs: `drag=turn,y,180` (degrees),
                 // `drag=move,x,1.5` (metres), `drag=scale,y,2` (times). The pointer is put on the handle and pressed,
                 // taken to where the gesture ends, and let go on the next frame.
+                // A model dropped from the Content Drawer at the cursor (put it there with `mouse=` first): the
+                // path is the project's own, e.g. `drop=assets/models/crate.glb`.
+                Some(("drop", file)) => {
+                    let file = std::path::Path::new(file.trim());
+                    let path = self.config.project_root.as_ref().map_or(file.to_path_buf(), |root| root.join(file));
+                    self.drop_model(path, None);
+                }
                 Some(("drag", what)) => {
                     let parts: Vec<&str> = what.split(',').map(str::trim).collect();
                     let gesture = match parts[..] {
