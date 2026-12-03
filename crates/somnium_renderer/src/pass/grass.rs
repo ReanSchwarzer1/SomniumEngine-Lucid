@@ -802,6 +802,17 @@ impl GrassPass {
             }
             let cell = t.desc.cell_size;
             let texel_size = size.x / sw as f32;
+            // Nothing grows over a hole (`TerrainData::set_holes`): a texel whose centre is over one is bare, as the
+            // ground cover's `layer_weight` is (blades stood on the Montara stair at sill height, 28 Nov 2026).
+            if t.holes.is_some() {
+                let bare = HabitatTable::habitat_word(map, &[0; 32]);
+                for (i, w) in words.iter_mut().enumerate() {
+                    let (x, z) = (((i % sw) as f32 + 0.5) * texel_size, ((i / sw) as f32 + 0.5) * texel_size);
+                    if t.is_hole_at(x, z) {
+                        *w = bare;
+                    }
+                }
+            }
             let tiles = [(size.x / TILE).floor() as u32, (size.y / TILE).floor() as u32];
             let tile_range = tile_ranges(&heights, nx, &words, sw, cell, texel_size, tiles);
             queue.write_buffer(&self.heights, (free * SLOT_HEIGHTS * 4) as u64, bytemuck::cast_slice(&heights));
