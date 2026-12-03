@@ -112,12 +112,18 @@ pub struct GpuHabitat {
     pub tussock_share: f32,
     pub tussock_h_min: f32,
     pub tussock_h_max: f32,
-    pub _pad: f32,
+    /// The size of its tufts and the gaps between them, metres (`tuft_m`; the variation of 3 Dec 2026).
+    pub tuft_m: f32,
     pub green: [f32; 4],
     pub green_alt: [f32; 4],
     pub dead: [f32; 4],
     pub dead_alt: [f32; 4],
     pub seed: [f32; 4],
+    /// Its first two `flowers`: rgb the petals' colour, w the share of its blades that flower (0: none).
+    pub flower_a: [f32; 4],
+    pub flower_b: [f32; 4],
+    /// The two flowers' patch sizes, metres.
+    pub flower_m: [f32; 4],
 }
 
 #[repr(C)]
@@ -214,6 +220,16 @@ impl HabitatTable {
             let shares = row.get("shares").and_then(|s| s.get(&table.season).or_else(|| s.get("winter")));
             let share = |k: &str, d: f32| shares.and_then(|s| s.get(k)).and_then(serde_json::Value::as_f64).map_or(d, |x| x as f32);
             let (green, dead) = (share("green", 0.6), share("dead", 0.35));
+            // `flowers`: [{colour, share, patch_m}]; a habitat without the key grows none (lawns, fens, deserts).
+            let flowers: Vec<&serde_json::Value> =
+                row.get("flowers").and_then(|f| f.as_array()).map(|list| list.iter().take(2).collect()).unwrap_or_default();
+            let flower = |k: usize| {
+                flowers.get(k).map_or([0.0; 4], |f| {
+                    let c = pair3(f.get("colour"), [0.5, 0.4, 0.1]);
+                    [c[0], c[1], c[2], number(f, "share", 0.0).clamp(0.0, 0.2)]
+                })
+            };
+            let patch = |k: usize| flowers.get(k).map_or(2.0, |f| number(f, "patch_m", 2.0).max(0.3));
             table.habitats.push(GpuHabitat {
                 density: number(row, "blades_per_m2", 1500.0).max(0.0),
                 h_min: h[0],
@@ -243,7 +259,10 @@ impl HabitatTable {
                 tussock_share: number(row, "tussock_share", 0.0),
                 tussock_h_min: pair(row, "tussock_height_m", [h[1], h[1] * 1.5])[0],
                 tussock_h_max: pair(row, "tussock_height_m", [h[1], h[1] * 1.5])[1],
-                _pad: 0.0,
+                tuft_m: number(row, "tuft_m", 1.1).max(0.3),
+                flower_a: flower(0),
+                flower_b: flower(1),
+                flower_m: [patch(0), patch(1), 0.0, 0.0],
             });
             let sets: Vec<String> = row
                 .get("sets")
@@ -1169,7 +1188,7 @@ mod tests {
     #[test]
     fn the_gpu_structs_match_their_wgsl() {
         assert_eq!(std::mem::size_of::<GpuParams>(), 288);
-        assert_eq!(std::mem::size_of::<GpuHabitat>(), 176);
+        assert_eq!(std::mem::size_of::<GpuHabitat>(), 224);
         assert_eq!(std::mem::size_of::<GpuTerrain>(), 32);
         assert_eq!(std::mem::size_of::<GpuTile>(), 16);
         assert_eq!(std::mem::size_of::<GpuDraw>(), 16);

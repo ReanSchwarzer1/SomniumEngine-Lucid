@@ -2899,10 +2899,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let along = saturate(uv.y);
             var tint = grass_tint;
             if grass_head > 0.5 {
-                tint = mix(mix(vec3<f32>(0.15, 0.13, 0.065), grass_tint, 0.25), grass_tint, smoothstep(0.68, 0.76, along));
+                // A flower (2) is coloured on its tip's dot only; a seed head from 0.6 up, darker than bleached straw.
+                let head_from = select(0.6, 0.91, grass_head > 1.5);
+                let top = select(grass_tint * 0.72, grass_tint, grass_head > 1.5);
+                tint = mix(mix(vec3<f32>(0.15, 0.13, 0.065), grass_tint, 0.25), top, smoothstep(head_from, head_from + 0.04, along));
             }
             tint = mix(tint, tint * vec3<f32>(1.2, 1.0, 0.62), 0.5 * smoothstep(0.8, 1.0, along) * grass_green);
-            surface.albedo *= tint * mix(0.45, 1.12, pow(along, 0.6));
+            surface.albedo *= tint * mix(0.55, 1.2, pow(along, 0.6));
         } else {
             surface.albedo *= grass_tint * mix(0.6, 1.1, pow(saturate(uv.y), 0.6));
         }
@@ -3768,14 +3771,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // A grass blade (with the variation on) passes light through its own face, not the up-tilted normal it is
             // lit by (which hid a low sun behind it), and by its state: a fresh leaf 1.2x the material's, straw 0.5x
             // (the table's translucency: green 0.35, dead 0.15).
-            var trans_surface = surface;
-            var trans_amount = material.transmission;
-            if grass_real {
-                trans_surface.normal = geo_normal;
-                trans_amount = material.transmission * mix(0.5, 1.2, grass_green);
-            }
+            // The first form is every other surface's, word for word (shaders_validate reads it for the shadow factor).
             transmitted = transmitted_light(
-                trans_surface, light_dir, light_color, trans_amount) * shadow_factor;
+                surface, light_dir, light_color, material.transmission) * shadow_factor;
+            if grass_real {
+                var blade_surface = surface;
+                blade_surface.normal = geo_normal;
+                transmitted = transmitted_light(blade_surface, light_dir, light_color,
+                    material.transmission * mix(0.5, 1.2, grass_green)) * shadow_factor;
+            }
             if skin > 0.0 {
                 // Facing the sun the ordinary shadow term stands; at and past
                 // the edge the surface shadows itself, and how much of itself

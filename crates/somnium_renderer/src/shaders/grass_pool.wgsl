@@ -42,7 +42,7 @@ fn grass_pool_tri(base: u32, prim: u32, m: Material, clock: f32) -> GrassTri {
     out.root_ao = g.root_ao;
     out.root = g.root;
     out.wind = grass_wind(g, m.wind_bend, m.wind_flutter);
-    out.head = select(0.0, 1.0, g.head && g.segments == 3u);
+    out.head = select(0.0, select(1.0, 2.0, (g.seed & 128u) != 0u), g.head && g.segments == 3u);
     return out;
 }
 

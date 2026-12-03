@@ -147,12 +147,16 @@ fn grass_wind(g: GrassBlade, base_bend: f32, base_flutter: f32) -> vec2<f32> {
     return w;
 }
 
-/// Where a seed stem's pairs lie: a thin shaft to 0.72, the head widest at 0.86, the tip a point.
-fn grass_head_t(j: u32) -> f32 {
+/// Where a seed stem's pairs lie: a thin shaft to 0.62 and the head widest at 0.80 (a spindle over the top third);
+/// a flower's shaft runs to 0.93 and its head is widest at 0.965 (a dot on the tip). The tip is a point.
+fn grass_head_t(j: u32, flower: bool) -> f32 {
     if j == 0u {
         return 0.0;
     }
-    return select(0.86, 0.72, j == 1u);
+    if flower {
+        return select(0.965, 0.93, j == 1u);
+    }
+    return select(0.80, 0.62, j == 1u);
 }
 
 /// Point `j` of the blade's strip (0 .. 2 * segments): world position with the wind at `clock`, its normal rounded
@@ -170,7 +174,7 @@ fn grass_strip_vertex(g: GrassBlade, j: u32, clock: f32, wind: vec4<f32>, eye: v
     let head = g.head && g.segments == 3u;
     var t = select(grass_seg_t(g.segments, j >> 1u), 1.0, at_tip);
     if head && !at_tip {
-        t = grass_head_t(j >> 1u);
+        t = grass_head_t(j >> 1u, (g.seed & 128u) != 0u);
     }
     let omt = 1.0 - t;
     var p = omt * omt * g.root + 2.0 * t * omt * ctrl + t * t * tip;
@@ -190,8 +194,9 @@ fn grass_strip_vertex(g: GrassBlade, j: u32, clock: f32, wind: vec4<f32>, eye: v
             half = 0.5 * g.width * area * (1.0 - pow(max(t, 1e-4), k));
         }
         if head {
-            // A thin shaft, then the head four times its width.
-            half = select(0.5 * g.width, 2.0 * g.width, (j >> 1u) == 2u);
+            // A thin shaft, then a seed head under twice its width (four times read as confetti, fr_grass1) or a
+            // flower eight times it (a stalk is about 2 mm: a 16 mm flower).
+            half = select(0.5 * g.width, select(0.9, 4.0, (g.seed & 128u) != 0u) * g.width, (j >> 1u) == 2u);
         }
         p += side * (s * half);
         n = normalize(n + side * (0.45 * s));

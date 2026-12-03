@@ -84,12 +84,16 @@ struct GrassHabitat {
     tussock_share: f32,
     tussock_h_min: f32,
     tussock_h_max: f32,
-    _pad: f32,
+    tuft_m: f32,
     green: vec4<f32>,
     green_alt: vec4<f32>,
     dead: vec4<f32>,
     dead_alt: vec4<f32>,
     seed: vec4<f32>,
+    // The habitat's two flowers: rgb the petals, w the share of its blades that flower; their patch sizes in metres.
+    flower_a: vec4<f32>,
+    flower_b: vec4<f32>,
+    flower_m: vec4<f32>,
 }
 
 struct DrawArgs {
@@ -288,17 +292,19 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     let thick = mix(0.7, 1.1, n_large);
     var keep = min(hab.density, params.lod.w) / params.lod.w * presence * slope * far * thick
         / (s * s * widen * params.look.x);
-    // `SOMNIUM_GRASS_REAL` (3 Dec 2026): tufts and bare soil at about a metre. A 1.1 m noise scales the keep from 0.15x
+    // `SOMNIUM_GRASS_REAL` (3 Dec 2026): tufts and bare soil at the habitat's `tuft_m`. That noise scales the keep from 0.15x
     // to 1.85x (mean 1, so the cover census holds); where that asks for more than every candidate, the blades widen by
     // the rest instead. Faded out by 40 m, where a metre is under a few pixels and would only shimmer.
     let real = params.look.y > 0.5;
     var n_tuft = 0.5;
     var tuft_gain = 1.0;
     if real {
-        n_tuft = patch_noise(xz / 1.1, 0x3b8f1d27u);
+        n_tuft = patch_noise(xz / hab.tuft_m, 0x3b8f1d27u);
         let m = mix(1.0, mix(0.15, 1.85, n_tuft), 1.0 - smoothstep(15.0, 40.0, d));
         tuft_gain = max(keep * m, 1.0) / max(keep, 1.0);
         keep *= m;
+        // Bare spots about a metre across, where a 4 m noise is at its lowest (a twelfth of the ground or so).
+        keep *= smoothstep(0.08, 0.2, patch_noise(xz / 4.0, 0xa54ff53au));
     }
     if rank >= keep {
         return nothing;
@@ -345,14 +351,17 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     let own_seed = max(1.0 - hab.share_green - hab.share_dead, 0.0);
     let c_dead = (1.0 - c_green) * hab.share_dead / max(hab.share_dead + own_seed, 1e-3);
     // Seed stems: the habitat's own share, plus (with the variation on) dead blades turned to stalks where a 6 m noise
-    // peaks, more where the habitat seeds more. Flowers: stems in rarer 4 m patches, one muted colour per patch.
+    // peaks, more where the habitat seeds more. Flowers: the habitat's own two (the table's `flowers`; lawns, fens and
+    // deserts have none), each in its own patches: a patch is about an eighth of the ground, so within one the share
+    // is eight times the habitat's, a cluster and not a sprinkle.
     var live_cut = c_green + c_dead;
-    var flower = 0.0;
+    var flower_a = 0.0;
+    var flower_b = 0.0;
     if real && !tussock {
         let n_seed = patch_noise(xz / 6.0, 0x510e527fu);
-        let n_flower = patch_noise(xz / 4.0, 0x9b05688cu);
-        flower = smoothstep(0.78, 0.86, n_flower);
-        let extra = min((0.03 + 1.5 * own_seed) * smoothstep(0.4, 0.75, n_seed) + 0.12 * flower, 0.3);
+        flower_a = min(hab.flower_a.w * 8.0, 0.4) * smoothstep(0.72, 0.8, patch_noise(xz / hab.flower_m.x, 0x9b05688cu));
+        flower_b = min(hab.flower_b.w * 8.0, 0.4) * smoothstep(0.72, 0.8, patch_noise(xz / hab.flower_m.y, 0x1f83d9acu));
+        let extra = min((0.02 + 0.8 * own_seed) * smoothstep(0.4, 0.75, n_seed) + flower_a + flower_b, 0.45);
         live_cut = max(live_cut - extra, c_green);
     }
 
@@ -374,7 +383,7 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     if real {
         height = mix(hab.h_min, hab.h_max, pow(unit(h2), 1.3)) * (1.0 + hab.contrast * c_height)
             * mix(0.55, 1.45, 0.55 * n_small + 0.45 * n_large) * mix(0.85, 1.15, n_tuft);
-        width *= mix(0.75, 1.3, unit(hash(h3 ^ 0x1f123bb5u))) * tuft_gain;
+        width *= mix(0.6, 1.25, unit(hash(h3 ^ 0x1f123bb5u))) * tuft_gain;
         tone = mix(c_tone, unit(hash(h4 ^ 0x5be0cd19u)), 0.5);
     }
     if tussock {
@@ -382,26 +391,44 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     }
     var colour: vec3<f32>;
     var is_seed = false;
+    // With the variation on, a quarter of the leaves are broad (the lead, 3 Dec 18:30: "thin and wiry, all one
+    // width"; a meadow has cocksfoot and ryegrass leaves among its fescues). Stalks keep their width.
+    let broad = select(1.0, 2.2, real && unit(hash(h3 ^ 0x243f6a88u)) < 0.25);
+    // A third of a tuft's dead leaves are its thatch: short, lying at its foot, darker.
+    var thatch = false;
+    var is_flower = false;
     if state < c_green {
         colour = mix(hab.green.rgb, hab.green_alt.rgb, tone);
+        width *= broad;
     } else if state < live_cut {
         colour = mix(hab.dead.rgb, hab.dead_alt.rgb, tone);
         // Rust patches among the tawny (the lead, 20 Nov 03:14: "patches of green, tawny and rust"): where a 7 m noise
         // peaks, the dead blades redden, as dock, sorrel and browned grass patch a November meadow.
         let n_rust = patch_noise(xz / 7.0, 0x2f6b9c31u);
         colour = mix(colour, colour * vec3<f32>(1.25, 0.88, 0.62), smoothstep(0.62, 0.85, n_rust));
+        width *= broad;
+        if real && !tussock && n_tuft > 0.55 && unit(hash(h5 ^ 0x13198a2eu)) < 0.35 {
+            thatch = true;
+            height *= 0.3;
+            colour *= 0.7;
+        }
     } else {
         colour = hab.seed.rgb;
         height = mix(hab.seed_h_min, hab.seed_h_max, unit(h2));
         width *= 0.5;
         is_seed = true;
         if real {
-            // A stalk is thinner than a leaf (its head is widened where it is drawn, grass_blade.wgsl). In a flower
-            // patch most stalks flower: a muted yellow (hawkbit, medick) or a pale mauve (scabious, clover), by patch.
+            // A stalk is thinner than a leaf (its head is widened where it is drawn, grass_blade.wgsl). Of the stalks
+            // here, the flowers' shares flower, each in its habitat's colour.
             width *= 0.7;
-            let n_kind = patch_noise(xz / 4.0, 0x1f83d9acu);
-            let bloom = select(vec3<f32>(0.40, 0.33, 0.36), vec3<f32>(0.45, 0.36, 0.05), n_kind > 0.5);
-            colour = mix(colour, bloom, select(0.0, 1.0, unit(hash(h4 ^ 0x6c8e9cf5u)) < 0.8 * flower));
+            let pick = unit(hash(h4 ^ 0x6c8e9cf5u)) * max(1.0 - live_cut, 1e-3);
+            if pick < flower_a {
+                colour = hab.flower_a.rgb;
+                is_flower = true;
+            } else if pick < flower_a + flower_b {
+                colour = hab.flower_b.rgb;
+                is_flower = true;
+            }
         }
     }
     if real {
@@ -451,17 +478,25 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     } else {
         g.lean = mix(hab.lean_min, hab.lean_max, unit(hash(h6)) * unit(hash(h6)));
     }
+    if thatch {
+        g.lean = mix(1.2, 1.5, unit(hash(h6 ^ 0x03707344u)));
+    }
     // From 8 m a short sward's leaves stand up (at most 0.5 rad): lying over, they show a grazing view almost nothing.
     g.lean = min(g.lean, mix(1.48, 0.5, far_short));
     g.colour = colour;
     g.bend = mix(hab.bend_min, hab.bend_max, unit(hash(h5 ^ 0x5bd1e995u)));
     g.stiffness = clamp(hab.stiffness + 0.3 * (unit(hash(h4 ^ 0x2c1b3c6du)) - 0.5), 0.0, 1.0);
-    g.root_ao = hab.root_ao;
+    // Inside a tuft the feet are in deeper shade than in the gaps round it.
+    g.root_ao = min(hab.root_ao + select(0.0, 0.25 * smoothstep(0.5, 0.8, n_tuft), real), 1.0);
     g.seed = h6 & 255u;
     g.segments = select(3u - lod_class, 4u, tiller);
     g.real = real;
     // Only a three-segment stem draws its head (grass_blade.wgsl `grass_head_t`); farther a head is under a pixel.
     g.head = real && is_seed && g.segments == 3u;
+    // A head's seed bit 7 says it is a flower (a dot on the tip) and not a seed head (a spindle).
+    if g.head {
+        g.seed = (g.seed & 127u) | select(0u, 128u, is_flower);
+    }
 
     // Frustum, then this frame's depth.
     let rel = g.root - eye;
