@@ -326,7 +326,9 @@ fn storm_deck(v: StormVolume, q: vec3<f32>) -> vec2<f32> {
     }
     let along = dot(q.xz, v.a.xy) - v.a.z;
     let across = dot(q.xz, vec2<f32>(-v.a.y, v.a.x));
-    let e = length(vec2<f32>(along / (v.size.x + v.a.z), across / v.size.x));
+    // The side leans in as it rises (a tenth of the radius over the deck's height), so it rounds over into the top
+    // and is not a wall cut straight up.
+    let e = length(vec2<f32>(along / (v.size.x + v.a.z), across / v.size.x)) * (1.0 + 0.1 * h);
     if e >= 1.0 {
         return vec2<f32>(0.0);
     }
@@ -517,7 +519,11 @@ fn storm_body(v: StormVolume, p: vec3<f32>, cheap: bool) -> f32 {
         let at = vec3<f32>(q.x, 0.0, q.z);
         let big = textureSampleLevel(base_noise_tex, cloud_sampler, at / v.size.w + vec3<f32>(0.31, 0.21, 0.17), 0.0);
         let small = textureSampleLevel(base_noise_tex, cloud_sampler, at / (v.size.w * 0.31) + vec3<f32>(0.11, 0.57, 0.43), 0.0);
-        let swell = clamp(1.0 + (big.g - 0.6) * 0.5 + (small.g - 0.6) * 0.2, 0.75, 1.3);
+        // The rim's own lumps change with height too: sampled at y 0 alone, every bump of the rim ran straight up its
+        // side, and the deck's side hung in vertical streaks (w58, w61_bomb_soft, 28 Nov). Only the outline moves;
+        // the hollow stays on the base's own sample, so the base still only rises.
+        let side = textureSampleLevel(base_noise_tex, cloud_sampler, q / (v.size.w * 0.23) + vec3<f32>(0.53, 0.07, 0.79), 0.0);
+        let swell = clamp(1.0 + (big.g - 0.6) * 0.5 + (small.g - 0.6) * 0.2 + (side.g - 0.6) * 0.22, 0.72, 1.33);
         let hollow = min(0.3 * v.size.y, 340.0) * clamp(0.75 * big.g + 0.45 * small.g - 0.25, 0.0, 1.0);
         qs = vec3<f32>(q.x / swell, q.y - hollow, q.z / swell);
         if v.a.w > 0.0 {
