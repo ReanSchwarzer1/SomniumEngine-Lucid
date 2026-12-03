@@ -2526,8 +2526,16 @@ pub fn fuzzy_score(text: &str, query: &str) -> Option<i64> {
     let text = text.to_ascii_lowercase();
     let query = query.to_ascii_lowercase();
     let bytes = text.as_bytes();
+    // The query found whole outranks any scattered match, and a whole word most: typed "snow", Enter must pick
+    // "Weather: Snow", not "Sun Only" (s-n-o from its first letters) or "Single-pass Downsample". (3 Dec 2026: the
+    // developer's "when i ctrl + p and select a weather it doesnt happen".)
+    let whole = text.match_indices(query.as_str()).map(|(at, _)| {
+        let starts = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let ends = bytes.get(at + query.len()).is_none_or(|after| !after.is_ascii_alphanumeric());
+        200 + if starts { 100 } else { 0 } + if starts && ends { 100 } else { 0 }
+    }).max().unwrap_or(0);
     let mut cursor = 0usize;
-    let mut score = 0i64;
+    let mut score = whole;
     let mut previous = None;
     for needle in query.bytes() {
         let offset = bytes
@@ -3124,6 +3132,20 @@ mod tests {
             fuzzy_score("Save Scene", "ss").unwrap()
                 > fuzzy_score("Toggle Shading", "ss").unwrap_or(i64::MIN)
         );
+    }
+
+    /// Typed "snow" and Enter in his Edit (4 Dec 02:44) ran "Sun Only": the scattered match at the text's start beat
+    /// "Weather: Snow". A row that holds the word whole comes first; a whole word before a part of one.
+    #[test]
+    fn a_word_typed_whole_ranks_its_row_first() {
+        let snow = fuzzy_score("Weather: Snow Panel sunscar.weather.snow", "snow").unwrap();
+        for other in ["Sun Only editor.view.sun_only", "Single-pass Downsample editor.view.downsample", "Show Content Drawer editor.window.content"] {
+            assert!(snow > fuzzy_score(other, "snow").unwrap_or(i64::MIN), "{other}");
+        }
+        let thunder = fuzzy_score("Weather: Thunderstorm overhead Panel sunscar.weather.thunder", "thunderstorm").unwrap();
+        assert!(thunder > fuzzy_score("Weather: Event: a thunderstorm ahead Panel sunscar.weather.event.thunderstorm", "thunderstorm").unwrap());
+        let sky = fuzzy_score("Sky: Storm editor.sky.storm", "storm").unwrap();
+        assert!(sky > fuzzy_score("Weather: Thunderstorm overhead Panel sunscar.weather.thunder", "storm").unwrap());
     }
 
     #[test]
