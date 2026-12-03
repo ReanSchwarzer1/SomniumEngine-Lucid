@@ -68,6 +68,7 @@ pub mod editor_ground;
 pub mod error;
 pub mod event;
 mod foliage_batches;
+mod tree_hier;
 pub mod prop_set;
 mod foliage_grid;
 mod foliage_palette;

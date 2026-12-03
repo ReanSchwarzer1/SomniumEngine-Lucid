@@ -1398,6 +1398,8 @@ pub struct Engine<G: GameApp> {
     foliage_visit: Vec<usize>,
     /// `SOMNIUM_FOLIAGE_BATCHES=1`: the instance batches painted foliage is drawn with (`foliage_batches.rs`).
     foliage_batches: crate::foliage_batches::FoliageBatches,
+    /// `SOMNIUM_TREE_HIER=1`: the kinds with a cooked tree hierarchy (`tree_hier.rs`), read on first use.
+    tree_hier: Option<std::collections::BTreeMap<u16, crate::tree_hier::HierKind>>,
     /// `somnium.PropSet` entities' batches and colliders (`prop_set.rs`, `app_prop_sets.rs`).
     prop_sets: crate::prop_set::PropSets,
     /// Advances per dab so a held brush keeps generating fresh candidates
@@ -2102,6 +2104,7 @@ impl<G: GameApp + 'static> Engine<G> {
             foliage_grids: std::collections::HashMap::new(),
             foliage_visit: Vec::new(),
             foliage_batches: Default::default(),
+            tree_hier: None,
             prop_sets: Default::default(),
             foliage_stroke_seed: 0,
             foliage_painting: false,
@@ -9788,6 +9791,9 @@ impl<G: GameApp> Engine<G> {
         self.pump_palette_reads(Some(std::time::Duration::from_millis(6)));
         let batched = crate::foliage_batches::enabled();
         if batched {
+            self.pump_tree_hier();
+        }
+        if batched {
             self.foliage_batches.begin_frame();
             self.cover_batches.begin_frame();
         }
@@ -9900,16 +9906,23 @@ impl<G: GameApp> Engine<G> {
                     let lod: Option<Vec<_>> = self.foliage_lod_meshes[k].as_ref().map(|m| m.iter().map(piece).collect());
                     let impostor: Option<Vec<_>> =
                         self.foliage_impostor_meshes[k].as_ref().map(|m| m.iter().map(piece).collect());
+                    // The tree renderer draws the kind (`tree_hier.rs`): its batches only cast shadows and are traced,
+                    // so they reach as far as its shadows did (within its old draw distance), with no impostor.
+                    let hier = self.foliage_batches.hier.get(k).copied().unwrap_or(false);
+                    if hier && kind_shadow[k] <= 0.0 {
+                        parts[k] = Some(Vec::new());
+                        continue;
+                    }
                     parts[k] = Some(crate::foliage_batches::kind_parts(
                         kind,
                         &near,
                         lod.as_deref(),
                         impostor.as_deref(),
                         crate::foliage_batches::KindDistances {
-                            cull_sq: kind_cull[k],
+                            cull_sq: if hier { kind_cull[k].min(kind_shadow[k]) } else { kind_cull[k] },
                             shadow_sq: kind_shadow[k],
                             lod_sq: kind_lod[k],
-                            impostor_sq: kind_impostor[k],
+                            impostor_sq: if hier { f32::INFINITY } else { kind_impostor[k] },
                             legacy_lod: lod_distance,
                             legacy_impostor: impostor_distance,
                         },
@@ -10200,6 +10213,16 @@ impl<G: GameApp> Engine<G> {
                 }
                 for (id, batch) in &self.cover_batches.set {
                     r.set_instanced_batch(*id, batch);
+                }
+                // The tree renderer's kinds (`tree_hier.rs`): shadow batches and whole cells of trees.
+                for (id, batch) in &changes.shadow_set {
+                    r.set_shadow_batch(*id, batch);
+                }
+                for id in &changes.remove_trees {
+                    r.remove_tree_cell(*id);
+                }
+                for (id, kind, placements) in &changes.trees {
+                    r.set_tree_cell(*id, u32::from(*kind), placements);
                 }
             }
             slow_foliage_step(u32::MAX, "batch sets", since);
