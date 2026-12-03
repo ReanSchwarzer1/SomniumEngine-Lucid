@@ -1,3 +1,4 @@
+//!include "froxel_depth.wgsl"
 // Rain, snow and hail near the eye (`pass/precipitation.rs`; Sunscar weather, 11 Nov 2026).
 //
 // Each drop is its own instance, with no simulation: where it is comes from its number and the clock (a start in a
@@ -64,6 +65,16 @@ struct PrecipParams {
 /// The drops' shapes (`PrecipitationPass::load_sprites`): white, the shape in the alpha; one layer per shape.
 @group(0) @binding(6) var sprites: texture_2d_array<f32>;
 @group(0) @binding(7) var sprite_sampler: sampler;
+/// The fog volume as shading reads it (rgb the log of the light scattered in to a slice, a what survives) and its range
+/// (a.x the metres it spans, 0 when switched off): a flake in fog is lit by the fog all round it, and fogged as far
+/// as it is from the eye.
+struct FogRange {
+    a: vec4<f32>,
+    b: vec4<f32>,
+}
+@group(0) @binding(8) var fog_volume: texture_3d<f32>;
+@group(0) @binding(9) var fog_sampler: sampler;
+@group(0) @binding(10) var<uniform> fog_range: FogRange;
 
 const PRECIP_PI: f32 = 3.14159265;
 /// The thinnest a streak is drawn, pixels.
@@ -254,6 +265,21 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
 
     var out: VOut;
     out.clip = pp.view_proj * vec4<f32>(at, 1.0);
+    // In fog a flake is lit by the fog all round it, which the env cube does not hold: in a white-out the fog behind
+    // a near flake was brighter than the flake, and snow fell as dark dashes (p32, 3 Dec: the depth read was right,
+    // the light was not). The fog's own brightness is what the volume's last slice scattered in, over what it
+    // stopped (as shading lays it over the sky); a white flake is at least that bright, less what it absorbs. Then
+    // the fog between it and the eye, as shading fogs a surface. Rain is left as it was: a drop shows what is behind.
+    if pp.kind > 0.5 && fog_range.a.x > 0.0 {
+        let uv = clamp(out.clip.xy / max(out.clip.w, 1e-4) * vec2<f32>(0.5, -0.5) + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+        let slices = f32(textureDimensions(fog_volume).z);
+        let far = textureSampleLevel(fog_volume, fog_sampler, vec3<f32>(uv, 1.0 - 0.5 / slices), 0.0);
+        radiance = max(radiance, 0.85 * exp(far.rgb) / max(1.0 - far.a, 0.05));
+        let w = saturate(froxel_w(distance, fog_range.a.x) - 0.5 / slices);
+        let near = textureSampleLevel(fog_volume, fog_sampler, vec3<f32>(uv, w), 0.0);
+        let seen = saturate(distance / froxel_t(1.0 / slices, fog_range.a.x));
+        radiance = radiance * mix(1.0, near.a, seen) + exp(near.rgb) * seen;
+    }
     // A streak that reaches the eye's own plane projects to a line across the whole picture (the fans of the first
     // stills): such a drop is too near to see. Collapse it off the picture.
     let w_head = (pp.view_proj * vec4<f32>(head, 1.0)).w;

@@ -180,6 +180,16 @@ impl PrecipitationPass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // The fog volume, its sampler and its range (`VolumetricPass::view`, `ShadingPass::
+                // volumetric_range_buffer`): flakes lit by the fog round them and fogged by their distance.
+                texture(8, wgpu::TextureViewDimension::D3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                uniform(10, wgpu::ShaderStages::VERTEX_FRAGMENT),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -317,6 +327,9 @@ impl PrecipitationPass {
         cloud_shadow: &wgpu::TextureView,
         cloud_shadow_params: &wgpu::Buffer,
         depth: &wgpu::TextureView,
+        fog_volume: &wgpu::TextureView,
+        fog_sampler: &wgpu::Sampler,
+        fog_range: &wgpu::Buffer,
     ) {
         // Rebuilt every frame: the depth view is remade when the picture's size changes (one small bind group).
         self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -331,6 +344,9 @@ impl PrecipitationPass {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(depth) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.sprite_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.sprite_sampler) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(fog_volume) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(fog_sampler) },
+                wgpu::BindGroupEntry { binding: 10, resource: fog_range.as_entire_binding() },
             ],
         }));
     }
