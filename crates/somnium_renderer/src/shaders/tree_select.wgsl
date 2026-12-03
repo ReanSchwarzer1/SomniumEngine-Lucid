@@ -44,7 +44,8 @@ struct Tree {
     model: mat4x4<f32>,
     variant: u32,
     cell: u32,
-    _pad0: u32,
+    // Its forest patch's tree slot plus one; 0: none.
+    patch_link: u32,
     _pad1: u32,
 }
 
@@ -55,7 +56,9 @@ struct Cell {
 }
 
 // One tree model. `errors`: its stored whole-tree levels' errors in metres, coarsest first; level l's bins are
-// `bins[l] .. bins[l + 1]`. `l1_last`: the last level is the far mesh whole (tree_lod.rs `stored_level`).
+// `bins[l] .. bins[l + 1]`. `l1_last` bit 0: the last level is the far mesh whole (tree_lod.rs `stored_level`);
+// bit 1: a forest patch, drawn in place of the trees of its square once its finest level is whole on screen;
+// bit 2: the kind has an impostor, which the old path draws past `params.far_edge`.
 struct Variant {
     sphere: vec4<f32>,
     errors: array<f32, 8>,
@@ -131,8 +134,10 @@ struct Params {
     bin_words: u32,
     // 1 (`SOMNIUM_TREE_DEBUG`): every instance's word carries its level in bits 1..3 (shading.wgsl, debug 47).
     debug: u32,
-    _pad0: u32,
-    _pad1: u32,
+    // `SOMNIUM_TREE_PATCH`: what a forest patch's errors count for (1 as cooked, under 1 coarser); 0: no patches.
+    patch_scale: f32,
+    // `SOMNIUM_TREE_FAR`: from this horizontal distance a kind's old impostor draws it; 0: none.
+    far_edge: f32,
     _pad2: u32,
 }
 
@@ -175,20 +180,56 @@ struct Pick {
     q: u32,
 }
 
-// tree_lod.rs `stored_level`, for variant `v` at `scale`.
+// How much of a tree of variant `v` at `model` this pass draws (`SOMNIUM_TREE_FAR`, 4 Dec 2026): 255 nearer than
+// the edge, 0 past it where the old path's impostor batch draws it, and between them the share that batch's own
+// fade leaves (visibility.wgsl `foliage_fade_weight`: FADE_WIDTH 8 m round the edge, by horizontal distance).
+fn far_share(v: u32, model: mat4x4<f32>) -> u32 {
+    if params.far_edge <= 0.0 || (variants[v].l1_last & 4u) == 0u {
+        return 255u;
+    }
+    let s = smoothstep(params.far_edge - 4.0, params.far_edge + 4.0, distance(model[3].xz, params.eye.xz));
+    return u32((1.0 - s) * 255.0 + 0.5);
+}
+
+fn is_patch(v: u32) -> bool {
+    return (variants[v].l1_last & 2u) != 0u;
+}
+
+// tree_lod.rs `stored_level`, for variant `v` at `scale`. A forest patch's errors count for `params.patch_scale` of them.
 fn stored_level(v: u32, scale: f32, centre: vec3<f32>, radius: f32) -> Pick {
     let n = variants[v].levels;
+    let s = scale * select(1.0, params.patch_scale, is_patch(v));
     for (var l = 0u; l < n; l = l + 1u) {
-        let q = share(projected(variants[v].errors[l] * scale, centre, radius));
+        let q = share(projected(variants[v].errors[l] * s, centre, radius));
         if q == 0u {
             continue;
         }
-        if variants[v].l1_last != 0u && l + 1u == n && q < 255u {
+        if (variants[v].l1_last & 1u) != 0u && l + 1u == n && q < 255u {
             break;
         }
         return Pick(l, q);
     }
     return Pick(n, 255u);
+}
+
+// Whether tree `i`'s forest patch draws it (4 Dec 2026): the patch's finest level is whole on screen. The patch
+// comes in by its share while its trees are still whole, and they go when it is whole: no holes, one small pop.
+fn patch_takes(i: u32) -> bool {
+    let link = trees[i].patch_link;
+    if link == 0u || params.patch_scale <= 0.0 {
+        return false;
+    }
+    let p = link - 1u;
+    let pv = trees[p].variant;
+    if pv == NONE {
+        return false;
+    }
+    let n = variants[pv].levels;
+    if n == 0u {
+        return false;
+    }
+    let centre = (trees[p].model * vec4<f32>(variants[pv].sphere.xyz, 1.0)).xyz;
+    return share(projected(variants[pv].errors[n - 1u] * params.patch_scale, centre, variants[pv].sphere.w)) >= 255u;
 }
 
 // The instance word of a form showing `q` of 255: 0 for all of it. With the debug view on, every word is a share
@@ -297,10 +338,13 @@ fn tree_walk(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     atomicStore(&scratch[params.tree_words + i], 0u);
     let v = trees[i].variant;
-    if v == NONE {
+    if v == NONE || is_patch(v) || patch_takes(i) {
         return;
     }
     let model = trees[i].model;
+    if far_share(v, model) == 0u {
+        return;
+    }
     let scale = length(model[0].xyz);
     let centre = (model * vec4<f32>(variants[v].sphere.xyz, 1.0)).xyz;
     let radius = variants[v].sphere.w * scale;
@@ -308,7 +352,7 @@ fn tree_walk(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let n = variants[v].levels;
-    let has_l1 = variants[v].l1_last != 0u;
+    let has_l1 = (variants[v].l1_last & 1u) != 0u;
     let pick = stored_level(v, scale, centre, radius);
     // The walk's own share: all of it, or what the finest stored level leaves while it comes in.
     var out_q = 255u;
@@ -393,7 +437,12 @@ fn tree_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     let walked = atomicLoad(&scratch[word]) == WALKED;
     atomicStore(&scratch[word], NO_LEVEL);
     let v = trees[i].variant;
-    if v == NONE {
+    if v == NONE || patch_takes(i) {
+        return;
+    }
+    // A forest patch draws stored levels only, each by its share: its trees draw themselves until it is whole.
+    let own_patch = is_patch(v);
+    if own_patch && params.patch_scale <= 0.0 {
         return;
     }
     if atomicLoad(&scratch[params.cell_words + trees[i].cell]) == 0u {
@@ -417,7 +466,7 @@ fn tree_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Whether the next finer stored level shows the rest of a part share.
     var finer = false;
     if pick.level == n {
-        if walked {
+        if walked || own_patch {
             return;
         }
         // The walk had no room for it: the finest stored level, whole.
@@ -425,15 +474,25 @@ fn tree_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if pick.q < 255u {
         if pick.level + 1u < n {
             finer = true;
-        } else if !walked {
+        } else if !walked && !own_patch {
             pick.q = 255u;
         }
+    }
+    // In the impostor's hand-over band the tree is one level, going out as the impostor comes in (bit 13).
+    let far_q = far_share(v, model);
+    if far_q == 0u {
+        return;
+    }
+    if far_q < 255u {
+        finer = false;
+        pick.q = far_q;
     }
     count_into(v, pick.level);
     if finer {
         count_into(v, pick.level + 1u);
     }
-    atomicStore(&scratch[word], pick.level | (pick.q << 4u) | (select(0u, 1u, finer) << 12u));
+    atomicStore(&scratch[word], pick.level | (pick.q << 4u) | (select(0u, 1u, finer) << 12u)
+        | (select(0u, 1u, far_q < 255u) << 13u));
 }
 
 @compute @workgroup_size(1)
@@ -478,7 +537,7 @@ fn tree_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q = (w >> 4u) & 255u;
     let v = trees[i].variant;
     let model = trees[i].model;
-    place(model, v, level, share_word(q, true, min(level, 5u)));
+    place(model, v, level, share_word(q, ((w >> 13u) & 1u) == 0u, min(level, 5u)));
     if ((w >> 12u) & 1u) != 0u {
         place(model, v, level + 1u, share_word(255u - q, false, min(level + 1u, 5u)));
     }

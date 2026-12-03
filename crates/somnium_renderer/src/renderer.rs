@@ -3922,6 +3922,12 @@ impl SomniumRenderer {
         self.tree_pass.as_mut().is_some_and(|trees| trees.set_cell(id, variant, placements))
     }
 
+    /// Set forest patch `index` (`pass/tree.rs` `set_patch`): model `variant` at `at` stands for the `cooked` trees
+    /// of the square `key`. False when that model is not set, the square has a patch, or the tree renderer is off.
+    pub fn set_tree_patch(&mut self, index: u32, variant: u32, at: glam::Vec3, key: (i32, i32), cooked: u32) -> bool {
+        self.tree_pass.as_mut().is_some_and(|trees| trees.set_patch(index, variant, at, key, cooked))
+    }
+
     /// Remove tree cell `id`. Returns whether there was one.
     pub fn remove_tree_cell(&mut self, id: u64) -> bool {
         self.tree_pass.as_mut().is_some_and(|trees| trees.remove_cell(id))

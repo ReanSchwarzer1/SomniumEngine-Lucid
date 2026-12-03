@@ -103,7 +103,86 @@ pub(crate) fn tree_variant(sidecar: &serde_json::Value, variant: usize, parts: &
         levels,
         l1_last: v["levels"].as_array()?.last().is_some_and(|l| l["kind"] == "l1"),
         groups,
+        patch: false,
+        impostor: false,
     })
+}
+
+/// One forest patch of `<project>/assets/foliage.patches.json` (`patch_hier.py`, 4 Dec 2026): a voxel model for
+/// every tree of a square of land.
+#[derive(Clone, Debug)]
+pub(crate) struct HierPatch {
+    pub hier: HierKind,
+    /// Where its model stands, its square (`somnium_renderer::pass::tree::PATCH_SQUARE`), the trees it was cooked from.
+    pub at: [f32; 3],
+    pub key: (i32, i32),
+    pub trees: u32,
+}
+
+/// `foliage.patches.json` by index, when `SOMNIUM_TREE_PATCH` asks for forest patches. None when it does not, or
+/// the file does not read.
+pub(crate) fn load_patches(project_root: Option<&std::path::Path>) -> Vec<(u32, HierPatch)> {
+    use somnium_renderer::pass::tree::{patch_scale, PATCH_SQUARE};
+    let Some(root) = project_root.filter(|_| patch_scale() > 0.0) else { return Vec::new() };
+    let path = root.join("assets").join("foliage.patches.json");
+    let read = || -> Result<Vec<(u32, HierPatch)>, String> {
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let project = crate::authoring::project::ProjectPaths::open(root)?;
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if doc["square"].as_f64() != Some(f64::from(PATCH_SQUARE)) {
+            return Err(format!("cooked to another square than {PATCH_SQUARE} m"));
+        }
+        let mut out = Vec::new();
+        for (i, p) in doc["patches"].as_array().ok_or("no \"patches\"")?.iter().enumerate() {
+            let file = |field: &str| -> Result<std::path::PathBuf, String> {
+                project.resolve(std::path::Path::new(p[field].as_str().ok_or(format!("patch {i}: no {field}"))?))
+            };
+            let n = |v: &serde_json::Value| v.as_f64().ok_or(format!("patch {i}: a number did not read"));
+            let hier = HierKind { gltf: file("gltf")?, sidecar: file("sidecar")?, variant: n(&p["variant"])? as usize };
+            let at = [n(&p["at"][0])? as f32, n(&p["at"][1])? as f32, n(&p["at"][2])? as f32];
+            let key = (n(&p["key"][0])? as i32, n(&p["key"][1])? as i32);
+            out.push((i as u32, HierPatch { hier, at, key, trees: n(&p["trees"])? as u32 }));
+        }
+        Ok(out)
+    };
+    match read() {
+        Ok(patches) => {
+            tracing::info!(count = patches.len(), path = %path.display(), "Forest patches read");
+            patches
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "Forest patches did not read: every tree draws itself");
+            Vec::new()
+        }
+    }
+}
+
+/// Variant `variant` of a cooked patch sidecar ([`tree_variant`], marked a forest patch).
+pub(crate) fn patch_variant(sidecar: &serde_json::Value, variant: usize, parts: &[(u32, u32, u32)]) -> Option<TreeVariant> {
+    tree_variant(sidecar, variant, parts).map(|v| TreeVariant { patch: true, ..v })
+}
+
+/// `SOMNIUM_TREE_DUMP=<file>`: every tree cell set is appended to the file (kind u32, count u32, then 16 f32 a
+/// tree, column by column, little endian). `patch_hier.py` cooks the forest patches from it: the world scatters
+/// its trees at run time, so no file on disk holds where they stand.
+// ponytail: a dump of what one run loaded, cooked offline. Patches for a whole world want the cook to run the
+// scatter itself (ground_cover.rs), or the engine to bake a patch as its cells settle.
+pub(crate) fn dump_cell(kind: u16, placements: &[glam::Mat4]) {
+    static FILE: std::sync::LazyLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::LazyLock::new(|| {
+        std::env::var_os("SOMNIUM_TREE_DUMP").and_then(|path| std::fs::File::create(path).ok()).map(std::sync::Mutex::new)
+    });
+    let Some(Ok(mut file)) = FILE.as_ref().map(|f| f.lock()) else { return };
+    let mut bytes = Vec::with_capacity(8 + placements.len() * 64);
+    bytes.extend(u32::from(kind).to_le_bytes());
+    bytes.extend((placements.len() as u32).to_le_bytes());
+    for m in placements {
+        for f in m.to_cols_array() {
+            bytes.extend(f.to_le_bytes());
+        }
+    }
+    if let Err(error) = std::io::Write::write_all(&mut *file, &bytes) {
+        tracing::warn!(%error, "SOMNIUM_TREE_DUMP: a tree cell was not written");
+    }
 }
 
 #[cfg(test)]

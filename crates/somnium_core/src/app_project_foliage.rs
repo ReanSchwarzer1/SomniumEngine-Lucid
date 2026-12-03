@@ -130,6 +130,12 @@ impl<G: GameApp> Engine<G> {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .and_then(|sidecar| crate::tree_hier::tree_variant(&sidecar, hier.variant, &parts));
+            // `SOMNIUM_TREE_FAR`: a kind with an impostor is its impostor past that distance (app.rs draws it there).
+            let impostor = self.foliage_impostor_meshes.get(usize::from(kind)).is_some_and(Option::is_some);
+            let variant = variant.map(|mut v| {
+                v.impostor = impostor;
+                v
+            });
             if variant.is_some_and(|variant| renderer.set_tree_variant(u32::from(kind), &variant)) {
                 let marks = &mut self.foliage_batches.hier;
                 if marks.len() <= usize::from(kind) {
@@ -144,6 +150,51 @@ impl<G: GameApp> Engine<G> {
                 }
             }
         }
+        // Forest patches (`SOMNIUM_TREE_PATCH`, tree_hier.rs): each goes to the tree renderer once its glTF is in.
+        if self.tree_patches.is_none() {
+            self.tree_patches = Some(crate::tree_hier::load_patches(self.config.project_root.as_deref()));
+        }
+        let pending = self.tree_patches.take().unwrap_or_default();
+        if pending.is_empty() {
+            self.tree_patches = Some(pending);
+            return;
+        }
+        let mut sidecars: std::collections::HashMap<std::path::PathBuf, Option<serde_json::Value>> = Default::default();
+        let mut waiting = Vec::new();
+        let (mut set, mut failed) = (0u32, 0u32);
+        for (index, patch) in pending {
+            let loaded = self.palette_source(&patch.hier.gltf, false, true);
+            let renderer = self.renderer.as_mut().filter(|r| r.trees_on());
+            let (Some(true), Some(renderer)) = (loaded, renderer) else {
+                if loaded.is_some() {
+                    waiting.push((index, patch));
+                } else {
+                    failed += 1;
+                }
+                continue;
+            };
+            let parts: Vec<(u32, u32, u32)> = self.project_foliage_sources[&patch.hier.gltf]
+                .iter()
+                .map(|p| (p.material_id, p.vertex_offset, p.index_offset))
+                .collect();
+            let sidecar = sidecars.entry(patch.hier.sidecar.clone()).or_insert_with(|| {
+                std::fs::read(&patch.hier.sidecar).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            });
+            // A patch's model sits past the kinds' (a kind is a u16).
+            let id = 0x1_0000 + index;
+            let variant = sidecar.as_ref().and_then(|s| crate::tree_hier::patch_variant(s, patch.hier.variant, &parts));
+            if variant.is_some_and(|v| renderer.set_tree_variant(id, &v))
+                && renderer.set_tree_patch(index, id, patch.at.into(), patch.key, patch.trees)
+            {
+                set += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        if set + failed > 0 {
+            info!(set, failed, waiting = waiting.len(), "Forest patches to the tree renderer");
+        }
+        self.tree_patches = Some(waiting);
     }
 
     /// Ask for the palette meshes the terrains in the world draw (their painted kinds, and the cover their ground set

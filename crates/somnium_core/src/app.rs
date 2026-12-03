@@ -1400,6 +1400,8 @@ pub struct Engine<G: GameApp> {
     foliage_batches: crate::foliage_batches::FoliageBatches,
     /// `SOMNIUM_TREE_HIER=1`: the kinds with a cooked tree hierarchy (`tree_hier.rs`), read on first use.
     tree_hier: Option<std::collections::BTreeMap<u16, crate::tree_hier::HierKind>>,
+    /// `SOMNIUM_TREE_PATCH`: the forest patches not yet with the tree renderer, by index; read on first use.
+    tree_patches: Option<Vec<(u32, crate::tree_hier::HierPatch)>>,
     /// `somnium.PropSet` entities' batches and colliders (`prop_set.rs`, `app_prop_sets.rs`).
     prop_sets: crate::prop_set::PropSets,
     /// Advances per dab so a held brush keeps generating fresh candidates
@@ -2105,6 +2107,7 @@ impl<G: GameApp + 'static> Engine<G> {
             foliage_visit: Vec::new(),
             foliage_batches: Default::default(),
             tree_hier: None,
+            tree_patches: None,
             prop_sets: Default::default(),
             foliage_stroke_seed: 0,
             foliage_painting: false,
@@ -9909,11 +9912,37 @@ impl<G: GameApp> Engine<G> {
                     // The tree renderer draws the kind (`tree_hier.rs`): its batches only cast shadows and are traced,
                     // so they reach as far as its shadows did (within its old draw distance), with no impostor.
                     let hier = self.foliage_batches.hier.get(k).copied().unwrap_or(false);
+                    // `SOMNIUM_TREE_FAR` (4 Dec 2026): from that distance the kind's impostor draws it as with the
+                    // tree renderer off, to the kind's old draw distance: a band of its own that casts nothing (the
+                    // shadow batches cast), which `foliage_batches.rs` draws and fades in.
+                    let tree_far = somnium_renderer::pass::tree::far_edge();
+                    let far_band = impostor.as_deref().filter(|_| hier && tree_far > 0.0).map_or_else(Vec::new, |mesh| {
+                        let mut band = crate::foliage_batches::kind_parts(
+                            kind,
+                            mesh,
+                            None,
+                            None,
+                            crate::foliage_batches::KindDistances {
+                                cull_sq: kind_cull[k],
+                                shadow_sq: 0.0,
+                                lod_sq: f32::INFINITY,
+                                impostor_sq: f32::INFINITY,
+                                legacy_lod: lod_distance,
+                                legacy_impostor: impostor_distance,
+                            },
+                        );
+                        band.retain(|p| p.far == 0.0 || p.far > tree_far);
+                        for p in &mut band {
+                            p.near = tree_far;
+                        }
+                        band
+                    });
                     if hier && kind_shadow[k] <= 0.0 {
-                        parts[k] = Some(Vec::new());
+                        parts[k] = Some(far_band);
                         continue;
                     }
-                    parts[k] = Some(crate::foliage_batches::kind_parts(
+                    parts[k] = Some(far_band);
+                    parts[k].get_or_insert_with(Vec::new).extend(crate::foliage_batches::kind_parts(
                         kind,
                         &near,
                         lod.as_deref(),
@@ -10222,6 +10251,7 @@ impl<G: GameApp> Engine<G> {
                     r.remove_tree_cell(*id);
                 }
                 for (id, kind, placements) in &changes.trees {
+                    crate::tree_hier::dump_cell(*kind, placements);
                     r.set_tree_cell(*id, u32::from(*kind), placements);
                 }
             }

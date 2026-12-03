@@ -66,6 +66,42 @@ pub struct TreeVariant {
     /// The last level is the far mesh whole (`tree_lod::stored_level`).
     pub l1_last: bool,
     pub groups: Vec<TreeGroup>,
+    /// A forest patch ([`TreePass::set_patch`]): voxel levels only, drawn in place of the trees it stands for.
+    pub patch: bool,
+    /// The kind has an impostor: past [`far_edge`] the old path draws it, and this pass stops there.
+    pub impostor: bool,
+}
+
+/// `SOMNIUM_TREE_FAR=<metres>` (4 Dec 2026): from that horizontal distance a tree whose kind has an impostor is drawn
+/// by the old path's impostor batch, as with the tree renderer off, and not by this pass. 0 or unset: this pass
+/// draws every tree at any distance.
+#[must_use]
+pub fn far_edge() -> f32 {
+    static EDGE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *EDGE.get_or_init(|| {
+        std::env::var("SOMNIUM_TREE_FAR").ok().and_then(|v| v.parse().ok()).filter(|&v: &f32| v > 0.0).unwrap_or(0.0)
+    })
+}
+
+/// The side in metres of the square of land one forest patch stands for (`patch_hier.py` cooks to the same).
+pub const PATCH_SQUARE: f32 = 64.0;
+/// A forest patch's cell id: this space (the batches' is `0xF0 << 56`, foliage_batches.rs) and its index.
+const PATCH_CELL: u64 = 0xE0 << 56;
+
+/// A forest patch (4 Dec 2026): one voxel model for every tree of a square of land.
+struct Patch {
+    /// Its own tree's slot, and its model's row.
+    tree: u32,
+    variant: u32,
+    /// The trees it was cooked from, and those in its square now. It draws only while the two agree: else a tree
+    /// would show twice, or not at all.
+    cooked: u32,
+    linked: u32,
+}
+
+/// The square of land a tree at `model` stands in.
+fn patch_key(model: &[[f32; 4]; 4]) -> (i32, i32) {
+    ((model[3][0] / PATCH_SQUARE).floor() as i32, (model[3][2] / PATCH_SQUARE).floor() as i32)
 }
 
 /// What a frame's tree passes need from the frame.
@@ -93,7 +129,9 @@ struct GpuTree {
     model: [[f32; 4]; 4],
     variant: u32,
     cell: u32,
-    _pad: [u32; 2],
+    /// Its forest patch's tree slot plus one; 0: none.
+    patch: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -174,7 +212,11 @@ struct GpuParams {
     cell_words: u32,
     bin_words: u32,
     debug: u32,
-    _pad: [u32; 3],
+    /// `SOMNIUM_TREE_PATCH`: what a forest patch's errors count for; 0: no patches.
+    patch: f32,
+    /// [`far_edge`]; 0: none.
+    far_edge: f32,
+    _pad: u32,
 }
 
 fn bin(r: &TreeRange) -> GpuBin {
@@ -230,7 +272,7 @@ fn tables(variants: &[TreeVariant]) -> Tables {
             errors: [0.0; 8],
             bins: [0; 8],
             levels: at(levels.len()),
-            l1_last: u32::from(l1_last),
+            l1_last: u32::from(l1_last) | (u32::from(v.patch) << 1) | (u32::from(v.impostor) << 2),
             group_first: at(t.groups.len()),
             group_count: at(v.groups.len()),
         };
@@ -314,9 +356,18 @@ pub fn debug() -> bool {
     *ON.get_or_init(|| std::env::var("SOMNIUM_TREE_DEBUG").is_ok_and(|v| v == "1"))
 }
 
+/// `SOMNIUM_TREE_PATCH`: what a forest patch's errors count for (1 as cooked, under 1 coarser); 0 or unset: none.
+#[must_use]
+pub fn patch_scale() -> f32 {
+    std::env::var("SOMNIUM_TREE_PATCH").ok().and_then(|v| v.parse().ok()).filter(|&v: &f32| v > 0.0).unwrap_or(0.0)
+}
+
 pub struct TreePass {
     /// The threshold in pixels: `SOMNIUM_TREE_PX`, 3 by default.
     px: f32,
+    /// `SOMNIUM_TREE_PATCH`: unset or 0, no forest patches; 1, a patch's errors as cooked; under 1, coarser.
+    patch_scale: f32,
+    patches: HashMap<(i32, i32), Patch>,
     variant_ids: HashMap<u32, u32>,
     variants: Vec<TreeVariant>,
     tables: Tables,
@@ -421,9 +472,12 @@ impl TreePass {
         ];
         let none = wgpu::BufferUsages::empty();
         let px = std::env::var("SOMNIUM_TREE_PX").ok().and_then(|v| v.parse().ok()).filter(|&v: &f32| v > 0.0).unwrap_or(3.0);
-        tracing::info!(px, "tree renderer: on");
+        let patch_scale = patch_scale();
+        tracing::info!(px, patch_scale, far_edge = far_edge(), "tree renderer: on");
         Self {
             px,
+            patch_scale,
+            patches: HashMap::new(),
             variant_ids: HashMap::new(),
             variants: Vec::new(),
             tables: Tables::default(),
@@ -499,12 +553,21 @@ impl TreePass {
         let first = self.tree_ranges.alloc(count);
         let end = (first + count) as usize;
         if self.trees.len() < end {
-            self.trees.resize(end, GpuTree { model: [[0.0; 4]; 4], variant: NONE, cell: 0, _pad: [0; 2] });
+            self.trees.resize(end, GpuTree { model: [[0.0; 4]; 4], variant: NONE, cell: 0, patch: 0, _pad: 0 });
         }
         for (tree, m) in self.trees[first as usize..end].iter_mut().zip(placements) {
-            *tree = GpuTree { model: m.to_cols_array_2d(), variant: v, cell: slot, _pad: [0; 2] };
+            let model = m.to_cols_array_2d();
+            let mut patch = 0;
+            if id >> 56 != PATCH_CELL >> 56 {
+                if let Some(p) = self.patches.get_mut(&patch_key(&model)) {
+                    p.linked += 1;
+                    patch = p.tree + 1;
+                }
+            }
+            *tree = GpuTree { model, variant: v, cell: slot, patch, _pad: 0 };
         }
         self.cells.insert(id, (slot, first, count));
+        self.sync_patches();
         true
     }
 
@@ -515,14 +578,60 @@ impl TreePass {
         self.cell_rows[slot as usize] = FREE_CELL;
         self.free_cells.push(slot);
         for tree in &mut self.trees[first as usize..(first + count) as usize] {
+            if tree.patch != 0 {
+                if let Some(p) = self.patches.get_mut(&patch_key(&tree.model)) {
+                    p.linked = p.linked.saturating_sub(1);
+                }
+            }
             tree.variant = NONE;
+            tree.patch = 0;
         }
         self.tree_ranges.release(first, count);
         self.trees.truncate(self.tree_ranges.end as usize);
+        self.sync_patches();
         true
     }
 
+    /// A patch draws while exactly the trees it was cooked from stand in its square; else they draw themselves.
+    fn sync_patches(&mut self) {
+        for p in self.patches.values() {
+            self.trees[p.tree as usize].variant = if p.linked == p.cooked { p.variant } else { NONE };
+        }
+    }
+
+    /// Set forest patch `index`: model `variant` (a [`TreeVariant`] with `patch` set) at `at` stands for the
+    /// `cooked` trees of the square `key` ([`PATCH_SQUARE`]). False when the model is not set or the square has one.
+    // ponytail: a patch is never removed or cooked again, and setting one looks at every tree: a few hundred
+    // patches, set at load. Streamed patches need a tree-to-square index.
+    pub fn set_patch(&mut self, index: u32, variant: u32, at: Vec3, key: (i32, i32), cooked: u32) -> bool {
+        let id = PATCH_CELL | u64::from(index);
+        if self.patches.contains_key(&key) || !self.set_cell(id, variant, &[Mat4::from_translation(at)]) {
+            return false;
+        }
+        let (Some(&(_, tree, _)), Some(&v)) = (self.cells.get(&id), self.variant_ids.get(&variant)) else {
+            return false;
+        };
+        let mut linked = 0;
+        for t in &mut self.trees {
+            // Trees only: a patch's own tree (its model's `patch`) is never in another patch.
+            if t.variant != NONE && !self.variants[t.variant as usize].patch && patch_key(&t.model) == key {
+                t.patch = tree + 1;
+                linked += 1;
+            }
+        }
+        self.patches.insert(key, Patch { tree, variant: v, cooked, linked });
+        self.sync_patches();
+        true
+    }
+
+    /// Forest patches set, and those of them drawing (every tree they were cooked from is in).
+    #[must_use]
+    pub fn patch_stats(&self) -> (usize, usize) {
+        (self.patches.len(), self.patches.values().filter(|p| p.linked == p.cooked).count())
+    }
+
     pub fn clear_cells(&mut self) {
+        self.patches.clear();
         self.cells.clear();
         self.cell_rows.clear();
         self.free_cells.clear();
@@ -636,13 +745,16 @@ impl TreePass {
             cell_words,
             bin_words,
             debug: u32::from(debug()),
-            _pad: [0; 3],
+            patch: self.patch_scale,
+            far_edge: far_edge(),
+            _pad: 0,
         };
         if debug() {
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
             let now = (u64::from(trees) << 32) | u64::from(cells);
             if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
-                tracing::info!(trees, cells, bins, models = self.variants.len(), "tree renderer: in the tables");
+                let (patches, patches_drawing) = self.patch_stats();
+                tracing::info!(trees, cells, bins, models = self.variants.len(), patches, patches_drawing, "tree renderer: in the tables");
             }
             self.read_counts(device);
         }
@@ -808,6 +920,8 @@ mod tests {
             levels: vec![(3.0, vec![range(0)]), (1.5, vec![range(1)]), (0.2, vec![range(2), range(3)])],
             l1_last: true,
             groups: vec![group.clone(), group],
+            patch: false,
+            impostor: false,
         };
         // The far mesh's error is too near the grid's: it is not stored, and the walk draws full mesh only.
         let mut b = a.clone();
@@ -821,6 +935,15 @@ mod tests {
         assert_eq!((t.groups[3].l1_first, t.groups[3].l1_count, t.groups[3].l0_first, t.groups[3].l0_count), (9, 1, 10, 2));
         assert_eq!(t.bins.len(), 6);
         assert_eq!(t.bins[3], GpuBin { material_id: 3, vertex_offset: 100, index_offset: 1003, first_vertex: 0, vertex_count: 30, _pad: [0; 3] });
+    }
+
+    #[test]
+    fn a_forest_patch_is_marked_in_the_tables_and_a_tree_knows_its_square() {
+        let patch = TreeVariant { sphere: [0.0; 4], levels: vec![(8.0, vec![range(0)]), (2.0, vec![range(1)])], patch: true, ..Default::default() };
+        let t = tables(&[patch]);
+        assert_eq!((t.variants[0].levels, t.variants[0].l1_last, t.variants[0].group_count), (2, 2, 0));
+        let at = |x: f32, z: f32| patch_key(&Mat4::from_translation(Vec3::new(x, 3.0, z)).to_cols_array_2d());
+        assert_eq!((at(-1.0, 64.0), at(63.9, -64.1), at(0.0, 0.0)), ((-1, 1), (0, -2), (0, 0)));
     }
 
     #[test]
