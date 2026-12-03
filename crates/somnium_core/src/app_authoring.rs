@@ -1061,9 +1061,16 @@ impl<G: GameApp> Engine<G> {
                 let plan=host.session.plan(&mut self.world,PlanRequest { expected_revision:host.session.revision,
                     label:format!("Create {label}"),operations:vec![crate::authoring::Operation::Preset{id:label.into(),args}]
                 }).map_err(|e|e.message)?;
-                self.scene_dirty=true;
-                host.session.commit(&mut self.world,&mut self.undo_stack,&mut self.selection.primary,
-                    &json!({"request_id":format!("panel:{}",plan["plan_token"]),"plan_token":plan["plan_token"]})).map_err(|e|e.message)
+                // A preset that makes and changes nothing (Sunscar's weather: the game does it next frame, as a look)
+                // is not an edit: no undo step, no unsaved mark.
+                if plan["created"].as_object().is_some_and(|c|c.is_empty()) && plan["changed"].as_array().is_some_and(|c|c.is_empty()) {
+                    if let Some(token)=plan["plan_token"].as_str(){host.session.discard(token);}
+                    Ok(json!({"ok":true,"status":"done","changed":[]}))
+                } else {
+                    self.scene_dirty=true;
+                    host.session.commit(&mut self.world,&mut self.undo_stack,&mut self.selection.primary,
+                        &json!({"request_id":format!("panel:{}",plan["plan_token"]),"plan_token":plan["plan_token"]})).map_err(|e|e.message)
+                }
             }
             "select"|"protect"=>{
                 let id=required(params,"entity")?;
