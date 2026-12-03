@@ -87,7 +87,7 @@ struct View {
     time:          f32,
     lod_scale:     f32,
     depth_tie_slope: f32,  // pass/visibility.rs `depth_tie_slope`
-    _time_pad2:    f32,
+    frame:         f32,  // renderer.rs view_buffer_bytes: the frame, 0..63
 }
 
 struct DirectionalLight {
@@ -398,8 +398,10 @@ fn glass_view_depth(p: vec3<f32>) -> f32 {
 fn glass_ssr(p: vec3<f32>, r: vec3<f32>, frag: vec2<f32>) -> vec4<f32> {
     let dims = vec2<f32>(textureDimensions(scene_depth));
     let dims_i = vec2<i32>(dims) - vec2<i32>(1);
-    // A per-pixel offset into the first step breaks the steps' banding into noise TAA settles.
-    let jitter = fract(52.9829189 * fract(dot(frag, vec2<f32>(0.06711056, 0.00583715))));
+    // A per-pixel offset into the first step breaks the steps' banding into noise, and it turns with the frame so
+    // TAA averages it: a fixed pattern left each pixel's hit or miss standing, salt over every pane (4 Dec 00:45).
+    let f = frag + 5.588238 * view.frame;
+    let jitter = fract(52.9829189 * fract(dot(f, vec2<f32>(0.06711056, 0.00583715))));
     var t_prev = 0.0;
     var t = 0.12 * (1.0 + jitter);
     for (var i = 0; i < 28; i++) {
