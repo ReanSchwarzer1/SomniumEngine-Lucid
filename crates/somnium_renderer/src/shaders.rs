@@ -198,6 +198,7 @@ impl Shaders {
             "grass_gen.wgsl",
             "grass_vis.wgsl",
             "cover_census.wgsl",
+            "tree_select.wgsl",
         );
         // SAFETY: this is a checked-in Somnium-authored artifact produced by
         // the pinned Slang compiler. `tools/slangcook/run.py --check` recooks

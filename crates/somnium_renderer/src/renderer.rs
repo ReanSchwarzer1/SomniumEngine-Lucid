@@ -660,6 +660,8 @@ pub struct SomniumRenderer {
     /// GPU grass (`pass/grass.rs`), built once from the project's habitat table (`ensure_grass`).
     pub grass: Option<crate::pass::grass::GrassPass>,
     grass_tried: bool,
+    /// The tree renderer (`pass/tree.rs`), made in the first frame when `SOMNIUM_TREE_HIER=1`.
+    tree_pass: Option<crate::pass::tree::TreePass>,
     /// `SOMNIUM_CULL_STATS=1` reads the indirect args back after each cull
     /// phase and logs how many draws survived. Off by default: the readback
     /// stalls the pipeline waiting on the GPU.
@@ -1828,6 +1830,7 @@ impl SomniumRenderer {
             hiz_ready: false,
             grass: None,
             grass_tried: false,
+            tree_pass: None,
             cull_stats: std::env::var("SOMNIUM_CULL_STATS").is_ok_and(|v| v == "1"),
             cull_stats_buffers: None,
             occlusion_off: std::env::var("SOMNIUM_NO_OCCLUSION").is_ok_and(|v| v == "1"),
@@ -2261,6 +2264,21 @@ impl SomniumRenderer {
             use rayon::prelude::*;
             scene.meshes.par_iter().map(|mesh| crate::geometry::prepare_mesh(&mesh.vertices, &mesh.indices)).collect()
         };
+        PreparedScene { textures, meshes }
+    }
+
+    /// [`Self::prepare_scene_for`] for a scene whose meshes keep the file's triangle order
+    /// (`geometry::prepare_mesh_ordered`): a cooked tree hierarchy, drawn by index ranges (`pass/tree.rs`).
+    #[must_use]
+    pub fn prepare_scene_ordered_for(
+        scene: &somnium_asset::LoadedScene,
+        textured: Option<&std::collections::HashSet<usize>>,
+        compressing: bool,
+    ) -> PreparedScene {
+        let (used_textures, is_colour, _) = Self::texture_usage(scene, textured);
+        let used: Vec<usize> = (0..scene.textures.len()).filter(|&index| used_textures[index]).collect();
+        let textures = Self::prepare_textures(scene, &used, &is_colour, compressing);
+        let meshes = scene.meshes.iter().map(|_| crate::geometry::prepare_mesh_ordered()).collect();
         PreparedScene { textures, meshes }
     }
 
@@ -2717,19 +2735,23 @@ impl SomniumRenderer {
             .iter()
             .zip(prepared)
             .map(|(mesh, prepared)| {
+                let ordered = prepared.ordered();
                 let alloc = self
                     .geometry
                     .upload_prepared(&ctx.queue, &mesh.vertices, &mesh.indices, 0, prepared);
                 // Phase 24J: a BLAS describes geometry in object space, so it
                 // is built once here and then referenced by however many
-                // instances place it in the world.
-                self.raytrace_pass.register_mesh(
-                    &ctx.device,
-                    alloc.vertex_offset,
-                    mesh.vertices.len() as u32,
-                    alloc.index_offset,
-                    alloc.index_count,
-                );
+                // instances place it in the world. Not for an ordered mesh (a tree hierarchy holds every level of
+                // the tree at once: `geometry::prepare_mesh_ordered`).
+                if !ordered {
+                    self.raytrace_pass.register_mesh(
+                        &ctx.device,
+                        alloc.vertex_offset,
+                        mesh.vertices.len() as u32,
+                        alloc.index_offset,
+                        alloc.index_count,
+                    );
+                }
                 alloc
             })
             .collect();
@@ -3800,6 +3822,16 @@ impl SomniumRenderer {
     /// copies of a traced mesh join the top level near the eye as a batch's do; a mesh kept out of tracing this frame
     /// ([`Self::exclude_from_tracing`], ground cover) adds none.
     pub fn set_instanced_batch(&mut self, id: u64, batch: &crate::instance_batch::InstanceBatch) {
+        self.instanced_batch(id, batch, false);
+    }
+
+    /// [`Self::set_instanced_batch`] for a batch that only casts shadows and is traced: the view never draws it.
+    /// The tree renderer's kinds keep their shadows and reflections this way (`pass/tree.rs`).
+    pub fn set_shadow_batch(&mut self, id: u64, batch: &crate::instance_batch::InstanceBatch) {
+        self.instanced_batch(id, batch, true);
+    }
+
+    fn instanced_batch(&mut self, id: u64, batch: &crate::instance_batch::InstanceBatch, shadow_only: bool) {
         let fade = crate::instance::foliage_fade(batch.fade);
         let mut slots = Vec::with_capacity(batch.parts.len() * batch.placements.len());
         let mut traced = Vec::new();
@@ -3852,6 +3884,13 @@ impl SomniumRenderer {
                 }
             }
             crate::instance_batch::make_run(&mut slots[start..]);
+            if shadow_only {
+                // A near band past any eye: the view's cull never draws it. The cascades and the top level do not
+                // read the bands.
+                for slot in &mut slots[start..] {
+                    slot.aabb_max[3] = 1e18;
+                }
+            }
         }
         self.instance_batches.set(id, slots, traced);
     }
@@ -3864,6 +3903,41 @@ impl SomniumRenderer {
     /// Remove every instance batch.
     pub fn clear_instance_batches(&mut self) {
         self.instance_batches.clear();
+    }
+
+    /// Whether the tree renderer is on (`pass/tree.rs`: `SOMNIUM_TREE_HIER=1`, from the first frame drawn).
+    #[must_use]
+    pub fn trees_on(&self) -> bool {
+        self.tree_pass.is_some()
+    }
+
+    /// Set or replace tree model `id`. False while the tree renderer is off.
+    pub fn set_tree_variant(&mut self, id: u32, variant: &crate::pass::tree::TreeVariant) -> bool {
+        self.tree_pass.as_mut().map(|trees| trees.set_variant(id, variant)).is_some()
+    }
+
+    /// Set or replace tree cell `id`: a tree of model `variant` at every placement. False when that model is not
+    /// set, or the tree renderer is off.
+    pub fn set_tree_cell(&mut self, id: u64, variant: u32, placements: &[glam::Mat4]) -> bool {
+        self.tree_pass.as_mut().is_some_and(|trees| trees.set_cell(id, variant, placements))
+    }
+
+    /// Remove tree cell `id`. Returns whether there was one.
+    pub fn remove_tree_cell(&mut self, id: u64) -> bool {
+        self.tree_pass.as_mut().is_some_and(|trees| trees.remove_cell(id))
+    }
+
+    /// Remove every tree cell.
+    pub fn clear_tree_cells(&mut self) {
+        if let Some(trees) = self.tree_pass.as_mut() {
+            trees.clear_cells();
+        }
+    }
+
+    /// Tree models, cells and trees set.
+    #[must_use]
+    pub fn tree_stats(&self) -> (usize, usize, usize) {
+        self.tree_pass.as_ref().map_or((0, 0, 0), crate::pass::tree::TreePass::stats)
     }
 
     /// Instance batches set, and the slots (copies of parts) they span, free ones between them included.
@@ -6007,11 +6081,29 @@ impl SomniumRenderer {
         } else {
             0
         };
-        let instances_grown = self.instances.reserve_extent(&ctx.device, batch_extent);
+        // The tree renderer's instances go past those, written anew every frame (`pass/tree.rs`).
+        if self.tree_pass.is_none() && self.gpu_driven && crate::pass::tree::enabled() {
+            self.tree_pass = Some(crate::pass::tree::TreePass::new(&ctx.device, &self.shaders));
+        }
+        let mut trees_live = self.gpu_driven && self.tree_pass.as_ref().is_some_and(|trees| trees.active());
+        let tree_instance_base = batch_extent.max(self.instances.instances().len());
+        let tree_extent = if trees_live {
+            tree_instance_base + (crate::pass::tree::WALK_CAPACITY + crate::pass::tree::DIRECT_CAPACITY) as usize
+        } else {
+            0
+        };
+        let instances_grown = self.instances.reserve_extent(&ctx.device, batch_extent.max(tree_extent));
         if instances_grown {
             self.global_pool.set_instance_buffer(&ctx.device, &self.instances.buffer);
         }
         let instance_stride = std::mem::size_of::<crate::instance::GpuInstanceData>() as u64;
+        if trees_live && tree_extent as u64 * instance_stride > self.instances.buffer.size() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(tree_extent, "the tree renderer's instances do not fit the instance buffer; not drawn");
+            });
+            trees_live = false;
+        }
         if batches_live && batch_extent as u64 * instance_stride > self.instances.buffer.size() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
@@ -6168,12 +6260,16 @@ impl SomniumRenderer {
             } else {
                 0
             };
-            self.indirect.reserve_extent(&ctx.device, batch_args);
+            // The tree renderer's walk writes its draws past those, anew every frame.
+            let walk_arg_base = batch_args.max(self.cluster_args.len());
+            let args_extent =
+                if trees_live { walk_arg_base + crate::pass::tree::WALK_CAPACITY as usize } else { batch_args };
+            self.indirect.reserve_extent(&ctx.device, args_extent);
             self.indirect
                 .upload(&ctx.device, &ctx.queue, &self.cluster_args);
-            self.indirect.set_extent(batch_args);
-            let bounds_grown = self.cull_pass.reserve_extent(&ctx.device, &ctx.queue, batch_args);
-            self.cull_pass.set_extent(batch_args);
+            self.indirect.set_extent(args_extent);
+            let bounds_grown = self.cull_pass.reserve_extent(&ctx.device, &ctx.queue, args_extent);
+            self.cull_pass.set_extent(args_extent);
             let counted_draws = self.counted_draws_active();
             self.cull_pass.update(
                 &ctx.device,
@@ -6218,6 +6314,41 @@ impl SomniumRenderer {
                     self.cull_pass.aabb_buffer(),
                     instances_grown || bounds_grown,
                 );
+            }
+            if trees_live && let Some(trees) = self.tree_pass.as_mut() {
+                use crate::pass::tree::WALK_CAPACITY;
+                trees.prepare(
+                    &ctx.device,
+                    &ctx.queue,
+                    &crate::pass::tree::TreeFrame {
+                        planes: crate::culling::frustum_planes(self.view_proj_forward),
+                        view_proj: self.view_proj_unjittered,
+                        eye: self.camera_pos,
+                        k: self.proj_matrix.y_axis.y.abs() * 0.5 * self.render_height as f32,
+                        hiz_size: self.hiz_pass.size(),
+                        hiz_mips: self.hiz_pass.mip_count(),
+                        // The late passes read the pyramid this frame builds.
+                        hiz_valid: !self.occlusion_off,
+                        walk_instance_base: tree_instance_base as u32,
+                        walk_arg_base: walk_arg_base as u32,
+                        direct_base: tree_instance_base as u32 + WALK_CAPACITY,
+                    },
+                );
+                // Last frame's walk is still in its region: none of it draws.
+                encoder.clear_buffer(
+                    &self.indirect.buffer,
+                    walk_arg_base as u64 * crate::indirect::ARGS_SIZE,
+                    Some(u64::from(WALK_CAPACITY) * crate::indirect::ARGS_SIZE),
+                );
+                self.profiler.begin(&mut encoder, "Tree walk");
+                trees.record_walk(
+                    &ctx.device,
+                    &mut encoder,
+                    &self.instances.buffer,
+                    &self.indirect.buffer,
+                    self.cull_pass.aabb_buffer(),
+                );
+                self.profiler.end(&mut encoder);
             }
             if reuse && !self.cluster_posed.is_empty() {
                 let patches: Vec<_> = self
@@ -6447,6 +6578,25 @@ impl SomniumRenderer {
                 &self.geometry.vertex_buffer,
                 &self.hiz_pass.view,
                 &self.global_pool.bind_group,
+                &self.vis_pass.view,
+                &self.vis_pass.depth_view,
+            );
+            self.profiler.end(&mut encoder);
+        }
+
+        // ── 6.96 Trees (`pass/tree.rs`) ──────────────────────────────────────
+        // As the grass: cells and trees culled against the final pyramid, every tree's level picked by its size on
+        // screen, drawn into the same visibility buffer and depth. Near trees went through the cull above, a draw
+        // a piece (the walk).
+        if trees_live && let Some(trees) = self.tree_pass.as_ref() {
+            self.profiler.begin(&mut encoder, "Trees");
+            trees.record_late(
+                &ctx.device,
+                &mut encoder,
+                &self.instances.buffer,
+                &self.hiz_pass.view,
+                &self.vis_pass.pipeline_two_sided,
+                &[&self.global_pool.bind_group, &self.vis_pass.cutout_bind_group],
                 &self.vis_pass.view,
                 &self.vis_pass.depth_view,
             );

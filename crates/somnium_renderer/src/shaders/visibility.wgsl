@@ -137,6 +137,9 @@ struct VertexOutput {
 // shadow.wgsl): a copy near its band's edge is in both batches, the near one fading out across FADE_WIDTH metres as
 // the far one fades in, measured from the copy's origin to the eye, horizontally, as the bands are.
 const FADE_WIDTH: f32 = 8.0;
+/// Bit 30 of a hand-over word: the word is a tree's share (bits 14..21, of 255; bit 0 set = it fades in), not an edge.
+/// An edge never reaches bit 30 (16 bits from bit 14), and a terrain chunk's word fails `foliage_fade_word` first.
+const TREE_SHARE_WORD: u32 = 0x40000000u;
 
 /// Whether an instance's spare word is a hand-over: an edge set (the terrain LOD debug view writes 1..5 here), not
 /// the contact-shadow flag, not a terrain chunk (which always carries a vertex count in bits 4..13).
@@ -193,7 +196,15 @@ fn vs_main(
     out.instance_id = inst_idx;
     out.prim_id = v_idx / 3u;
     out.fade = 1.0;
-    if handover {
+    if handover && (packed & TREE_SHARE_WORD) != 0u {
+        // A tree of `pass/tree.rs` between two levels: its share this frame is in the word (tree_select.wgsl
+        // `share_word`), worked out there from the same projected error that picked the levels. Every part dithers,
+        // bark and voxel faces too: the two levels are different surfaces, and a whole switch would pop.
+        let w = f32((packed >> 14u) & 255u) / 255.0;
+        if w < 1.0 {
+            out.fade = select(w, -w, (packed & 1u) == 1u);
+        }
+    } else if handover {
         let w = foliage_fade_weight(packed, distance(instance.model[3].xz, view.camera_pos.xz));
         // Opaque parts (bark) switch at the edge, whole: two trunks dithered into each other would only shimmer,
         // and a discard in an opaque draw is not worth it. Past the edge the copy goes outside the clip box.

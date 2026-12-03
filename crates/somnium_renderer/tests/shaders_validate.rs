@@ -115,6 +115,8 @@ fn every_composed_root_validates() {
         "grass_gen.wgsl",
         "grass_vis.wgsl",
         "cover_census.wgsl",
+        // 3 Dec 2026: the tree renderer (walk, cells, select, layout, scatter).
+        "tree_select.wgsl",
     ] {
         check(root, &shaders.source_or_panic(root));
     }

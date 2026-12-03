@@ -234,7 +234,7 @@ impl GeometryPool {
         prepared: PreparedMesh,
     ) -> MeshAllocation {
         debug_assert_indices_in_range(vertices.len(), indices);
-        let PreparedMesh { build, sdf } = prepared;
+        let PreparedMesh { build, sdf, ordered: _ } = prepared;
         let indices: &[u32] = if build.meshlets.is_empty() {
             indices
         } else {
@@ -777,6 +777,26 @@ fn span_accepts(
 pub struct PreparedMesh {
     build: crate::meshlet::MeshletBuild,
     sdf: Option<MeshSdfBrick>,
+    /// From [`prepare_mesh_ordered`]: the triangles go up in the order given.
+    ordered: bool,
+}
+
+impl PreparedMesh {
+    /// Whether the mesh keeps its triangle order ([`prepare_mesh_ordered`]). Such a mesh is drawn by ranges of its
+    /// index buffer (`pass/tree.rs`), never whole, so it gets no bottom-level acceleration structure either.
+    pub(crate) fn ordered(&self) -> bool {
+        self.ordered
+    }
+}
+
+/// [`prepare_mesh`] for a mesh whose triangle order is its content: a cooked tree hierarchy (`pass/tree.rs`) names
+/// each level and piece as a range of the file's indices, and clustering would permute them. No clusters, no SDF brick.
+pub fn prepare_mesh_ordered() -> PreparedMesh {
+    PreparedMesh {
+        build: crate::meshlet::MeshletBuild { meshlets: Vec::new(), indices: Vec::new() },
+        sdf: None,
+        ordered: true,
+    }
 }
 
 /// Cluster the mesh (Phase 15D: the uploaded index buffer is permuted so each
@@ -787,7 +807,7 @@ pub fn prepare_mesh(vertices: &[Vertex], indices: &[u32]) -> PreparedMesh {
     // The brick is baked from the permuted indices, as it was when this was
     // one function: the same triangles in another order.
     let sdf = bake_mesh_sdf(vertices, if build.meshlets.is_empty() { indices } else { &build.indices });
-    PreparedMesh { build, sdf }
+    PreparedMesh { build, sdf, ordered: false }
 }
 
 fn bake_mesh_sdf(vertices: &[Vertex], indices: &[u32]) -> Option<MeshSdfBrick> {
