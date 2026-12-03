@@ -1052,8 +1052,19 @@ impl<G: GameApp> Engine<G> {
                 Ok(json!({"ok":true,"status":"queued","command":id}))
             }
             "preset"=>{
-                host.session.observe(&mut self.world);
                 let label=required(params,"id")?;
+                // A preset that takes no arguments and makes nothing on an empty world (Sunscar's weather rows: they
+                // only ask the game for weather) runs there alone. Planning it took a snapshot of the whole world, 2 s
+                // on his (28 Nov log, `authoring=1938`), and it is no edit: no undo step, no unsaved mark.
+                if let Some(p)=crate::authoring::game_registration().presets.iter()
+                    .find(|p|p.id==label && p.schema["properties"].as_object().is_none_or(|o|o.is_empty()))
+                {
+                    let mut probe=World::new();
+                    if (p.build)(&mut probe,&json!({})).is_ok_and(|made|made.is_empty()){
+                        return Ok(json!({"ok":true,"status":"done","created":{},"changed":[]}));
+                    }
+                }
+                host.session.observe(&mut self.world);
                 let mut args=params.get("args").cloned().unwrap_or(json!({}));
                 if args.get("position").is_none() && crate::authoring::game_registration().presets.iter().any(|p|p.id==label && p.schema["properties"].get("position").is_some()) {
                     let (position,_,_)=camera_spawn_basis(self.renderer.as_ref(),5.0);args["position"]=json!(position.to_array());
