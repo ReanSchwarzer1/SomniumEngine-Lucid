@@ -97,6 +97,9 @@ impl PhysicsWorld {
 
     /// Remove a body from the simulation (but don't destroy it).
     pub fn remove_body(&mut self, id: BodyId) {
+        if !id.is_valid() {
+            return;
+        }
         self.static_boxes.remove(&id.0);
         unsafe {
             jph_body_interface_remove_body(self.system, id.0);
@@ -107,7 +110,12 @@ impl PhysicsWorld {
     ///
     /// Jolt asserts (`IsInBroadPhase` / `IsActive`) if `DestroyBody` runs while
     /// the body is still in the world — that shows up as Windows `0x80000003`.
+    /// A refused body (`create_body` past `max_bodies` gives `BodyId::INVALID`) is skipped: Jolt asserts
+    /// `inIdx < mSize` on it, which took the 3 Dec film's Celestine launch down when a terrain tile left.
     pub fn destroy_body(&mut self, id: BodyId) {
+        if !id.is_valid() {
+            return;
+        }
         self.static_boxes.remove(&id.0);
         unsafe {
             jph_body_interface_remove_body(self.system, id.0);
