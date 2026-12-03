@@ -2872,12 +2872,20 @@ impl SomniumRenderer {
         self.foliage_wind.strength = strength.max(0.0);
     }
 
-    /// Advance the wind clock by wall time, once per frame.
+    /// Advance the wind clock by wall time, once per frame. Under `SOMNIUM_MOVIE_DIR` each frame is one fixed
+    /// 1/`SOMNIUM_MOVIE_FPS` step instead (the rule of `somnium_core::time::movie_step`, read here because the
+    /// renderer cannot see the core): a movie's plants sway at the film's speed however long a frame took to draw.
     fn tick_wind_clock(&mut self) {
+        static MOVIE_STEP: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
+            std::env::var_os("SOMNIUM_MOVIE_DIR")?;
+            let fps = std::env::var("SOMNIUM_MOVIE_FPS").ok().and_then(|v| v.parse::<f32>().ok()).filter(|f| (1.0..=240.0).contains(f));
+            Some(1.0 / fps.unwrap_or(30.0))
+        });
         let now = std::time::Instant::now();
-        let dt = self
-            .wind_clock_at
-            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        let dt = match *MOVIE_STEP {
+            Some(step) if self.wind_clock_at.is_some() => step,
+            _ => self.wind_clock_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1)),
+        };
         self.wind_clock_at = Some(now);
         // Wrapped well before f32 loses the sub-millisecond steps the phase needs.
         self.wind_clock = ((self.wind_clock.0 + dt) % 3600.0, self.wind_clock.0);
