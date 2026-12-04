@@ -1474,7 +1474,12 @@ impl SomniumRenderer {
             &vis_pass.depth_view,
         );
         let volumetric_pass =
-            crate::pass::volumetric::VolumetricPass::new(&ctx.device, &shaders, grain_masks.view());
+            crate::pass::volumetric::VolumetricPass::new(
+                &ctx.device,
+                &shaders,
+                grain_masks.view(),
+                raytrace_pass.tlas().filter(|_| crate::light_switches::get().fog_traced),
+            );
 
         // Phase CONTROL-M. Built before the shading pass because shading binds
         // its cloud-shadow field, and the field must exist before the bind
@@ -6759,6 +6764,21 @@ impl SomniumRenderer {
             // built above and the depth the visibility pass filled, and because
             // shading below consumes its result.
             if let Some(tlas) = self.raytrace_pass.tlas() {
+                // `SOMNIUM_NIGHT_TRACED=1` (light_switches.rs): with the sun more than 6 degrees under, the one traced ray
+                // goes to the night's light (the planet, else the moon) and shading.wgsl's NIGHT_TRACED shadows that light
+                // with it, by the same test. The sun gives nothing then, so no ray is added.
+                let (traced_dir, traced_radius) = if !crate::light_switches::get().night_traced
+                    || self.light_direction.y >= -0.1045
+                {
+                    (self.light_direction, self.sun_angular_radius)
+                } else if self.planet.radius > 0.0 {
+                    (self.planet.direction, self.planet.radius)
+                } else {
+                    (
+                        crate::shadow::moon_direction(self.light_direction, (self.time as f64) / 86400.0),
+                        self.sun_angular_radius,
+                    )
+                };
                 self.profiler.begin(&mut encoder, "ReSTIR DI");
                 self.restir_pass.record(
                     &ctx.device,
@@ -6770,8 +6790,8 @@ impl SomniumRenderer {
                     &self.vis_pass.view,
                     self.view_proj_rel,
                     self.camera_pos,
-                    self.light_direction,
-                    self.sun_angular_radius,
+                    traced_dir,
+                    traced_radius,
                     // Debug views 38 and 39 are the lit picture with the traced sun another way: 38 opaque rays, as
                     // before the ground rule; 39 the ground rule alone, which is also what a game gets unless it
                     // sets `SOMNIUM_SUN_CUTOUTS=1`.

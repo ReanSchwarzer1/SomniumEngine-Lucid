@@ -10,6 +10,10 @@
 //! | `SOMNIUM_GTAO_FORMAT` | `rgba8` | `rgba16f` keeps GTAO's visibility and bent normal in half floats (8 bits banded). |
 //! | `SOMNIUM_ENV_CUBE` | 256 | The environment cube's face size, a power of two from 64 to 2048 (both cubes). |
 //! | `SOMNIUM_PLANET_AIR` | 1 | The planet's light on the air (the sky cube's glow round it and the fog's), times this; its disc and the clouds keep theirs. |
+//! | `SOMNIUM_GI_SKY_TRACED` | 0 | 1: a ReSTIR GI hit on a mesh sees the sky by one traced cosine ray, times `SOMNIUM_GI_HIT_SKY` (`gi_sky_open`). |
+//! | `SOMNIUM_GI_CONTACT` | 0 | 1: GTAO darkens the traced bounce by half (`shading.wgsl` `gathered_light`); the sky's share is bounded already. |
+//! | `SOMNIUM_NIGHT_TRACED` | 0 | 1: by night the traced ray goes to the planet or moon, and their light takes its shadow. |
+//! | `SOMNIUM_FOG_TRACED` | 0 | 1: the fog within cascade 2's reach asks one opaque ray for the sun (the cascades hold no opaque casters under the traced sun); a shader define, not a line. |
 //! | `SOMNIUM_GI_SCALE` | 2 | The GI grid step in pixels, 1 for full resolution: read in `pass/restir_gi.rs`, listed so the table is whole. |
 //!
 //! The aerosol finding behind the first switch is lucid/sky-aerosol 5291071 (sunscar-photoreal and sunscar-sky, 19 Nov
@@ -33,11 +37,16 @@ pub struct LightSwitches {
     pub gtao_rgba16f: bool,
     pub env_cube: u32,
     pub planet_air: f32,
+    pub gi_sky_traced: bool,
+    pub gi_contact: bool,
+    pub night_traced: bool,
+    pub fog_traced: bool,
 }
 
 impl Default for LightSwitches {
     fn default() -> Self {
-        Self { mie_scale: 1.0, mie_g: 0.8, gi_hit_sky: 0.75, gtao_rgba16f: false, env_cube: 256, planet_air: 1.0 }
+        Self { mie_scale: 1.0, mie_g: 0.8, gi_hit_sky: 0.75, gtao_rgba16f: false, env_cube: 256, planet_air: 1.0,
+            gi_sky_traced: false, gi_contact: false, night_traced: false, fog_traced: false }
     }
 }
 
@@ -48,6 +57,9 @@ const MIE_EXTINCTION: &str = "const MIE_EXTINCTION: f32 = 4.4e-3;";
 const MIE_G: &str = "const MIE_G:          f32 = 0.8;";
 const GI_HIT_SKY: &str = "const GI_HIT_SKY: f32 = 0.75;";
 const GTAO_STORAGE: &str = "texture_storage_2d<rgba8unorm, write>";
+const GI_SKY_TRACED: &str = "const GI_SKY_TRACED: bool = false;";
+const GI_CONTACT_BOUNCE: &str = "const GI_CONTACT_BOUNCE: bool = false;";
+const NIGHT_TRACED: &str = "const NIGHT_TRACED: bool = false;";
 
 impl LightSwitches {
     fn from_env() -> Self {
@@ -80,6 +92,8 @@ impl LightSwitches {
                 }
             },
         };
+        // On only at "1": these are A/B switches, so a typo leaves the picture as it was.
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
         Self {
             mie_scale: float("SOMNIUM_MIE_SCALE", d.mie_scale, |v| v > 0.0 && v <= 1000.0),
             mie_g: float("SOMNIUM_MIE_G", d.mie_g, |v| v > -0.999 && v < 0.999),
@@ -87,6 +101,10 @@ impl LightSwitches {
             gtao_rgba16f,
             env_cube,
             planet_air: float("SOMNIUM_PLANET_AIR", d.planet_air, |v| (0.0..=16.0).contains(&v)),
+            gi_sky_traced: on("SOMNIUM_GI_SKY_TRACED"),
+            gi_contact: on("SOMNIUM_GI_CONTACT"),
+            night_traced: on("SOMNIUM_NIGHT_TRACED"),
+            fog_traced: on("SOMNIUM_FOG_TRACED"),
         }
     }
 
@@ -94,20 +112,25 @@ impl LightSwitches {
     pub fn changes_shaders(&self) -> bool {
         let d = Self::default();
         self.mie_scale != d.mie_scale || self.mie_g != d.mie_g || self.gi_hit_sky != d.gi_hit_sky || self.gtao_rgba16f
+            || self.gi_sky_traced || self.gi_contact || self.night_traced
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
             if self.gtao_rgba16f { "rgba16f" } else { "rgba8" },
             self.env_cube,
             gi_scale.trim(),
-            self.planet_air
+            self.planet_air,
+            self.gi_sky_traced,
+            self.gi_contact,
+            self.night_traced,
+            self.fog_traced
         )
     }
 
@@ -129,6 +152,11 @@ impl LightSwitches {
         }
         if self.gi_hit_sky != d.gi_hit_sky {
             out = out.replace(GI_HIT_SKY, &format!("const GI_HIT_SKY: f32 = {:?};", self.gi_hit_sky));
+        }
+        for (on, line) in [(self.gi_sky_traced, GI_SKY_TRACED), (self.gi_contact, GI_CONTACT_BOUNCE), (self.night_traced, NIGHT_TRACED)] {
+            if on {
+                out = out.replace(line, &line.replace("false", "true"));
+            }
         }
         // Only GTAO's own targets: other passes keep their rgba8 storage.
         if self.gtao_rgba16f && module == "gtao.wgsl" {
@@ -157,6 +185,7 @@ mod tests {
     const ATMOSPHERE: &str = include_str!("shaders/atmosphere.wgsl");
     const RESTIR_GI: &str = include_str!("shaders/restir_gi.wgsl");
     const GTAO: &str = include_str!("shaders/gtao.wgsl");
+    const SHADING: &str = include_str!("shaders/shading.wgsl");
 
     #[test]
     fn each_replaced_line_is_in_its_shader() {
@@ -165,6 +194,9 @@ mod tests {
         assert_eq!(ATMOSPHERE.matches(MIE_G).count(), 1);
         assert_eq!(RESTIR_GI.matches(GI_HIT_SKY).count(), 1);
         assert_eq!(GTAO.matches(GTAO_STORAGE).count(), 2, "GTAO's raw and denoised targets");
+        assert_eq!(RESTIR_GI.matches(GI_SKY_TRACED).count(), 1);
+        assert_eq!(SHADING.matches(GI_CONTACT_BOUNCE).count(), 1);
+        assert_eq!(SHADING.matches(NIGHT_TRACED).count(), 1);
     }
 
     #[test]
@@ -185,6 +217,11 @@ mod tests {
         let gtao = s.tune("gtao.wgsl", GTAO);
         assert_eq!(gtao.matches("texture_storage_2d<rgba16float, write>").count(), 2);
         assert!(!gtao.contains(GTAO_STORAGE));
+        let lit = LightSwitches { gi_sky_traced: true, gi_contact: true, night_traced: true, ..Default::default() };
+        assert!(lit.changes_shaders());
+        assert!(lit.tune("restir_gi.wgsl", RESTIR_GI).contains("const GI_SKY_TRACED: bool = true;"));
+        let shading = lit.tune("shading.wgsl", SHADING);
+        assert!(shading.contains("const GI_CONTACT_BOUNCE: bool = true;") && shading.contains("const NIGHT_TRACED: bool = true;"));
         // Another pass's rgba8 storage is not GTAO's.
         assert_eq!(s.tune("other.wgsl", GTAO_STORAGE), GTAO_STORAGE);
     }

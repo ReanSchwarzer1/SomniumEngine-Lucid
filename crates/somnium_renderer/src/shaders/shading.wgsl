@@ -860,6 +860,14 @@ fn apply_decals(surface: ptr<function, Surface>, world_pos: vec3<f32>, froxel: u
 /// Highest mip index of the environment map (must match `IblPass::MIP_COUNT - 1`).
 const ENV_MAX_MIP: f32 = 5.0;
 
+/// `SOMNIUM_GI_CONTACT=1` (light_switches.rs, 4 Dec 2026): GTAO darkens the traced bounce by half (`gathered_light`).
+/// Only the bounce: the sky's share is already bounded by `traced.contact`. Off, nothing changes.
+const GI_CONTACT_BOUNCE: bool = false;
+/// `SOMNIUM_NIGHT_TRACED=1`: by night (the sun more than 6 degrees under, renderer.rs's restir record) the traced
+/// ray goes to the planet or the moon and the night's light takes its shadow; without it that light came through
+/// every roof and wall. Off, nothing changes.
+const NIGHT_TRACED: bool = false;
+
 // Pipeline overrides. The compact PSO (Island, hex/POM off, ReSTIR sun)
 // sets these false so DXC deletes PCSS/contact/clipmap/debug from the
 // shader. Runtime `shading_mode` bits cannot do that.
@@ -1677,7 +1685,11 @@ fn gathered_light(surface: Surface, traced: TracedLight, sky: vec3<f32>) -> vec3
     }
     let fine = surface.occlusion / (max(screen_occlusion, 0.004) * max(baked_sky_vis, 0.05));
     gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
-    var gathered = sky * min(traced.sky, traced.contact) + traced.bounce;
+    var bounce = traced.bounce;
+    if GI_CONTACT_BOUNCE {
+        bounce *= mix(1.0, traced.contact, 0.5);
+    }
+    var gathered = sky * min(traced.sky, traced.contact) + bounce;
     if traced.through > 0.0 {
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
             * (light.ibl_intensity * traced.through);
@@ -3767,6 +3779,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // the moon has no directional shadow receiver yet, so transmission
             // would make every isolated back-facing grass texel glow through
             // terrain and neighbouring blades. Reflected moonlight remains.
+        }
+        // NIGHT_TRACED: the traced ray went to this light (the same test as renderer.rs's restir record).
+        if NIGHT_TRACED && (cluster_params.shading_mode & 16u) != 0u && light.direction.y < -0.1045 {
+            moonlight *= traced.r;
         }
 
         // Direct sunlight + directional moonlight

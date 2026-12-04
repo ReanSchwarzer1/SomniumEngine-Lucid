@@ -497,6 +497,10 @@ mod tests {
             gtao_rgba16f: true,
             env_cube: 1024,
             planet_air: 0.5,
+            gi_sky_traced: true,
+            gi_contact: true,
+            night_traced: true,
+            fog_traced: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {

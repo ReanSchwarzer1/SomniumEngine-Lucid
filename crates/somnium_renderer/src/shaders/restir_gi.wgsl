@@ -155,6 +155,12 @@ const GI_ENV_ROUGHEST: f32 = 5.0;
 /// and the cube's own ground term stands for the rest); read the accumulated ratio at the hit when it is on screen
 /// if bounced sky light ever proves wrong.
 const GI_HIT_SKY: f32 = 0.75;
+/// `SOMNIUM_GI_SKY_TRACED=1` (light_switches.rs, 4 Dec 2026): a mesh hit's share of the sky is one cosine ray's
+/// answer (`gi_sky_open`) times GI_HIT_SKY, not GI_HIT_SKY alone, so a closed hall's walls stop glowing with a sky
+/// they cannot see. Off, nothing below changes.
+const GI_SKY_TRACED: bool = false;
+/// How far that ray looks; past it the sky counts as open (a far hill shades no wall's sky that this term can show).
+const GI_SKY_RAY: f32 = 300.0;
 
 /// The sun's share through the cloud deck at a world point (shading.wgsl `cloud_shadow_at`, the same field and rule).
 fn gi_cloud_sun_at(p: vec3<f32>) -> f32 {
@@ -402,6 +408,8 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
     var seen = GI_HIT_SKY;
     if terrain_index >= 0 {
         seen = gi_terrain_sky(u32(terrain_index), p);
+    } else if GI_SKY_TRACED {
+        seen = GI_HIT_SKY * gi_sky_open(p, n, seed);
     }
     let sky = textureSampleLevel(gi_env, gi_env_sampler, n, GI_ENV_ROUGHEST).rgb * (light.ibl_intensity * seen);
     var direct_albedo = albedo;
@@ -415,6 +423,21 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
     // `DirectionalLight` in the pool) — the sort of detail that silently costs
     // a factor of 100 000 if assumed rather than checked.
     return direct_albedo * ((1.0 / 3.14159265) * irradiance + sky);
+}
+
+/// How much of the sky a mesh hit sees, from one cosine ray about its normal (`GI_SKY_TRACED`): 0 where the ray is
+/// blocked, else the sky's radiance along it against the sky's mean about `n`. The roughest mip is that mean (the
+/// irradiance over pi), so over many rays this is the open share, 1 under an open sky; and a ray out of a bright
+/// window counts for more than one out under a dark eave. Capped at 4 so the sun's own texels in the cube make no
+/// specks that gi_accumulate's despeckle would then pull the whole neighbourhood down for.
+fn gi_sky_open(p: vec3<f32>, n: vec3<f32>, seed: ptr<function, u32>) -> f32 {
+    let d = gi_sample_cosine(n, vec2<f32>(gi_rand(seed), gi_rand(seed)));
+    if !gi_visible(p + n * 0.02, p + d * GI_SKY_RAY, 0.02) {
+        return 0.0;
+    }
+    let along = gi_luma(textureSampleLevel(gi_env, gi_env_sampler, d, GI_ENV_ROUGHEST - 2.0).rgb);
+    let mean = gi_luma(textureSampleLevel(gi_env, gi_env_sampler, n, GI_ENV_ROUGHEST).rgb);
+    return min(along / max(mean, 1.0e-6), 4.0);
 }
 
 /// Luminance, the target function ReSTIR resamples against.

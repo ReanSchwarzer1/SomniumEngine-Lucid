@@ -228,6 +228,9 @@ pub struct VolumetricPass {
     /// The aerosols' factor on the air's Mie scattering and extinction (`Renderer::aerosol`, as the renderer steps it;
     /// set each frame), 1 as the shader's constants are written.
     pub aerosol: f32,
+    /// `SOMNIUM_FOG_TRACED=1` (light_switches.rs, 4 Dec 2026): the scene's TLAS, bound at 17, so the fog within cascade
+    /// 2's reach asks one opaque ray whether the sun reaches it. None, the shader is built without it, as before.
+    tlas: Option<wgpu::Tlas>,
 }
 
 impl VolumetricPass {
@@ -235,10 +238,15 @@ impl VolumetricPass {
         device: &wgpu::Device,
         shaders: &crate::shaders::Shaders,
         grain_view: &wgpu::TextureView,
+        tlas: Option<&wgpu::Tlas>,
     ) -> Self {
         // MORROWIND-C: composition is declared in `volumetric.wgsl` and
         // resolved by `somnium_shader`; this site no longer knows the order.
-        let source = shaders.source_or_panic("volumetric.wgsl");
+        let tlas = tlas.cloned();
+        let defines = if tlas.is_some() { crate::shaders::define::LOCAL_SHADOWS } else { somnium_shader::Defines::NONE };
+        let source = shaders
+            .source("volumetric.wgsl", defines)
+            .unwrap_or_else(|error| panic!("volumetric.wgsl composition failed: {error}"));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("volumetric.wgsl"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -264,9 +272,7 @@ impl VolumetricPass {
             },
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Volumetric BGL"),
-            entries: &[
+        let mut entries = vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -369,7 +375,18 @@ impl VolumetricPass {
                     },
                     count: None,
                 },
-            ],
+            ];
+        if tlas.is_some() {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 17,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+                count: None,
+            });
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Volumetric BGL"),
+            entries: &entries,
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -425,6 +442,7 @@ impl VolumetricPass {
         });
 
         Self {
+            tlas,
             pipeline,
             layout,
             bind_group: None,
@@ -485,10 +503,7 @@ impl VolumetricPass {
         if self.bind_group.is_some() {
             return;
         }
-        self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Volumetric BG"),
-            layout: &self.layout,
-            entries: &[
+        let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: self.params.as_entire_binding(),
@@ -557,7 +572,14 @@ impl VolumetricPass {
                     binding: 16,
                     resource: cloud_shadow_params.as_entire_binding(),
                 },
-            ],
+            ];
+        if let Some(tlas) = &self.tlas {
+            entries.push(wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::AccelerationStructure(tlas) });
+        }
+        self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Volumetric BG"),
+            layout: &self.layout,
+            entries: &entries,
         }));
     }
 

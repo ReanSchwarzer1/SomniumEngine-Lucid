@@ -232,6 +232,17 @@ fn practical_shadows_compile_only_for_the_ray_query_variant() {
     assert!(!portable.contains("enable wgpu_ray_query"));
 }
 
+/// `SOMNIUM_FOG_TRACED=1` builds the fog with the TLAS (pass/volumetric.rs); without it the fog is as it was.
+#[test]
+fn the_traced_fog_compiles_only_for_the_ray_query_variant() {
+    let shaders = Shaders::new();
+    let traced = shaders.source("volumetric.wgsl", somnium_renderer::shaders::define::LOCAL_SHADOWS).unwrap();
+    check("volumetric+fog-traced", &traced);
+    let portable = shaders.source_or_panic("volumetric.wgsl");
+    assert!(!portable.contains("var fog_accel"));
+    assert!(!portable.contains("enable wgpu_ray_query"));
+}
+
 #[test]
 fn the_lighting_extra_module_validates() {
     check("lighting_extra", &composed("lighting_extra.wgsl"));

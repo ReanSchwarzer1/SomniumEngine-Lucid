@@ -5,6 +5,11 @@
 // hoists every `enable` above everything.
 //!include "atmosphere.wgsl"
 //!include "froxel_depth.wgsl"
+//!if LOCAL_SHADOWS
+enable wgpu_ray_query;
+/// `SOMNIUM_FOG_TRACED=1` only (pass/volumetric.rs): the scene's TLAS, for `fog_traced_visibility`.
+@group(0) @binding(17) var fog_accel: acceleration_structure;
+//!endif
 
 // Somnium Engine — Froxel volumetrics: aerial perspective + fog (24U, 25I).
 //
@@ -299,6 +304,26 @@ fn volume_sun_visibility(world_pos: vec3<f32>, view_depth: f32) -> f32 {
     return select(1.0, 0.0, stored < ndc.z - 0.0015);
 }
 
+/// `SOMNIUM_FOG_TRACED=1` (light_switches.rs, 4 Dec 2026). Under the traced sun the cascades hold no opaque casters
+/// (renderer.rs, `rays_shade_opaque`), so `volume_sun_visibility` saw none and the air in a hall was lit as if it stood
+/// in open sun. Within cascade 2's reach one opaque-only ray toward the sun answers for them; the leaves stay the
+/// cascades'. One answer per sample is enough: the jitter and the history blend below smooth it as they smooth the
+/// atlas tap. Without the define, 1.
+fn fog_traced_visibility(world_pos: vec3<f32>, view_depth: f32) -> f32 {
+    //!if LOCAL_SHADOWS
+    if view_depth < vol_light.cascade_splits.z {
+        var rq: ray_query;
+        // 0x5: force opaque and stop at the first hit; mask 0x1: opaque casters (raytrace.rs), as the sun's own ray.
+        rayQueryInitialize(&rq, fog_accel, RayDesc(0x5u, 0x1u, 0.05, 4000.0, world_pos, normalize(vol_light.direction)));
+        rayQueryProceed(&rq);
+        if rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE {
+            return 0.0;
+        }
+    }
+    //!endif
+    return 1.0;
+}
+
 /// Fog density at a world height, with an exponential falloff so it pools in
 /// valleys rather than filling the sky.
 fn fog_density_at(world_y: f32) -> f32 {
@@ -429,7 +454,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // They only match at screen centre; using t selected a wrong
                 // cascade toward the edges and made shafts appear absent.
                 let view_depth = max(-(vol.view * vec4<f32>(world_pos, 1.0)).z, 0.0);
-                let shadow_vis = volume_sun_visibility(world_pos, view_depth);
+                let shadow_vis = volume_sun_visibility(world_pos, view_depth)
+                    * fog_traced_visibility(world_pos, view_depth);
                 // "Shaft amount" is contrast, not a global light multiplier.
                 // Multiplying all lit froxels made the enabled image globally
                 // brighter; auto exposure then normalized that shift and made
