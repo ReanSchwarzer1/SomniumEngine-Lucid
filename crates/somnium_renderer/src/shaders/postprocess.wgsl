@@ -541,6 +541,11 @@ fn inverse_depth(p: vec2<i32>, dims: vec2<i32>) -> f32 {
     return abs((pp.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0)).w);
 }
 
+/// SOMNIUM_SUN_CLIP's line (light_switches.rs); the ramp, in cd/m2 before exposure.
+const SUN_CLIP: bool = false;
+const SUN_CLIP_FROM: f32 = 38000.0;
+const SUN_CLIP_TO: f32 = 55000.0;
+
 fn tonemap(hdr: vec3<f32>) -> vec3<f32> {
     switch pp.tonemapper {
         case 1u: { return aces_film(hdr); }
@@ -701,6 +706,8 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 
     // Exposure. Physical now, not an arbitrary gain: either the value the
     // manual camera settings imply, or what the histogram metered this frame.
+    // The scene's own luminance before exposure, for the sun's clip below (cd/m2).
+    let scene_lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
     let exposure = select(pp.exposure, metered[0], pp.auto_exposure != 0u);
     hdr *= exposure;
     // The photographic camera grades the exposed light before the curve, then the sensor adds its noise at the ISO
@@ -714,7 +721,15 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
 
     // Tone map → LDR in [0, 1].
-    let ldr = tonemap(hdr);
+    var ldr = tonemap(hdr);
+    // The sun clips (SOMNIUM_SUN_CLIP, sunscar-weather 4 Dec 2026): a real disc is some 10^9 cd/m2, five orders over
+    // the sky beside it, and every camera shows it white. The HDR target ends at 65,504, so the sun's form 3 writes its
+    // pieces at the 60,000 ceiling and this shows that ceiling white whatever the exposure; nothing else on a clear
+    // sky comes within a stop of it (the aureole beside the disc is 15,000-21,000 at noon). A cloud or the air in
+    // front dims it under the ramp, so a sun behind thin cloud glows instead of clipping.
+    if SUN_CLIP {
+        ldr = mix(ldr, vec3<f32>(1.0), smoothstep(SUN_CLIP_FROM, SUN_CLIP_TO, scene_lum));
+    }
 
     // Phase 24Y: grading, in display space after the curve. The photographic camera graded the light already and
     // keeps only the CDL's offset and power and the authored response here.

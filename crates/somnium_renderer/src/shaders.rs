@@ -509,6 +509,7 @@ mod tests {
             gi_plane_test: true,
             terrain_morph_fix: true,
             fog_traced_far: true,
+            sun_clip: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {
