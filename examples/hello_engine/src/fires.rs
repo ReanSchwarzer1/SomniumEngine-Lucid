@@ -23,6 +23,15 @@ const OWN_LIGHT: f32 = 1.2;
 /// Two flames this near are one (the same flame in two levels of detail), metres.
 const SAME_SPOT: f32 = 0.05;
 
+/// `SOMNIUM_FLAME_GLARE=1`: a lamp's or a candle's glow is the eye's tight glare round the flame, twice the flame's
+/// height across and gone within that, not a ball of lit air. Unset, the glow is the 0.1-0.34 m discs of 27 Nov, which
+/// at 8 m are a flat 60 px disc round a 3 px flame (the Rocca hall at night, 4 Dec: "here, in real life, lights dont
+/// glow like this", the developer). Open fires never had the glow, so braziers and torches do not change.
+fn flame_glare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOMNIUM_FLAME_GLARE").as_deref() == Ok("1"))
+}
+
 struct Burning {
     carrier: Entity,
     spot: (i32, i32, i32),
@@ -412,24 +421,48 @@ fn burn(
         // and dim orange points at night" from 20 m, where a 5 cm flame is two pixels). A real lamp at night is seen as
         // its lit glass, not its wick: a few soft warm discs about the flame, growing and fading out of step, so the
         // head of the lamp glows and wavers with the flame. Not on open fires: over a brazier it read as an orb.
-        let glow = ParticleEmitter {
-            additive: true,
-            max_particles: 4,
-            spawn_rate: 5.0,
-            lifetime: 0.7,
-            initial_speed: 0.0,
-            spread_angle: 0.0,
-            gravity: 0.0,
-            size_start: 0.1,
-            size_end: 0.34,
-            // As bright as the flame's own body near it (1.5 x 0.3 was not seen at all, p20 23:13).
-            color_over_life: ramp(&[
-                (0.0, [5.0, 2.6, 0.9, 0.0]),
-                (0.15, [5.0, 2.6, 0.9, 0.4]),
-                (1.0, [3.0, 1.2, 0.3, 0.0]),
-            ]),
-            spawn_accum: seed,
-            ..Default::default()
+        let glow = if flame_glare() {
+            // The glare: twice the flame's height across, a little wider as it fades, warm white at its heart. Two
+            // discs out of step keep it alive with the flame; the light, not the air, lights the wax and the room.
+            let across = (height * 2.0).max(0.03);
+            ParticleEmitter {
+                additive: true,
+                max_particles: 2,
+                spawn_rate: 4.0,
+                lifetime: 0.45,
+                initial_speed: 0.0,
+                spread_angle: 0.0,
+                gravity: 0.0,
+                size_start: across,
+                size_end: across * 1.15,
+                color_over_life: ramp(&[
+                    (0.0, [4.0, 2.8, 1.2, 0.0]),
+                    (0.2, [4.0, 2.8, 1.2, 0.3]),
+                    (1.0, [2.4, 1.2, 0.35, 0.0]),
+                ]),
+                spawn_accum: seed,
+                ..Default::default()
+            }
+        } else {
+            ParticleEmitter {
+                additive: true,
+                max_particles: 4,
+                spawn_rate: 5.0,
+                lifetime: 0.7,
+                initial_speed: 0.0,
+                spread_angle: 0.0,
+                gravity: 0.0,
+                size_start: 0.1,
+                size_end: 0.34,
+                // As bright as the flame's own body near it (1.5 x 0.3 was not seen at all, p20 23:13).
+                color_over_life: ramp(&[
+                    (0.0, [5.0, 2.6, 0.9, 0.0]),
+                    (0.15, [5.0, 2.6, 0.9, 0.4]),
+                    (1.0, [3.0, 1.2, 0.3, 0.0]),
+                ]),
+                spawn_accum: seed,
+                ..Default::default()
+            }
         };
         emitters.push(child(world, "fire: glow", height * 0.6, Some(glow), None));
         None
