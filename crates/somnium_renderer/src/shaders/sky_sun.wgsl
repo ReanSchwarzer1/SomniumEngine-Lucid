@@ -117,18 +117,27 @@ fn five_shards(p: vec2<f32>, t: f32, px: f32) -> f32 {
 /// `radius` torn by three slow ripples of its rim and broken once along a straight line; `seed` makes each its own.
 /// The rim is soft over at least 0.012 degrees, about a pixel at 55 degrees, so the edge never shimmers.
 fn broken_piece(q: vec2<f32>, radius: f32, seed: f32, px: f32) -> vec2<f32> {
-    // A plate: a ragged polygon of four to six sides (a straight run no longer than a side), stretched one way.
+    // A shard: an irregular convex polygon of five to seven sides, uneven in angle and reach, its corners
+    // rounded by a smooth max, stretched one way (no four-fold sparkle, no point; the lead 20:25).
     let ca = cos(seed * 2.9);
     let sa = sin(seed * 2.9);
     let qr = vec2<f32>(q.x * ca + q.y * sa, (q.y * ca - q.x * sa) * 1.35);
     let th = atan2(qr.y, qr.x);
-    let n = 4.0 + floor(fract(seed * 0.618) * 3.0);
-    let sector = 6.2831853 / n;
-    let a = th + seed * 3.0;
-    let m = a - sector * floor(a / sector) - 0.5 * sector;
-    let rim = radius * cos(0.5 * sector) / cos(m) * (1.0 + 0.07 * sin(9.0 * th + seed) + 0.035 * sin(19.0 * th + seed * 2.0));
+    let n = 5 + i32(floor(fract(seed * 0.618) * 3.0));
+    let sector = 6.2831853 / f32(n);
+    let k = 0.2 * radius;
+    var acc = 0.0;
+    for (var i = 0; i < n; i = i + 1) {
+        let fi = f32(i);
+        let h1 = fract(sin(seed * 12.9898 + fi * 78.233) * 43758.5453);
+        let h2 = fract(sin(seed * 39.3468 + fi * 11.135) * 24634.6345);
+        let phi = seed * 3.0 + (fi + 0.36 * (h1 - 0.5)) * sector;
+        let apo = radius * cos(0.5 * sector) * (0.86 + 0.28 * h2);
+        acc += exp(min((dot(qr, vec2<f32>(cos(phi), sin(phi))) - apo) / k, 80.0));
+    }
+    let ragged = radius * (0.07 * sin(9.0 * th + seed) + 0.035 * sin(19.0 * th + seed * 2.0));
     let w = max(px, 0.012);
-    let d = length(qr) - max(rim, px);
+    let d = min(k * log(acc) - ragged, length(qr) - px);
     // A soft rim, some 0.12 degrees (a lens never draws a cut-out; the lead 19:22).
     let edge = max(w, 0.06);
     return vec2<f32>(1.0 - smoothstep(-edge, edge, d), max(d - edge, 0.0));
