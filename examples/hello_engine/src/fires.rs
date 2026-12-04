@@ -38,6 +38,27 @@ struct Burning {
     lit: Option<bool>,
     /// A fire's (brazier, torch) rather than a lamp's: its light flickers hard.
     open: bool,
+    /// Under a roof (see [`roofed`]): no wind moves its smoke or embers.
+    roofed: bool,
+}
+
+/// A fire under a roof: its place is a building's inside (the city's hero interiors, `<place>_interior`) or names it a
+/// hearth. Its smoke went with the wind and was lit by the open sky's fill, so in the Rocca hall it blew sideways out of
+/// the hearth as a white smear across the room (4 Dec, city-b's rocca_hall2 still).
+fn roofed(world: &World, mut entity: Entity) -> bool {
+    for _ in 0..16 {
+        if world.get::<Name>(entity).is_some_and(|name| {
+            let name = name.as_str();
+            name.ends_with("_interior") || name.to_ascii_lowercase().contains("hearth")
+        }) {
+            return true;
+        }
+        match world.get::<Parent>(entity) {
+            Some(parent) => entity = parent.entity,
+            None => return false,
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -104,6 +125,7 @@ impl Fires {
             for (carrier, flames) in arrived {
                 self.carriers.insert(carrier);
                 let Some(model) = world.get::<WorldTransform>(carrier).map(|w| w.0) else { continue };
+                let roofed = roofed(world, carrier);
                 for flame in flames.iter() {
                     let at = model.transform_point3(flame.base);
                     let spot = spot_of(at);
@@ -119,7 +141,7 @@ impl Fires {
                     // ponytail: a place's own smoke (the Kept's rose brazier) did not show in any still, so every
                     // open fire makes its own column; take `smoke` into account again if the two ever show doubled.
                     let smoked = smoke.iter().any(|p| p.distance(at) <= 1.0) && false;
-                    let fire = burn(world, carrier, model, flame, spot, own, smoked);
+                    let fire = burn(world, carrier, model, flame, spot, own, smoked, roofed);
                     self.burning.push(fire);
                 }
             }
@@ -154,6 +176,10 @@ impl Fires {
                 }
                 fire.lit = Some(lit);
             }
+            if fire.roofed {
+                // Under a roof the draught takes it straight up the hood and the flue; set once, at its making.
+                continue;
+            }
             if let Some(smoke) = fire.smoke
                 && let Some(emitter) = world.get_mut::<ParticleEmitter>(smoke)
             {
@@ -180,6 +206,7 @@ fn burn(
     spot: (i32, i32, i32),
     own: Option<Entity>,
     smoked: bool,
+    roofed: bool,
 ) -> Burning {
     // The model's scale up its height: sizes are in world metres, offsets in the flame's own space.
     let scale = model.y_axis.truncate().length().max(1e-3);
@@ -321,6 +348,29 @@ fn burn(
             spawn_accum: seed,
             ..Default::default()
         };
+        // Under a roof: soot, not lit by a sky it cannot see, thinner and narrower, rising straight into the hood and
+        // gone within its flue (the Rocca hall's white smear, 4 Dec).
+        let smoke = if roofed {
+            ParticleEmitter {
+                lit: false,
+                max_particles: 16,
+                spawn_rate: 4.0,
+                lifetime: 3.0,
+                initial_speed: 0.5,
+                spread_angle: 0.08,
+                size_end: (radius * 3.0).clamp(0.4, 0.8),
+                velocity_bias: [0.0; 3],
+                color_over_life: ramp(&[
+                    (0.0, [0.012, 0.011, 0.01, 0.0]),
+                    (0.15, [0.014, 0.012, 0.011, 0.3]),
+                    (0.6, [0.02, 0.018, 0.016, 0.18]),
+                    (1.0, [0.025, 0.023, 0.02, 0.0]),
+                ]),
+                ..smoke
+            }
+        } else {
+            smoke
+        };
         if smoked {
             None
         } else {
@@ -393,5 +443,27 @@ fn burn(
         let lamp = LampComponent { switched: true, flicker: if open { 0.45 } else { 0.15 } };
         Some(child(world, "fire: light", height * 0.6, None, Some((light, lamp))))
     });
-    Burning { carrier, spot, made, emitters, smoke, embers, light, lit: None, open }
+    Burning { carrier, spot, made, emitters, smoke, embers, light, lit: None, open, roofed }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fire_in_an_interior_or_a_hearth_is_roofed_and_a_brazier_is_not() {
+        let mut world = World::new();
+        let hall = world.spawn((Name::new("rocca_hall_interior"),));
+        let lod = world.spawn((Name::new("LOD0"), Parent { entity: hall }));
+        let flame = world.spawn((Name::new("kp_flame"), Parent { entity: lod }));
+        assert!(roofed(&world, flame));
+        let hearth = world.spawn((Name::new("kitchen_Hearth_2"),));
+        assert!(roofed(&world, hearth));
+        let piazza = world.spawn((Name::new("monargent_piazza"),));
+        let brazier = world.spawn((Name::new("kp_flame"), Parent { entity: piazza }));
+        assert!(!roofed(&world, brazier));
+        // A place whose name only holds the word inside another is not an interior.
+        let shop = world.spawn((Name::new("interior_paint_shop"),));
+        assert!(!roofed(&world, shop));
+    }
 }
