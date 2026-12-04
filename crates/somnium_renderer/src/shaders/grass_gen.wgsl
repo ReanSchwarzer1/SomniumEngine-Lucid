@@ -586,6 +586,14 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     // Past the head's reach a flower is its stalk in its own colour, as in round 3 (the lead, 4 Dec 01:07: washed
     // towards straw, the meadow's yellow drift and lilac flowers were nearly gone). The shading's foot darkens it.
 
+    // No stalk at the lens (the lead, 4 Dec 2026; screenshot 04): a blade whose nearest point is within 0.6 m of the
+    // eye shrinks, to nothing at 0.25 m. Faded, not cut. A standing eye is 1.6 m over the roots, so the ground at
+    // the player's feet keeps its grass; this bites only when the eye is down in the sward.
+    let lens = distance(g.root + vec3<f32>(0.0, clamp(eye.y - g.root.y, 0.0, g.height), 0.0), eye);
+    g.height = g.height * smoothstep(0.25, 0.6, lens);
+    if g.height < 0.01 {
+        return nothing;
+    }
     // Frustum, then this frame's depth.
     let rel = g.root - eye;
     let reach = g.height + 0.5 * g.width;
