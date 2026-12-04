@@ -5,6 +5,10 @@
 // `packed` is the chunk's Instance._padding: lod 4 bits, verts 9, on 1, lod_base 8, morph_start 10 (renderer.rs, the
 // terrain draw). `pos` is the vertex's chunk-local position and `index` its index in the chunk; `vertices` is the
 // including module's vertex array. Off (the bit clear, or anything not a terrain chunk) returns `pos` unchanged.
+/// `SOMNIUM_TERRAIN_MORPH_FIX=1` (light_switches.rs, sunscar-engine 4 Dec 2026, the film sheet's finding 5): a morphing
+/// vertex goes to the coarse vertex it takes its height from, not to the rounded grid point beside it.
+const TERRAIN_MORPH_FIX: bool = false;
+
 fn terrain_morph(
     pos: vec3<f32>,
     index: u32,
@@ -37,5 +41,10 @@ fn terrain_morph(
     let vz = index / verts;
     let i_c = (vz / step) * step * verts + (vx / step) * step;
     let coarse = vertices[vertex_offset + i_c];
+    if TERRAIN_MORPH_FIX {
+        // The coarse vertex whole: its height and its place (the index above floors; `snapped` rounds, so an odd
+        // vertex went to coarse vertex k+1 with vertex k's height, and slopes stepped toward each band's end).
+        return mix(pos, vec3<f32>(coarse.pos_x, coarse.pos_y, coarse.pos_z), morph_k);
+    }
     return vec3<f32>(mix(pos.x, snapped.x, morph_k), mix(pos.y, coarse.pos_y, morph_k), mix(pos.z, snapped.y, morph_k));
 }

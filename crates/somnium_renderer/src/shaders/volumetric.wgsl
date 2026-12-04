@@ -311,7 +311,7 @@ fn volume_sun_visibility(world_pos: vec3<f32>, view_depth: f32) -> f32 {
 /// atlas tap. Without the define, 1.
 fn fog_traced_visibility(world_pos: vec3<f32>, view_depth: f32) -> f32 {
     //!if LOCAL_SHADOWS
-    if FOG_SUN_TRACED && view_depth < vol_light.cascade_splits.z {
+    if FOG_SUN_TRACED && (FOG_TRACED_FAR || view_depth < vol_light.cascade_splits.z) {
         var rq: ray_query;
         // 0x5: force opaque and stop at the first hit; mask 0x1: opaque casters (raytrace.rs), as the sun's own ray.
         rayQueryInitialize(&rq, fog_accel, RayDesc(0x5u, 0x1u, 0.05, 4000.0, world_pos, normalize(vol_light.direction)));
@@ -326,6 +326,11 @@ fn fog_traced_visibility(world_pos: vec3<f32>, view_depth: f32) -> f32 {
 
 /// `SOMNIUM_FOG_TRACED=1`: the TLAS is bound for it or for FOG_SKY_TRACED; each answers only to its own switch.
 const FOG_SUN_TRACED: bool = false;
+/// `SOMNIUM_FOG_TRACED_FAR=1` (sunscar-engine 4 Dec 2026, the film sheet's finding 6): the sun's ray above asks for every
+/// fog sample, not only within cascade 2's split (46.4 m of a 1,200 m volume). Past it the cascades hold only cut-outs and
+/// small casters (to 100 m) and nothing at all beyond, so a building threw no shaft there. At most 48 x 27 x 64 x 2 rays a
+/// frame. The switch sets FOG_SUN_TRACED too.
+const FOG_TRACED_FAR: bool = false;
 /// `SOMNIUM_FOG_SKY_TRACED=1` (light_switches.rs, 4 Dec 2026, B5). The air's sky light (Rayleigh and Mie times the
 /// multiscatter LUT) took no visibility at all, and the fog's took the sun's shadow as a stand-in: in a hall whose
 /// walls were truly dark (B1) ten metres of air under an open sky's light was as bright as the walls, a blue-grey
