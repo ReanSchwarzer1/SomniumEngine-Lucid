@@ -4775,7 +4775,7 @@ impl UiManager {
         // the Authoring panel's Create list.
         for (id, label, category) in &self.palette_presets {
             let key = format!("preset:{id}");
-            let title = if category.is_empty() { label.clone() } else { format!("{category}: {label}") };
+            let title = crate::widgets::command_palette::preset_title(category, label);
             let icon = if category.eq_ignore_ascii_case("weather") {
                 crate::icons::IconId::Weather
             } else {
