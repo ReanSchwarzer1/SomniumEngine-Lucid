@@ -2454,6 +2454,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let floor_lum = max(20.0 * low_sun, 4.0) * dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722));
             detail += fragmented_sun(ray_dir, sun_dir, light.sun_angular_radius, light.color, beside, pole,
                 view.time, i32(light.sun_form.x), floor_lum, light.sun_form.w);
+            // Form 3 writes its pieces at the fp16 ceiling, so the sky and the sun together are held under it: past
+            // 65,504 the target holds infinity (sunscar-weather, 4 Dec).
+            if i32(light.sun_form.x) == 3 {
+                detail = min(detail, max(vec3<f32>(60000.0) - sky, vec3<f32>(0.0)));
+            }
             // The wreck's debris ring across the sky: lit by the sun from below the horizon at dusk, cut by the
             // world's shadow by night, outshone by day.
             ring = debris_ring(ray_dir, sun_dir, pole, beside, view.time);

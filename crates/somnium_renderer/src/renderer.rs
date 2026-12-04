@@ -5738,7 +5738,7 @@ impl SomniumRenderer {
             ],
             sun_above: self.sun_above_air.extend(self.sun_wreck.map_or(0.0, |(_, latitude, _)| latitude)).to_array(),
             sun_form: [
-                self.sun_wreck.map_or(0.0, |(form, ..)| form.min(2) as f32),
+                self.sun_wreck.map_or(0.0, |(form, ..)| form.min(3) as f32),
                 f32::from(u8::from(self.sun_wreck.is_some())),
                 self.sun_wreck.map_or(0.0, |(_, _, north)| north.to_radians()),
                 self.sun_wreck_span_deg,

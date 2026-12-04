@@ -10,6 +10,11 @@
 //   1 five shards: the Heart, 0.55 degrees wide with 53% of the light, and four lesser pieces in a 2 degree circle.
 //   2 the true-size sun: a 32 arcminute disc crossed by two bars 4 and 5 arcminutes wide that take 30% of its light
 //     (the light itself is cut to match: 56,000 of 80,000 lux).
+//   3 the broken sun photographed (sunscar-weather, 4 Dec 2026; the developer: form 1 "looks cartoonish"): a Heart
+//     0.62 degrees wide and five lesser pieces of unequal size strewn unevenly within 2.5 degrees, each a sun's
+//     surface, so each sits at the HDR ceiling and a camera shows it white (postprocess SUN_CLIP); their edges are torn,
+//     not cut, and every piece throws the glare a lens throws round a sun (`piece_glare`), so the light runs between
+//     them and fades into the sky instead of pieces of paper lying on it.
 // The directional light stays one light from the disc's centre, its size the form's disc (so the shadows' penumbra
 // follows it). The lanes drift; they never flicker.
 //
@@ -108,6 +113,54 @@ fn five_shards(p: vec2<f32>, t: f32, px: f32) -> f32 {
     return lit;
 }
 
+/// One piece of form 3 at `q` degrees from its centre: (coverage 0..1, degrees outside its edge, 0 inside). A disc of
+/// `radius` torn by three slow ripples of its rim and broken once along a straight line; `seed` makes each its own.
+/// The rim is soft over at least 0.012 degrees, about a pixel at 55 degrees, so the edge never shimmers.
+fn broken_piece(q: vec2<f32>, radius: f32, seed: f32, px: f32) -> vec2<f32> {
+    let th = atan2(q.y, q.x);
+    let rim = radius * (1.0 + 0.16 * sin(3.0 * th + seed * 1.7) + 0.09 * sin(5.0 * th + seed * 3.1)
+        + 0.05 * sin(11.0 * th + seed * 5.3));
+    let w = max(px, 0.012);
+    let d = length(q) - rim;
+    let round = 1.0 - smoothstep(-w, w, d);
+    let n = vec2<f32>(cos(seed * 2.4), sin(seed * 2.4));
+    let along = dot(q, n) - radius * 0.62;
+    let cut = 1.0 - smoothstep(-w, w, along);
+    return vec2<f32>(round * cut, max(max(d, along), 0.0));
+}
+
+/// A lens's glare round a piece of sun, as a share of its surface's radiance, `d` degrees outside its edge: a tight
+/// core that carries the white a little past the rim (a camera's blooming), a shoulder over a quarter degree and a
+/// faint wing over a degree. Each piece throws it by its size, so the Heart's dominates.
+fn piece_glare(d: f32) -> f32 {
+    return 0.55 * exp(-d / 0.05) + 0.12 * exp(-d / 0.25) + 0.025 * exp(-d / 1.0);
+}
+
+/// The broken sun photographed (form 3). `p` degrees from the Heart, `t` minutes, `s` the span's scale (1 at 12).
+/// (white share 0..1 of the ceiling, glare share): the first is the pieces themselves, the second the light round them.
+fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32) -> vec2<f32> {
+    let turn = t / 40.0;
+    let ct = cos(turn);
+    let st = sin(turn);
+    // Centres (degrees, before the turn) and sizes: unequal, unevenly strewn, one clearly the largest.
+    var at = array<vec2<f32>, 6>(vec2<f32>(0.0, 0.0), vec2<f32>(0.95, 0.55), vec2<f32>(-0.8, 0.9),
+        vec2<f32>(-1.35, -0.6), vec2<f32>(0.55, -1.45), vec2<f32>(1.9, -0.35));
+    var size = array<f32, 6>(0.31, 0.17, 0.13, 0.11, 0.08, 0.06);
+    var white = 0.0;
+    var glare = 0.0;
+    for (var i = 0; i < 6; i++) {
+        let c = at[i];
+        let centre = vec2<f32>(c.x * ct - c.y * st, c.x * st + c.y * ct) * s;
+        let r = size[i] * s;
+        let piece = broken_piece(p - centre, r, f32(i) * 1.37 + 0.4, px);
+        // Limb darkening, faint: the surface dims toward its rim but stays far over the clip.
+        let u = clamp(length(p - centre) / r, 0.0, 1.0);
+        white = max(white, piece.x * (0.82 + 0.18 * sqrt(1.0 - u * u)));
+        glare += (r / (0.31 * s)) * piece_glare(piece.y / s) * (1.0 - piece.x);
+    }
+    return vec2<f32>(white, glare);
+}
+
 /// How far the disc is lifted so it stays at least `floor_lum` (cd/m2): sky_detail's disc is drawn thousands of
 /// times under the sun's true radiance, which is fine against a noon sky but sinks into a sunset sky that is drawn
 /// true, where the real disc still outshines it a hundredfold and the pieces read best. Shading passes a floor only
@@ -139,7 +192,19 @@ fn fragmented_sun(dir: vec3<f32>, sun_dir: vec3<f32>, radius: f32, lux: vec3<f32
 
     var light = vec3<f32>(0.0);
     var lanes = vec2<f32>(0.0);
-    if variant == 1 {
+    if variant == 3 {
+        // Each piece is the sun's surface, some 10^9 cd/m2: far over what the HDR target holds, so it is written at
+        // the ceiling (60,000) in the colour the air leaves the sun, and postprocess's SUN_CLIP shows that white. The
+        // glare is a share of the ceiling. Behind the horizon or a cloud the composite dims it under the clip.
+        let s = select(1.0, span_deg / 12.0, span_deg > 0.0);
+        let sun_lum = dot(lux, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let tint = lux / max(sun_lum, 1e-3) * smoothstep(0.0, 200.0, sun_lum);
+        if r < 4.5 * s {
+            let b = broken_sun(p, t, s, px);
+            light += tint * 60000.0 * min(b.x + b.y, 1.0);
+        }
+        light += beside * 0.0006 * exp(-r / 1.5) * sun_hg(c, 0.95);
+    } else if variant == 1 {
         // The shards keep sky_detail's sun (0.6 cd/m2 per lux for a 0.2667 degree disc) spread over their area, about
         // 1.9 times the Heart's, so the glare they throw is the whole sun's.
         // At a larger span (`s` times the design's) the pieces cover s * s the sky, each dimmed by as much: the glare

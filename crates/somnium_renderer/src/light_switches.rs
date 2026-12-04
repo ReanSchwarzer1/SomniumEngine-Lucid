@@ -57,6 +57,9 @@ pub struct LightSwitches {
     pub gi_plane_test: bool,
     pub terrain_morph_fix: bool,
     pub fog_traced_far: bool,
+    /// `SOMNIUM_SUN_CLIP=1` (sunscar-weather, 4 Dec 2026): light at the HDR target's ceiling (only the sun's form 3
+    /// reaches it) is shown white, as any camera clips a sun; see postprocess.wgsl `SUN_CLIP`.
+    pub sun_clip: bool,
 }
 
 impl Default for LightSwitches {
@@ -65,7 +68,7 @@ impl Default for LightSwitches {
             gi_sky_traced: false, gi_contact: false, night_traced: false, fog_traced: false,
             fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None,
             gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false,
-            terrain_morph_fix: false, fog_traced_far: false }
+            terrain_morph_fix: false, fog_traced_far: false, sun_clip: false }
     }
 }
 
@@ -87,6 +90,7 @@ const FIREFLY_RATIO: &str = "const FIREFLY_RATIO: f32 = 2.5;";
 const GI_PLANE_TEST: &str = "const GI_PLANE_TEST: bool = false;";
 const TERRAIN_MORPH_FIX: &str = "const TERRAIN_MORPH_FIX: bool = false;";
 const FOG_TRACED_FAR: &str = "const FOG_TRACED_FAR: bool = false;";
+const SUN_CLIP: &str = "const SUN_CLIP: bool = false;";
 
 impl LightSwitches {
     fn from_env() -> Self {
@@ -134,6 +138,7 @@ impl LightSwitches {
             fog_traced: on("SOMNIUM_FOG_TRACED") || on("SOMNIUM_FOG_TRACED_FAR"),
             fog_sky_traced: on("SOMNIUM_FOG_SKY_TRACED"),
             gi_sky_cap: float("SOMNIUM_GI_SKY_CAP", d.gi_sky_cap, |v| (0.5..=16.0).contains(&v)),
+            sun_clip: on("SOMNIUM_SUN_CLIP"),
             gi_bounce_frames: std::env::var("SOMNIUM_GI_BOUNCE_FRAMES").ok().map(|_| float("SOMNIUM_GI_BOUNCE_FRAMES", 32.0, |v| (1.0..=256.0).contains(&v))),
             gi_speck_step: float("SOMNIUM_GI_SPECK_STEP", d.gi_speck_step as f32, |v| v.fract() == 0.0 && (1.0..=4.0).contains(&v)) as u32,
             gi_firefly_ratio: float("SOMNIUM_GI_FIREFLY_RATIO", d.gi_firefly_ratio, |v| (1.0..=16.0).contains(&v)),
@@ -150,14 +155,14 @@ impl LightSwitches {
             || self.gi_sky_traced || self.gi_contact || self.night_traced
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
-            || self.terrain_morph_fix || self.fog_traced_far
+            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -176,7 +181,8 @@ impl LightSwitches {
             self.gi_firefly_ratio,
             self.gi_plane_test,
             self.terrain_morph_fix,
-            self.fog_traced_far
+            self.fog_traced_far,
+            self.sun_clip
         )
     }
 
@@ -208,6 +214,7 @@ impl LightSwitches {
             (self.gi_plane_test, GI_PLANE_TEST),
             (self.terrain_morph_fix, TERRAIN_MORPH_FIX),
             (self.fog_traced_far, FOG_TRACED_FAR),
+            (self.sun_clip, SUN_CLIP),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
@@ -253,6 +260,7 @@ mod tests {
     const VOLUMETRIC: &str = include_str!("shaders/volumetric.wgsl");
     const GI_ACCUMULATE: &str = include_str!("shaders/gi_accumulate.wgsl");
     const TERRAIN_MORPH: &str = include_str!("shaders/terrain_morph.wgsl");
+    const POSTPROCESS: &str = include_str!("shaders/postprocess.wgsl");
 
     #[test]
     fn each_replaced_line_is_in_its_shader() {
@@ -272,6 +280,7 @@ mod tests {
         assert_eq!(RESTIR_GI.matches(GI_PLANE_TEST).count(), 1);
         assert_eq!(TERRAIN_MORPH.matches(TERRAIN_MORPH_FIX).count(), 1);
         assert_eq!(VOLUMETRIC.matches(FOG_TRACED_FAR).count(), 1);
+        assert_eq!(POSTPROCESS.matches(SUN_CLIP).count(), 1);
     }
 
     #[test]
