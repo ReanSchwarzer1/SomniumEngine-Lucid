@@ -193,6 +193,20 @@ impl CommandPalette {
                 palette_score(item, terms).map(|score| (item, score, index))
             })
             .collect();
+        // A game that drives its own weather: its "Weather" rows outrank the engine's "Sky:" rows, which only set
+        // the clouds (4 Dec: typed "storm", "Sky: Storm" came before "Weather: Thunderstorm overhead").
+        let weather = out
+            .iter()
+            .filter(|(item, _, _)| item.id.starts_with("preset:") && item.label.starts_with("Weather"))
+            .map(|(_, score, _)| *score)
+            .max();
+        if let Some(weather) = weather {
+            for (item, score, _) in &mut out {
+                if item.id.starts_with("editor.sky.") {
+                    *score = (*score).min(weather - 1);
+                }
+            }
+        }
         out.sort_by(
             |(left, left_score, left_index), (right, right_score, right_index)| {
                 right_score
@@ -436,6 +450,24 @@ fn palette_score(item: &PaletteItem, query: &str) -> Option<i64> {
     crate::commands::fuzzy_score(&text, &free.join(" "))
 }
 
+/// A game preset's palette title, "Category: label". A label the game marks "(not in Play yet)" carries the mark
+/// right after its category, before the long part the hint column cuts (4 Dec: "...a supercell with a tornado ahead
+/// (not..."). ponytail: keyed on the game's own words; a held-back flag in the preset list if another game words it
+/// otherwise.
+pub(crate) fn preset_title(category: &str, label: &str) -> String {
+    const HELD: &str = "(not in Play yet)";
+    let (label, held) = match label.strip_suffix(HELD) {
+        Some(rest) => (rest.trim_end(), true),
+        None => (label, false),
+    };
+    match (category.is_empty(), held) {
+        (true, false) => label.to_string(),
+        (true, true) => format!("{HELD} {label}"),
+        (false, false) => format!("{category}: {label}"),
+        (false, true) => format!("{category} {HELD}: {label}"),
+    }
+}
+
 pub struct CommandPaletteBuilder {
     widget: WidgetBuilder,
     font_id: u8,
@@ -566,6 +598,34 @@ mod search_everywhere_tests {
     fn structured_tokens_do_not_fuzzy_match_their_vocabulary() {
         assert_eq!(palette("category:com svsc").match_count(), 2);
         assert_eq!(palette("categroy:command").match_count(), 0);
+    }
+
+    #[test]
+    fn a_games_weather_rows_rank_above_the_engines_sky_rows() {
+        let mut p = palette("storm");
+        p.items = vec![
+            PaletteItem::command("editor.sky.storm", "Sky: Storm", ""),
+            PaletteItem::new(
+                "preset:sunscar.weather.thunder",
+                "Weather: Thunderstorm overhead",
+                "Game preset (undoable)",
+                PaletteCategory::Panel,
+            ),
+        ];
+        assert_eq!(p.filtered()[0].id, "preset:sunscar.weather.thunder");
+        p.items.pop();
+        assert_eq!(p.filtered()[0].id, "editor.sky.storm");
+    }
+
+    #[test]
+    fn not_in_play_yet_stands_before_the_long_part() {
+        assert_eq!(
+            preset_title("Weather", "Event: a supercell with a tornado ahead (not in Play yet)"),
+            "Weather (not in Play yet): Event: a supercell with a tornado ahead"
+        );
+        assert_eq!(preset_title("Weather", "Rain"), "Weather: Rain");
+        assert_eq!(preset_title("", "Snow (not in Play yet)"), "(not in Play yet) Snow");
+        assert_eq!(preset_title("", "Burn"), "Burn");
     }
 
     #[test]
