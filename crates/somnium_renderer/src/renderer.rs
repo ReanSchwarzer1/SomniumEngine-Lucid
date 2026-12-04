@@ -1478,7 +1478,10 @@ impl SomniumRenderer {
                 &ctx.device,
                 &shaders,
                 grain_masks.view(),
-                raytrace_pass.tlas().filter(|_| crate::light_switches::get().fog_traced),
+                raytrace_pass.tlas().filter(|_| {
+                    let s = crate::light_switches::get();
+                    s.fog_traced || s.fog_sky_traced
+                }),
             );
 
         // Phase CONTROL-M. Built before the shading pass because shading binds

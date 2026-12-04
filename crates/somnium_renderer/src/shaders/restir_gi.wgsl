@@ -161,6 +161,9 @@ const GI_HIT_SKY: f32 = 0.75;
 const GI_SKY_TRACED: bool = false;
 /// How far that ray looks; past it the sky counts as open (a far hill shades no wall's sky that this term can show).
 const GI_SKY_RAY: f32 = 300.0;
+/// The most one escaped ray may count for against the sky's mean (`SOMNIUM_GI_SKY_CAP`): lower, fewer bright grains
+/// where few rays escape, and a little of the sky toward the sun lost.
+const GI_SKY_WEIGHT_CAP: f32 = 4.0;
 
 /// The sun's share through the cloud deck at a world point (shading.wgsl `cloud_shadow_at`, the same field and rule).
 fn gi_cloud_sun_at(p: vec3<f32>) -> f32 {
@@ -437,7 +440,7 @@ fn gi_sky_open(p: vec3<f32>, n: vec3<f32>, seed: ptr<function, u32>) -> f32 {
     }
     let along = gi_luma(textureSampleLevel(gi_env, gi_env_sampler, d, GI_ENV_ROUGHEST - 2.0).rgb);
     let mean = gi_luma(textureSampleLevel(gi_env, gi_env_sampler, n, GI_ENV_ROUGHEST).rgb);
-    return min(along / max(mean, 1.0e-6), 4.0);
+    return min(along / max(mean, 1.0e-6), GI_SKY_WEIGHT_CAP);
 }
 
 /// Luminance, the target function ReSTIR resamples against.

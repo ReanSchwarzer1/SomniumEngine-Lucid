@@ -1085,7 +1085,11 @@ impl RestirGiPass {
                     frame: self.frame,
                     sky_frames: SKY_FRAMES,
                     // The bounce follows the lights: the reservoirs' confidence when they change, longer when not.
-                    bounce_frames: if light_changed || self.history_m_cap < HISTORY_M_CAP {
+                    // `SOMNIUM_GI_BOUNCE_FRAMES=<n>` (light_switches.rs, 4 Dec 2026): n frames always, a flickering hearth's
+                    // drift included (the bounce then lags a moving light by n frames).
+                    bounce_frames: if let Some(n) = crate::light_switches::get().gi_bounce_frames {
+                        n
+                    } else if light_changed || self.history_m_cap < HISTORY_M_CAP {
                         self.history_m_cap.min(HISTORY_M_CAP_DRIFT)
                     } else {
                         BOUNCE_FRAMES
