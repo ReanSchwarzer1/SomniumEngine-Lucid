@@ -270,15 +270,23 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // the light was not). The fog's own brightness is what the volume's last slice scattered in, over what it
     // stopped (as shading lays it over the sky); a white flake is at least that bright, less what it absorbs. Then
     // the fog between it and the eye, as shading fogs a surface. Rain is left as it was: a drop shows what is behind.
+    // Snow and hail take the fog's brightness as their least *after* their whiteness, glint and tint: floored before
+    // them, a flake that glinted low was 0.85 x 0.7 of the sky behind it, and the dashes stayed (p37 and p41, 4 Dec;
+    // p42, drawn 8 times brighter, had none, so nothing after this pass darkens them). Dust keeps its own colour.
+    var lit = radiance * pp.tint * glint;
     if pp.kind > 0.5 && fog_range.a.x > 0.0 {
         let uv = clamp(out.clip.xy / max(out.clip.w, 1e-4) * vec2<f32>(0.5, -0.5) + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
         let slices = f32(textureDimensions(fog_volume).z);
         let far = textureSampleLevel(fog_volume, fog_sampler, vec3<f32>(uv, 1.0 - 0.5 / slices), 0.0);
-        radiance = max(radiance, 0.85 * exp(far.rgb) / max(1.0 - far.a, 0.05));
+        let fog_light = exp(far.rgb) / max(1.0 - far.a, 0.05);
         let w = saturate(froxel_w(distance, fog_range.a.x) - 0.5 / slices);
         let near = textureSampleLevel(fog_volume, fog_sampler, vec3<f32>(uv, w), 0.0);
         let seen = saturate(distance / froxel_t(1.0 / slices, fog_range.a.x));
-        radiance = radiance * mix(1.0, near.a, seen) + exp(near.rgb) * seen;
+        if pp.kind > 2.5 {
+            lit = (max(radiance, 0.85 * fog_light) * mix(1.0, near.a, seen) + exp(near.rgb) * seen) * pp.tint * glint;
+        } else {
+            lit = max(lit, fog_light) * mix(1.0, near.a, seen) + exp(near.rgb) * seen;
+        }
     }
     // A streak that reaches the eye's own plane projects to a line across the whole picture (the fans of the first
     // stills): such a drop is too near to see. Collapse it off the picture.
@@ -288,7 +296,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         out.clip = vec4<f32>(4.0, 4.0, 0.5, 1.0);
     }
     out.across = side;
-    out.radiance = radiance * pp.tint * glint;
+    out.radiance = lit;
     out.cover = cover;
     out.along = end * 2.0 - 1.0;
     out.middle = length_m / (length_m + width);
