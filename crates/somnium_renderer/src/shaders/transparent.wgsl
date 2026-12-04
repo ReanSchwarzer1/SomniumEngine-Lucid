@@ -465,6 +465,10 @@ fn glass_reflect(in: VOut, g: Glass) -> vec3<f32> {
     }
     let v = normalize(view.camera_pos - in.world_pos);
     let hit = glass_ssr(in.world_pos, reflect(-v, g.normal), in.clip.xy);
+    // DIAGNOSTIC ONLY (glass-ssr-diag, never merged): a miss paints magenta, a hit paints what the march found at
+    // full weight, so a still shows which surface the arched panes mirror.
+    if hit.a <= 0.0 { return vec3<f32>(1.0, 0.0, 1.0); }
+    return hit.rgb;
     let w = hit.a * sharp;
     return g.surface + (hit.rgb - g.env) * g.fresnel * w;
 }
