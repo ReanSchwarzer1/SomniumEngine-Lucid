@@ -84,6 +84,17 @@ impl TransparentPass {
                     },
                     count: None,
                 },
+                // binding 4: the opaque depth, read-only like the pass's own depth test: what the panes reflect
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -206,7 +217,12 @@ impl TransparentPass {
         }
     }
 
-    fn bind_group(&self, device: &wgpu::Device, scene_copy_view: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        scene_copy_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Transparent BG"),
             layout: &self.layout,
@@ -226,6 +242,10 @@ impl TransparentPass {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(scene_copy_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
                 },
             ],
         })
@@ -253,7 +273,7 @@ impl TransparentPass {
             return;
         }
         // Bound for the layout's sake: the weighted path does not refract.
-        let bind_group = self.bind_group(device, scene_copy_view);
+        let bind_group = self.bind_group(device, scene_copy_view, depth_view);
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Transparent OIT Pass"),
             multiview_mask: None,
@@ -311,7 +331,7 @@ impl TransparentPass {
         if draws.is_empty() {
             return;
         }
-        let bind_group = self.bind_group(device, scene_copy_view);
+        let bind_group = self.bind_group(device, scene_copy_view, depth_view);
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Transparent Pass"),

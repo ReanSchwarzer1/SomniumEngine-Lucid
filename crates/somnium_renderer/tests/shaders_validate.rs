@@ -378,6 +378,10 @@ fn glass_reads_the_light_grid_its_normal_map_and_the_scene_behind_it() {
     assert!(glass.contains("let bent = refract(-v, g.normal, 1.0 / 1.5);"));
     // Flat glass keeps plain blending, so a pane behind a pane still shows.
     assert!(glass.contains("if g.bend <= 0.0 {"));
+    // The sorted path mirrors the opaque scene by the depth it tests with (read-only), the sky cube elsewhere.
+    assert!(glass.contains("@group(1) @binding(4) var scene_depth: texture_depth_2d;"));
+    assert!(pass.contains("binding: 4,") && pass.contains("TextureSampleType::Depth"));
+    assert!(glass.contains("g.surface = glass_reflect(in, g);"));
     // The weighted path cannot refract: it must not read the scene copy.
     let oit = &glass[glass.find("fn fs_oit(").unwrap()..];
     assert!(!oit.contains("scene_color"));
