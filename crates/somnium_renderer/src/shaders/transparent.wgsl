@@ -87,7 +87,7 @@ struct View {
     time:          f32,
     lod_scale:     f32,
     depth_tie_slope: f32,  // pass/visibility.rs `depth_tie_slope`
-    frame:         f32,  // renderer.rs view_buffer_bytes: the frame, 0..63
+    frame:         f32,  // renderer.rs view_buffer_bytes: 0 = glass reflection off, else the frame + 1 (1..64)
 }
 
 struct DirectionalLight {
@@ -460,7 +460,8 @@ fn glass_ssr(p: vec3<f32>, r: vec3<f32>, frag: vec2<f32>) -> vec4<f32> {
 /// the sky cube elsewhere. Rough glass keeps the blurred cube.
 fn glass_reflect(in: VOut, g: Glass) -> vec3<f32> {
     let sharp = 1.0 - smoothstep(0.3, 0.6, g.roughness);
-    if sharp <= 0.0 {
+    // Off unless SOMNIUM_GLASS_SSR=1 (renderer.rs): the sky cube alone, as before the march.
+    if sharp <= 0.0 || view.frame <= 0.0 {
         return g.surface;
     }
     let v = normalize(view.camera_pos - in.world_pos);
