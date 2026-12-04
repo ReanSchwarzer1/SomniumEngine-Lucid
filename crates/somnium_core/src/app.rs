@@ -8719,13 +8719,13 @@ impl<G: GameApp> Engine<G> {
         let mut state = tod.evaluate();
         // A sun on the solar clock: the snow turns from the climate's sun (the fixed-sun fields), not the hour's, and
         // while the clock runs the sky light and the clouds' capture follow the sun in small steps (renderer.rs).
-        // The sun seen through the Lid's wreck: its form from the clock, or `SOMNIUM_SUN_FORM` (0..2, -1 whole).
+        // The sun seen through the Lid's wreck: its form from the clock, or `SOMNIUM_SUN_FORM` (0..3, -1 whole).
         static FORM: std::sync::LazyLock<Option<i32>> =
             std::sync::LazyLock::new(|| std::env::var("SOMNIUM_SUN_FORM").ok().and_then(|v| v.trim().parse().ok()));
         let form = FORM.unwrap_or(tod.sun_wreck);
         if let Some(r) = self.renderer.as_mut() {
             #[allow(clippy::cast_sign_loss)]
-            let wreck = (form >= 0).then(|| (form.min(2) as u32, tod.latitude, tod.north_offset));
+            let wreck = (form >= 0).then(|| (form.min(3) as u32, tod.latitude, tod.north_offset));
             r.sun_wreck = wreck;
             r.sun_wreck_span_deg = tod.sun_wreck_span_deg;
             // The light is the form's disc, so the shadows' penumbra follows it: the cut sun a degree wide (1.75 cm a
@@ -8733,6 +8733,8 @@ impl<G: GameApp> Engine<G> {
             r.sun_angular_radius = match wreck {
                 Some((0, ..)) => 0.5_f32.to_radians(),
                 Some((1, ..)) => 0.275_f32.to_radians(),
+                // Form 3's Heart (sky_sun.wgsl `broken_sun`): 0.62 degrees wide at the scene's span of 12.
+                Some((3, ..)) => 0.31_f32.to_radians(),
                 _ => 0.004_654,
             };
         }

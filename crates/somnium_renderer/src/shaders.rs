@@ -507,6 +507,7 @@ mod tests {
             gi_speck_step: 3,
             gi_firefly_ratio: 4.0,
             gi_plane_test: true,
+            sun_clip: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {
