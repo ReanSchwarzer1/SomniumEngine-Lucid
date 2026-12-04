@@ -264,6 +264,20 @@ const TREE_BAND: usize = 7;
 /// The namespace byte, 16 bits of terrain, 24 of cell (a 131 km square of 32 m cells) and 16 of kind, so every
 /// kind a palette can hold has its own batch in a cell. The kind field carries the band in its top three bits
 /// ([`band_kind`]): kinds stop at 13 bits. Runtime only: never saved.
+/// `SOMNIUM_TREE_COPIES=<n>` (a test dial, 4 Dec 2026): every painted copy is drawn n times, the extra ones a few
+/// metres aside at the same height (so on a slope they float or sink), to measure what a denser wood costs each
+/// path. 1 by default: the copy itself.
+fn more(m: Mat4) -> impl Iterator<Item = Mat4> {
+    static N: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("SOMNIUM_TREE_COPIES").ok().and_then(|v| v.parse().ok()).filter(|&n: &u32| n >= 1).map_or(1, |n| n.min(16))
+    });
+    (0..*N).map(move |k| {
+        // The golden angle apart, each a metre further out than the last.
+        let a = k as f32 * 2.399_963;
+        Mat4::from_translation(glam::Vec3::new(a.cos(), 0.0, a.sin()) * (k as f32 * (3.0 + k as f32)).min(12.0)) * m
+    })
+}
+
 fn batch_id(terrain: u32, cell: u32, kind: u16) -> u64 {
     ID_SPACE | (u64::from(terrain & 0xFFFF) << 40) | (u64::from(cell & 0xFF_FFFF) << 16) | u64::from(kind)
 }
@@ -394,7 +408,7 @@ impl FoliageBatches {
                         .iter()
                         .map(|&i| &instances[i as usize])
                         .filter(|inst| inst.scale > 0.0)
-                        .map(place)
+                        .flat_map(|inst| more(place(inst)))
                         .collect();
                     self.changes.trees.push((batch_id(terrain, cell as u32, key.2), kind, placements));
                 }
@@ -505,7 +519,7 @@ impl FoliageBatches {
                             .filter(|i| whole || inside(i))
                             .map(|&i| &instances[i as usize])
                             .filter(|inst| inst.scale > 0.0)
-                            .map(place)
+                            .flat_map(|inst| more(place(inst)))
                             .collect();
                         let n = placements.len() as u32;
                         let to = if hier(usize::from(kind)) && !drawn { &mut self.changes.shadow_set } else { &mut self.changes.set };
