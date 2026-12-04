@@ -533,6 +533,11 @@ const GI_SPATIAL_TAPS: u32 = 4u;
 /// Spatial search radius in pixels. Bevy uses 30; smaller here because this
 /// pass has no G-buffer to reject dissimilar neighbours with beyond depth.
 const GI_SPATIAL_RADIUS: f32 = 10.0;   // GI texels (at half resolution, 20 pixels)
+/// `SOMNIUM_GI_PLANE_TEST=1` (light_switches.rs, sunscar-engine 4 Dec 2026): a neighbour is reused only within 2% of the
+/// view distance (and 1 cm) of this texel's plane. The depth test below was written for forward depth: on reversed
+/// infinite Z (d = near / z) its tolerance `(1 - d) * 0.02` is larger than d itself past 5.1 m, so it rejects nothing
+/// behind the pixel there, and the normal test alone let stair treads, a bench top and the floor share reservoirs.
+const GI_PLANE_TEST: bool = false;
 
 /// Reconstruct the primary surface from depth and the visibility buffer.
 struct GiSurface {
@@ -788,11 +793,15 @@ fn spatial_and_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Reversed-Z (Sunscar, 6 Nov 2026): sky is 0, and `1 - depth` is what forward depth was within near / far,
         // so the tolerance is the one this was tuned with.
         let nd = textureLoad(depth_tex, nc, 0);
-        if nd <= 0.0 || abs(nd - depth_here) > (1.0 - depth_here) * 0.02 {
+        if nd <= 0.0 || (!GI_PLANE_TEST && abs(nd - depth_here) > (1.0 - depth_here) * 0.02) {
             continue;
         }
         let ns = gi_spatial_surface(u32(ng.y) * dims.x + u32(ng.x), nc, full);
         if !ns.valid || dot(ns.normal, surface.normal) < 0.9 {
+            continue;
+        }
+        if GI_PLANE_TEST
+            && abs(dot(ns.pos - surface.pos, surface.normal)) > 0.02 * length(surface.pos - gi.camera_pos) + 0.01 {
             continue;
         }
         let neighbour = gi_b[u32(ng.y) * dims.x + u32(ng.x)];

@@ -504,6 +504,9 @@ mod tests {
             fog_sky_traced: true,
             gi_sky_cap: 2.0,
             gi_bounce_frames: Some(64.0),
+            gi_speck_step: 3,
+            gi_firefly_ratio: 4.0,
+            gi_plane_test: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {

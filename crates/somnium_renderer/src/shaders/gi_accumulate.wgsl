@@ -55,6 +55,12 @@ struct AccumulateParams {
 
 const SPECK_RATIO: f32 = 1.25;
 const FIREFLY_RATIO: f32 = 2.5;
+/// `SOMNIUM_GI_SPECK_STEP=<2..4>` (light_switches.rs, sunscar-engine 4 Dec 2026, for the lead's 14:54 look at e72): the
+/// bound-and-average reads a second ring of 8 texels this many texels out. ReSTIR GI's spatial pass hands one lucky sample
+/// to every neighbour within 10 texels, so a blotch is 4 to 6 texels wide and a 3 x 3 sits wholly inside it: the speck
+/// and firefly rules then find nothing brighter than the rest to cut. Against the ground round it they do, and the
+/// wider average is an edge-stopped blur (the same-surface distance test is its edge stop). 1, the default: no ring.
+const SPECK_STEP: i32 = 1;
 /// Frames a texel is credited with when its history is a loan from whatever stood beside it on screen: enough to
 /// start smooth, few enough that its own rays outweigh the loan within a quarter of a second.
 const BORROWED_FRAMES: f32 = 4.0;
@@ -99,7 +105,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // ── This frame: the neighbourhood's bounce, bounded and averaged; its sky sums, added ─────────────────────
     // `near` holds the same-surface texels' bounce with their luminance in alpha (the first is this texel's own).
-    var near: array<vec4<f32>, 9>;
+    var near: array<vec4<f32>, 17>;
     near[0] = vec4<f32>(c.rgb, accumulate_luma(c.rgb));
     var count = 1;
     var sky = textureLoad(sky_in, g, 0);
@@ -120,6 +126,23 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         if same_region(c.a, t.a) {
             sky += textureLoad(sky_in, at, 0);
             sky_n += 1.0;
+        }
+    }
+    if SPECK_STEP > 1 {
+        // The ring further out: the bounce only (the sky's ratio is exact already and keeps its 3 x 3).
+        for (var k = 0; k < 9; k = k + 1) {
+            if k == 4 {
+                continue;
+            }
+            let at = g + (vec2<i32>(k % 3, k / 3) - vec2<i32>(1)) * SPECK_STEP;
+            if any(at < vec2<i32>(0)) || any(at >= dims) {
+                continue;
+            }
+            let t = textureLoad(gi_in, at, 0);
+            if same_surface(c.a, t.a) {
+                near[count] = vec4<f32>(t.rgb, accumulate_luma(t.rgb));
+                count = count + 1;
+            }
         }
     }
     var brightest = 0.0;

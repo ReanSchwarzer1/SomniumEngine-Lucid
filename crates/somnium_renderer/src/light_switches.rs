@@ -17,6 +17,9 @@
 //! | `SOMNIUM_FOG_SKY_TRACED` | 0 | 1: within cascade 2's reach the air's and the fog's sky light take one traced ray up (`fog_sky_visibility`). |
 //! | `SOMNIUM_GI_SKY_CAP` | 4 | The most one escaped sky ray of `SOMNIUM_GI_SKY_TRACED` counts for against the sky's mean, 0.5 to 16. |
 //! | `SOMNIUM_GI_BOUNCE_FRAMES` | unset | Frames the traced bounce averages, always (1 to 256); unset, 32 with still lights and 12 or fewer while they change. |
+//! | `SOMNIUM_GI_SPECK_STEP` | 1 | 2 to 4: the bounce's bound-and-average (`gi_accumulate.wgsl`) also reads a ring of 8 texels this far out, so a blotch shared by ReSTIR's spatial reuse is held to the ground round it, and averaged with it. |
+//! | `SOMNIUM_GI_FIREFLY_RATIO` | 2.5 | The most a bounce texel may be against its neighbourhood's mean in `gi_accumulate.wgsl` (1 to 16). |
+//! | `SOMNIUM_GI_PLANE_TEST` | 0 | 1: ReSTIR GI's spatial reuse takes a neighbour only near this texel's plane (2% of the view distance), not by the reversed-Z depth test that passes everything behind the pixel past 5 m. |
 //! | `SOMNIUM_GI_SCALE` | 2 | The GI grid step in pixels, 1 for full resolution: read in `pass/restir_gi.rs`, listed so the table is whole. |
 //!
 //! The aerosol finding behind the first switch is lucid/sky-aerosol 5291071 (sunscar-photoreal and sunscar-sky, 19 Nov
@@ -47,13 +50,17 @@ pub struct LightSwitches {
     pub fog_sky_traced: bool,
     pub gi_sky_cap: f32,
     pub gi_bounce_frames: Option<f32>,
+    pub gi_speck_step: u32,
+    pub gi_firefly_ratio: f32,
+    pub gi_plane_test: bool,
 }
 
 impl Default for LightSwitches {
     fn default() -> Self {
         Self { mie_scale: 1.0, mie_g: 0.8, gi_hit_sky: 0.75, gtao_rgba16f: false, env_cube: 256, planet_air: 1.0,
             gi_sky_traced: false, gi_contact: false, night_traced: false, fog_traced: false,
-            fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None }
+            fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None,
+            gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false }
     }
 }
 
@@ -70,6 +77,9 @@ const NIGHT_TRACED: &str = "const NIGHT_TRACED: bool = false;";
 const FOG_SUN_TRACED: &str = "const FOG_SUN_TRACED: bool = false;";
 const FOG_SKY_TRACED: &str = "const FOG_SKY_TRACED: bool = false;";
 const GI_SKY_WEIGHT_CAP: &str = "const GI_SKY_WEIGHT_CAP: f32 = 4.0;";
+const SPECK_STEP: &str = "const SPECK_STEP: i32 = 1;";
+const FIREFLY_RATIO: &str = "const FIREFLY_RATIO: f32 = 2.5;";
+const GI_PLANE_TEST: &str = "const GI_PLANE_TEST: bool = false;";
 
 impl LightSwitches {
     fn from_env() -> Self {
@@ -118,6 +128,9 @@ impl LightSwitches {
             fog_sky_traced: on("SOMNIUM_FOG_SKY_TRACED"),
             gi_sky_cap: float("SOMNIUM_GI_SKY_CAP", d.gi_sky_cap, |v| (0.5..=16.0).contains(&v)),
             gi_bounce_frames: std::env::var("SOMNIUM_GI_BOUNCE_FRAMES").ok().map(|_| float("SOMNIUM_GI_BOUNCE_FRAMES", 32.0, |v| (1.0..=256.0).contains(&v))),
+            gi_speck_step: float("SOMNIUM_GI_SPECK_STEP", d.gi_speck_step as f32, |v| v.fract() == 0.0 && (1.0..=4.0).contains(&v)) as u32,
+            gi_firefly_ratio: float("SOMNIUM_GI_FIREFLY_RATIO", d.gi_firefly_ratio, |v| (1.0..=16.0).contains(&v)),
+            gi_plane_test: on("SOMNIUM_GI_PLANE_TEST"),
         }
     }
 
@@ -127,13 +140,14 @@ impl LightSwitches {
         self.mie_scale != d.mie_scale || self.mie_g != d.mie_g || self.gi_hit_sky != d.gi_hit_sky || self.gtao_rgba16f
             || self.gi_sky_traced || self.gi_contact || self.night_traced
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
+            || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -147,7 +161,10 @@ impl LightSwitches {
             self.fog_traced,
             self.fog_sky_traced,
             self.gi_sky_cap,
-            self.gi_bounce_frames
+            self.gi_bounce_frames,
+            self.gi_speck_step,
+            self.gi_firefly_ratio,
+            self.gi_plane_test
         )
     }
 
@@ -176,6 +193,7 @@ impl LightSwitches {
             (self.night_traced, NIGHT_TRACED),
             (self.fog_traced, FOG_SUN_TRACED),
             (self.fog_sky_traced, FOG_SKY_TRACED),
+            (self.gi_plane_test, GI_PLANE_TEST),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
@@ -183,6 +201,12 @@ impl LightSwitches {
         }
         if self.gi_sky_cap != d.gi_sky_cap {
             out = out.replace(GI_SKY_WEIGHT_CAP, &format!("const GI_SKY_WEIGHT_CAP: f32 = {:?};", self.gi_sky_cap));
+        }
+        if self.gi_speck_step != d.gi_speck_step {
+            out = out.replace(SPECK_STEP, &format!("const SPECK_STEP: i32 = {};", self.gi_speck_step));
+        }
+        if self.gi_firefly_ratio != d.gi_firefly_ratio {
+            out = out.replace(FIREFLY_RATIO, &format!("const FIREFLY_RATIO: f32 = {:?};", self.gi_firefly_ratio));
         }
         // Only GTAO's own targets: other passes keep their rgba8 storage.
         if self.gtao_rgba16f && module == "gtao.wgsl" {
@@ -213,6 +237,7 @@ mod tests {
     const GTAO: &str = include_str!("shaders/gtao.wgsl");
     const SHADING: &str = include_str!("shaders/shading.wgsl");
     const VOLUMETRIC: &str = include_str!("shaders/volumetric.wgsl");
+    const GI_ACCUMULATE: &str = include_str!("shaders/gi_accumulate.wgsl");
 
     #[test]
     fn each_replaced_line_is_in_its_shader() {
@@ -227,6 +252,9 @@ mod tests {
         assert_eq!(VOLUMETRIC.matches(FOG_SUN_TRACED).count(), 1);
         assert_eq!(VOLUMETRIC.matches(FOG_SKY_TRACED).count(), 1);
         assert_eq!(RESTIR_GI.matches(GI_SKY_WEIGHT_CAP).count(), 1);
+        assert_eq!(GI_ACCUMULATE.matches(SPECK_STEP).count(), 1);
+        assert_eq!(GI_ACCUMULATE.matches(FIREFLY_RATIO).count(), 1);
+        assert_eq!(RESTIR_GI.matches(GI_PLANE_TEST).count(), 1);
     }
 
     #[test]
@@ -254,11 +282,17 @@ mod tests {
             fog_traced: true,
             fog_sky_traced: true,
             gi_sky_cap: 2.0,
+            gi_speck_step: 3,
+            gi_firefly_ratio: 4.0,
+            gi_plane_test: true,
             ..Default::default()
         };
         assert!(lit.changes_shaders());
         let gi = lit.tune("restir_gi.wgsl", RESTIR_GI);
         assert!(gi.contains("const GI_SKY_TRACED: bool = true;") && gi.contains("const GI_SKY_WEIGHT_CAP: f32 = 2.0;"));
+        assert!(gi.contains("const GI_PLANE_TEST: bool = true;"));
+        let acc = lit.tune("gi_accumulate.wgsl", GI_ACCUMULATE);
+        assert!(acc.contains("const SPECK_STEP: i32 = 3;") && acc.contains("const FIREFLY_RATIO: f32 = 4.0;"));
         let fog = lit.tune("volumetric.wgsl", VOLUMETRIC);
         assert!(fog.contains("const FOG_SUN_TRACED: bool = true;") && fog.contains("const FOG_SKY_TRACED: bool = true;"));
         let shading = lit.tune("shading.wgsl", SHADING);
