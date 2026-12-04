@@ -47,13 +47,16 @@ pub struct LightSwitches {
     pub fog_sky_traced: bool,
     pub gi_sky_cap: f32,
     pub gi_bounce_frames: Option<f32>,
+    /// `SOMNIUM_SUN_CLIP=1` (sunscar-weather, 4 Dec 2026): light at the HDR target's ceiling (only the sun's form 3
+    /// reaches it) is shown white, as any camera clips a sun; see postprocess.wgsl `SUN_CLIP`.
+    pub sun_clip: bool,
 }
 
 impl Default for LightSwitches {
     fn default() -> Self {
         Self { mie_scale: 1.0, mie_g: 0.8, gi_hit_sky: 0.75, gtao_rgba16f: false, env_cube: 256, planet_air: 1.0,
             gi_sky_traced: false, gi_contact: false, night_traced: false, fog_traced: false,
-            fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None }
+            fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None, sun_clip: false }
     }
 }
 
@@ -70,6 +73,7 @@ const NIGHT_TRACED: &str = "const NIGHT_TRACED: bool = false;";
 const FOG_SUN_TRACED: &str = "const FOG_SUN_TRACED: bool = false;";
 const FOG_SKY_TRACED: &str = "const FOG_SKY_TRACED: bool = false;";
 const GI_SKY_WEIGHT_CAP: &str = "const GI_SKY_WEIGHT_CAP: f32 = 4.0;";
+const SUN_CLIP: &str = "const SUN_CLIP: bool = false;";
 
 impl LightSwitches {
     fn from_env() -> Self {
@@ -117,6 +121,7 @@ impl LightSwitches {
             fog_traced: on("SOMNIUM_FOG_TRACED"),
             fog_sky_traced: on("SOMNIUM_FOG_SKY_TRACED"),
             gi_sky_cap: float("SOMNIUM_GI_SKY_CAP", d.gi_sky_cap, |v| (0.5..=16.0).contains(&v)),
+            sun_clip: on("SOMNIUM_SUN_CLIP"),
             gi_bounce_frames: std::env::var("SOMNIUM_GI_BOUNCE_FRAMES").ok().map(|_| float("SOMNIUM_GI_BOUNCE_FRAMES", 32.0, |v| (1.0..=256.0).contains(&v))),
         }
     }
@@ -126,14 +131,14 @@ impl LightSwitches {
         let d = Self::default();
         self.mie_scale != d.mie_scale || self.mie_g != d.mie_g || self.gi_hit_sky != d.gi_hit_sky || self.gtao_rgba16f
             || self.gi_sky_traced || self.gi_contact || self.night_traced
-            || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
+            || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap || self.sun_clip
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} sun_clip {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -147,7 +152,8 @@ impl LightSwitches {
             self.fog_traced,
             self.fog_sky_traced,
             self.gi_sky_cap,
-            self.gi_bounce_frames
+            self.gi_bounce_frames,
+            self.sun_clip
         )
     }
 
@@ -176,6 +182,7 @@ impl LightSwitches {
             (self.night_traced, NIGHT_TRACED),
             (self.fog_traced, FOG_SUN_TRACED),
             (self.fog_sky_traced, FOG_SKY_TRACED),
+            (self.sun_clip, SUN_CLIP),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
@@ -213,6 +220,7 @@ mod tests {
     const GTAO: &str = include_str!("shaders/gtao.wgsl");
     const SHADING: &str = include_str!("shaders/shading.wgsl");
     const VOLUMETRIC: &str = include_str!("shaders/volumetric.wgsl");
+    const POSTPROCESS: &str = include_str!("shaders/postprocess.wgsl");
 
     #[test]
     fn each_replaced_line_is_in_its_shader() {
@@ -227,6 +235,7 @@ mod tests {
         assert_eq!(VOLUMETRIC.matches(FOG_SUN_TRACED).count(), 1);
         assert_eq!(VOLUMETRIC.matches(FOG_SKY_TRACED).count(), 1);
         assert_eq!(RESTIR_GI.matches(GI_SKY_WEIGHT_CAP).count(), 1);
+        assert_eq!(POSTPROCESS.matches(SUN_CLIP).count(), 1);
     }
 
     #[test]
