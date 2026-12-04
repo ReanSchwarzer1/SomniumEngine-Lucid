@@ -129,7 +129,9 @@ fn broken_piece(q: vec2<f32>, radius: f32, seed: f32, px: f32) -> vec2<f32> {
     let rim = radius * cos(0.5 * sector) / cos(m) * (1.0 + 0.07 * sin(9.0 * th + seed) + 0.035 * sin(19.0 * th + seed * 2.0));
     let w = max(px, 0.012);
     let d = length(qr) - max(rim, px);
-    return vec2<f32>(1.0 - smoothstep(-w, w, d), max(d, 0.0));
+    // A soft rim, some 0.12 degrees (a lens never draws a cut-out; the lead 19:22).
+    let edge = max(w, 0.06);
+    return vec2<f32>(1.0 - smoothstep(-edge, edge, d), max(d - edge, 0.0));
 }
 
 /// A lens's glare round a piece of sun, as a share of its surface's radiance, `d` degrees outside its edge: soft over
@@ -160,7 +162,8 @@ fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32) -> vec2<f32> {
             + 0.04 * sin(17.0 * phi + f32(k) * 1.3));
         d = max(d, rb - length(q));
     }
-    let inside = 1.0 - smoothstep(-w, w, d);
+    let edge = max(w, 0.06);
+    let inside = 1.0 - smoothstep(-edge, edge, d);
     let lu = clamp(length(p) / big, 0.0, 1.0);
     var white = inside * (0.8 + 0.2 * sqrt(1.0 - lu * lu));
     var glare = piece_glare(max(d, 0.0) / s) * (1.0 - inside);
