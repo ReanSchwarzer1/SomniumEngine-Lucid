@@ -117,21 +117,13 @@ fn five_shards(p: vec2<f32>, t: f32, px: f32) -> f32 {
 /// `radius` torn by three slow ripples of its rim and broken once along a straight line; `seed` makes each its own.
 /// The rim is soft over at least 0.012 degrees, about a pixel at 55 degrees, so the edge never shimmers.
 fn broken_piece(q: vec2<f32>, radius: f32, seed: f32, px: f32) -> vec2<f32> {
-    // A plate: a ragged polygon of four to six sides (a straight run no longer than a side), stretched one way.
-    let ca = cos(seed * 2.9);
-    let sa = sin(seed * 2.9);
-    let qr = vec2<f32>(q.x * ca + q.y * sa, (q.y * ca - q.x * sa) * 1.35);
-    let th = atan2(qr.y, qr.x);
-    let n = 4.0 + floor(fract(seed * 0.618) * 3.0);
-    let sector = 6.2831853 / n;
-    let a = th + seed * 3.0;
-    let m = a - sector * floor(a / sector) - 0.5 * sector;
-    let rim = radius * cos(0.5 * sector) / cos(m) * (1.0 + 0.07 * sin(9.0 * th + seed) + 0.035 * sin(19.0 * th + seed * 2.0));
+    // An irregular chunk: a round outline broken by noise at three scales, a little longer one way than the other.
+    let th = atan2(q.y, q.x);
+    let rim = radius * (1.0 + 0.2 * sin(2.0 * th + seed * 1.7) + 0.12 * sin(3.0 * th + seed * 4.1)
+        + 0.06 * sin(7.0 * th + seed * 2.3) + 0.03 * sin(13.0 * th + seed * 5.9));
     let w = max(px, 0.012);
-    let d = length(qr) - max(rim, px);
-    // A soft rim, some 0.12 degrees (a lens never draws a cut-out; the lead 19:22).
-    let edge = max(w, 0.06);
-    return vec2<f32>(1.0 - smoothstep(-edge, edge, d), max(d - edge, 0.0));
+    let d = length(q) - max(rim, px);
+    return vec2<f32>(1.0 - smoothstep(-w, w, d), max(d, 0.0));
 }
 
 /// A lens's glare round a piece of sun, as a share of its surface's radiance, `d` degrees outside its edge: soft over
@@ -152,7 +144,7 @@ fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32) -> vec2<f32> {
     // The body: a disc less three bites on the trail's side.
     let big = 0.75 * s;
     var d = length(p) - big;
-    var bite_at = array<vec3<f32>, 3>(vec3<f32>(-0.42, 1.15, 0.5), vec3<f32>(0.38, 1.12, 0.4), vec3<f32>(1.05, 1.2, 0.34));
+    var bite_at = array<vec3<f32>, 3>(vec3<f32>(-0.42, 0.95, 0.42), vec3<f32>(0.4, 0.9, 0.3), vec3<f32>(1.15, 1.0, 0.24));
     for (var k = 0; k < 3; k++) {
         let b = bite_at[k];
         let ang = turn + b.x;
@@ -162,8 +154,7 @@ fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32) -> vec2<f32> {
             + 0.04 * sin(17.0 * phi + f32(k) * 1.3));
         d = max(d, rb - length(q));
     }
-    let edge = max(w, 0.06);
-    let inside = 1.0 - smoothstep(-edge, edge, d);
+    let inside = 1.0 - smoothstep(-w, w, d);
     let lu = clamp(length(p) / big, 0.0, 1.0);
     var white = inside * (0.8 + 0.2 * sqrt(1.0 - lu * lu));
     var glare = piece_glare(max(d, 0.0) / s) * (1.0 - inside);
@@ -221,8 +212,7 @@ fn fragmented_sun(dir: vec3<f32>, sun_dir: vec3<f32>, radius: f32, lux: vec3<f32
         let tint = lux / max(sun_lum, 1e-3) * smoothstep(0.0, 200.0, sun_lum);
         // The surface at the ceiling while the sun is high; as the air takes its light (a low sun) it falls under the
         // ceiling and takes the air's colour, so its limb and bites show; still at least half the floor over the sky.
-        let share = clamp(sun_lum / 50000.0, 0.0, 1.0);
-        let level = min(max(60000.0 * share * share, 0.4 * floor_lum), 60000.0);
+        let level = min(max(60000.0 * sun_lum / 30000.0, 0.5 * floor_lum), 60000.0);
         // No step anywhere: all of it fades out between 6.8 and 8.5 degrees.
         let fade = 1.0 - smoothstep(6.8 * s, 8.5 * s, r);
         if r < 8.6 * s {
