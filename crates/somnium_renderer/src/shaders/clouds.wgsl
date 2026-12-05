@@ -906,8 +906,8 @@ fn cloud_aerial(view_uv: vec2<f32>, distance: f32) -> vec4<f32> {
 // The march
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-/// Sine of the elevation a closed deck is carried down from (2.6 degrees): above it a ray still meets the layer
-/// inside the march's reach.
+/// Sine of the highest elevation a closed deck is carried down from (2.6 degrees, the ground's: `closed_dir` lowers
+/// it for a higher eye): above it a ray still meets the layer inside the march's reach.
 const HORIZON_FLOOR: f32 = 0.045;
 
 /// The direction to march for a ray that looks at the sky: its own, or, under a closed deck and within a few degrees
@@ -918,11 +918,19 @@ const HORIZON_FLOOR: f32 = 0.045;
 /// Rays well below the horizon are the ground's and keep their own way.
 fn closed_dir(dir: vec3<f32>) -> vec3<f32> {
     let level = length(dir.xz);
-    if cp.horizon_closure <= 0.0 || dir.y >= HORIZON_FLOOR || dir.y < -0.02 || level < 1e-4 {
+    // From higher up the deck is nearer overhead and a lower ray still meets it inside the march's reach: the floor
+    // is the elevation at which a point well inside the deck (0.15 of its depth up) is 28 km off. From 1,270 m under
+    // a base that is the ground's 0.045; from a ridge 300 m under one, 0.027. (From a summit the carried band stood
+    // 2.6 degrees high whatever the eye's height: Sunscar, 12 Nov 2026.)
+    let floor = clamp((cp.layer_bottom + 0.15 * cp.layer_thickness - cp.camera_pos.y) / 28000.0, 0.004, HORIZON_FLOOR);
+    if cp.horizon_closure <= 0.0 || dir.y >= floor || dir.y < -0.02 || level < 1e-4 {
         return dir;
     }
-    let reach = sqrt(1.0 - HORIZON_FLOOR * HORIZON_FLOOR) / level;
-    return normalize(mix(dir, vec3<f32>(dir.x * reach, HORIZON_FLOOR, dir.z * reach), cp.horizon_closure));
+    // Not all to the one elevation: every ray of a column then met the deck at one point, and the band was upright
+    // streaks. Folded back up over the floor at a third, so the band is the deck's own far texture, drawn out.
+    let up = floor + (floor - dir.y) * 0.35;
+    let reach = sqrt(1.0 - up * up) / level;
+    return normalize(mix(dir, vec3<f32>(dir.x * reach, up, dir.z * reach), cp.horizon_closure));
 }
 
 /// One ray through the layer from the camera: in-scattered light, transmittance and the transmittance-weighted
