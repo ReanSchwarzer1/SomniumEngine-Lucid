@@ -708,6 +708,9 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // manual camera settings imply, or what the histogram metered this frame.
     // The scene's own luminance before exposure, for the sun's clip below (cd/m2).
     let scene_lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // The light's hue at its brightest channel, for SUN_CLIP.
+    let scene_max = max(max(hdr.r, hdr.g), max(hdr.b, 1e-4));
+    let scene_hue = hdr / scene_max;
     let exposure = select(pp.exposure, metered[0], pp.auto_exposure != 0u);
     hdr *= exposure;
     // The photographic camera grades the exposed light before the curve, then the sensor adds its noise at the ISO
@@ -728,7 +731,8 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // sky comes within a stop of it (the aureole beside the disc is 15,000-21,000 at noon). A cloud or the air in
     // front dims it under the ramp, so a sun behind thin cloud glows instead of clipping.
     if SUN_CLIP {
-        ldr = mix(ldr, vec3<f32>(1.0), smoothstep(SUN_CLIP_FROM, SUN_CLIP_TO, scene_lum));
+        // A sensor clips channel by channel: a white sun clips white, a low sun clips warm (its hue kept, lifted).
+        ldr = mix(ldr, mix(scene_hue, vec3<f32>(1.0), 0.3), smoothstep(SUN_CLIP_FROM, SUN_CLIP_TO, scene_max));
     }
 
     // Phase 24Y: grading, in display space after the curve. The photographic camera graded the light already and
