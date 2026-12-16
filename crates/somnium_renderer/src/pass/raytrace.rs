@@ -59,6 +59,8 @@ pub struct RaytracePass {
     max_instances: u32,
     /// True when this frame's draw queue exceeded `max_instances`.
     overflowed: bool,
+    /// Kept + dropped at the last build, for the margin line at each still (`capture::note_tlas`).
+    wanted: u32,
     /// Hash of the instance list the current TLAS was built from.
     built: Option<u64>,
     /// Meshes drawn with a cut-out material (leaf and grass cards). As casters they go on mask 0x4, not 0x1: the
@@ -88,7 +90,9 @@ fn instance_signature(instances: &[(u32, u32, glam::Mat4, bool)]) -> u64 {
 /// The historical 1024 cap silently dropped late draws. Reflections make that
 /// visible, so the pass now asks for the adapter limit (clamped) and logs
 /// overflow once per frame rather than dropping without a trace.
-const MAX_TLAS_INSTANCES: u32 = 8192;
+// 8,192 until 16 Dec 2026: the city's far landings came within 100 of it at the Dial's head eye, and a count that
+// hovers at the cap turns water reflection on and off frame to frame (a few MiB of VRAM at 16,384).
+const MAX_TLAS_INSTANCES: u32 = 16384;
 
 impl RaytracePass {
     pub fn new(device: &wgpu::Device, supported: bool) -> Self {
@@ -103,6 +107,7 @@ impl RaytracePass {
                 instance_count: 0,
                 max_instances: 0,
                 overflowed: false,
+                wanted: 0,
                 built: None,
                 cutout: Default::default(),
             };
@@ -143,6 +148,7 @@ impl RaytracePass {
             instance_count: 0,
             max_instances,
             overflowed: false,
+            wanted: 0,
             built: None,
                 cutout: Default::default(),
         }
@@ -312,6 +318,7 @@ impl RaytracePass {
             && self.built == Some(signature)
             && self.bind_group.is_some()
         {
+            crate::capture::note_tlas(self.wanted, self.overflowed, self.max_instances);
             return;
         }
         self.built = Some(signature);
@@ -415,6 +422,8 @@ impl RaytracePass {
         }
         self.instance_count = count;
         self.overflowed = dropped > 0;
+        self.wanted = count + dropped;
+        crate::capture::note_tlas(self.wanted, self.overflowed, self.max_instances);
         if self.overflowed {
             tracing::warn!(
                 dropped,

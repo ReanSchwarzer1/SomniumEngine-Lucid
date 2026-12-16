@@ -20,7 +20,7 @@
 //! The second run logs the mean absolute luminance difference over terrain
 //! pixels and over everything else, separately.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// Set after a capture has been written. `SOMNIUM_CAPTURE_QUIT=1` polls this
 /// so a headless evidence run can exit instead of sitting on a window.
@@ -49,6 +49,26 @@ const MAX_SETTLE_FRAMES: u64 = 3600;
 /// for that many frames in a row. Unset, it fires on its frame as before.
 pub fn set_cells_waiting(cells: usize) {
     CELLS_WAITING.store(cells, Ordering::Relaxed);
+}
+
+/// The top level's peak wanted count (kept + dropped), its overflowed frames and its cap since the last still.
+static TLAS_PEAK: AtomicU32 = AtomicU32::new(0);
+static TLAS_OVERFLOW_FRAMES: AtomicU32 = AtomicU32::new(0);
+static TLAS_CAP: AtomicU32 = AtomicU32::new(0);
+
+/// The ray-traced set's count this frame (`RaytracePass::build`), for the margin line at each still.
+pub fn note_tlas(wanted: u32, overflowed: bool, cap: u32) {
+    TLAS_PEAK.fetch_max(wanted, Ordering::Relaxed);
+    TLAS_OVERFLOW_FRAMES.fetch_add(u32::from(overflowed), Ordering::Relaxed);
+    TLAS_CAP.store(cap, Ordering::Relaxed);
+}
+
+/// One line per still: the TLAS peak against its cap since the last still, so a lane can read its margin.
+fn log_tlas_peak(path: &str) {
+    let peak = TLAS_PEAK.swap(0, Ordering::Relaxed);
+    let overflow_frames = TLAS_OVERFLOW_FRAMES.swap(0, Ordering::Relaxed);
+    let cap = TLAS_CAP.load(Ordering::Relaxed);
+    tracing::info!(peak, cap, margin = i64::from(cap) - i64::from(peak), overflow_frames, still = path, "TLAS peak at still");
 }
 
 /// How many captures this run has written.
@@ -779,7 +799,10 @@ impl FrameCapture {
         if let Some(path) = &self.write_png {
             let rgb = tonemap_to_srgb(&captured);
             match std::fs::write(path, encode_png(width, height, &rgb)) {
-                Ok(()) => tracing::info!("CAPTURE png written to {path}"),
+                Ok(()) => {
+                    tracing::info!("CAPTURE png written to {path}");
+                    log_tlas_peak(path);
+                }
                 Err(e) => tracing::error!("CAPTURE png write to {path} failed: {e}"),
             }
         }
@@ -889,7 +912,13 @@ impl FrameCapture {
             encode_png(dw, dh, &rgb)
         };
         match std::fs::write(path, bytes) {
-            Ok(()) => tracing::info!("CAPTURE {what} png written to {path}"),
+            Ok(()) => {
+                tracing::info!("CAPTURE {what} png written to {path}");
+                // Not per movie frame (`.ppm`): a still is a picture taken, not a frame of a film.
+                if !path.ends_with(".ppm") {
+                    log_tlas_peak(path);
+                }
+            }
             Err(e) => tracing::error!("CAPTURE {what} png write to {path} failed: {e}"),
         }
     }
