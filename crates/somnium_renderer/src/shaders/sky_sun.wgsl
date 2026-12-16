@@ -125,7 +125,7 @@ fn broken_piece(q: vec2<f32>, radius: f32, seed: f32, px: f32) -> vec2<f32> {
     let th = atan2(qr.y, qr.x);
     let n = 5 + i32(floor(fract(seed * 0.618) * 3.0));
     let sector = 6.2831853 / f32(n);
-    let k = 0.2 * radius;
+    let k = 0.1 * radius;
     var acc = 0.0;
     for (var i = 0; i < n; i = i + 1) {
         let fi = f32(i);
@@ -135,12 +135,12 @@ fn broken_piece(q: vec2<f32>, radius: f32, seed: f32, px: f32) -> vec2<f32> {
         let apo = radius * cos(0.5 * sector) * (0.86 + 0.28 * h2);
         acc += exp(min((dot(qr, vec2<f32>(cos(phi), sin(phi))) - apo) / k, 80.0));
     }
-    let ragged = radius * (0.07 * sin(9.0 * th + seed) + 0.035 * sin(19.0 * th + seed * 2.0));
+    let ragged = radius * (0.035 * sin(7.0 * th + seed) + 0.018 * sin(17.0 * th + seed * 2.0));
     let w = max(px, 0.012);
     let d = min(k * log(acc) - ragged, length(qr) - px);
     // A soft rim, some 0.12 degrees (a lens never draws a cut-out; the lead 19:22).
-    let edge = max(w * 1.5, 0.05 + 0.15 * radius);
-    let core = 0.55 + 0.45 * smoothstep(0.0, 0.6 * radius, -d);
+    let edge = max(w * 1.2, 0.025 + 0.06 * radius);
+    let core = 0.85 + 0.15 * smoothstep(0.0, 0.35 * radius, -d);
     return vec2<f32>((1.0 - smoothstep(-edge, edge, d)) * core, max(d - edge, 0.0));
 }
 
@@ -163,6 +163,7 @@ fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32) -> vec3<f32> {
     let big = 0.75 * s;
     var d = length(p) - big;
     var hot = 0.0;
+    var notch = 0.0;
     var bite_at = array<vec3<f32>, 3>(vec3<f32>(-0.42, 1.15, 0.5), vec3<f32>(0.38, 1.12, 0.4), vec3<f32>(1.05, 1.2, 0.34));
     for (var k = 0; k < 3; k++) {
         let b = bite_at[k];
@@ -172,31 +173,38 @@ fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32) -> vec3<f32> {
         let rb = big * b.z * (1.0 + 0.16 * sin(3.0 * phi + f32(k) * 2.1) + 0.08 * sin(7.0 * phi + f32(k) * 3.7)
             + 0.04 * sin(17.0 * phi + f32(k) * 1.3));
         d = max(d, rb - length(q));
-        // (c) the bite's edge glows hot: a band either side of its rim, patchy round it.
-        hot = max(hot, exp(-abs(length(q) - rb) / (0.08 * s)) * (0.6 + 0.4 * sin(13.0 * phi + f32(k) * 2.3)));
+        // (c) inside the notch, where the disc was: dark orange, hotter toward the bite's rim, patchy round it.
+        let e = rb - length(q);
+        let inn = smoothstep(-0.015 * s, 0.015 * s, e);
+        notch = max(notch, inn);
+        hot = max(hot, inn * (0.3 + 0.7 * exp(-max(e, 0.0) / (0.06 * s))) * (0.7 + 0.3 * sin(13.0 * phi + f32(k) * 2.3)));
     }
     // Only where the disc was: the clean limb keeps no orange.
-    hot *= 1.0 - smoothstep(big - 0.04 * s, big + 0.06 * s, length(p));
+    let was_disc = 1.0 - smoothstep(big - 0.02 * s, big + 0.04 * s, length(p));
+    hot *= was_disc;
+    notch *= was_disc;
     let edge = max(w * 1.5, 0.08);
     let inside = 1.0 - smoothstep(-edge, edge, d);
     let lu = clamp(length(p) / big, 0.0, 1.0);
     // (a) Limb darkening under the clip at the rim, a bloom that starts where it ends.
     var white = inside * (0.62 + 0.38 * sqrt(1.0 - lu * lu));
-    var glare = 0.7 * piece_glare(max(d, 0.0) / s) * (1.0 - inside);
+    var glare = 0.7 * piece_glare(2.0 * max(d, 0.0) / s) * (1.0 - inside) * (1.0 - 0.85 * notch);
     // The trail: along u, a little off it either way, sizes by a power law.
-    var along = array<f32, 9>(1.6, 1.97, 2.85, 3.08, 3.36, 4.55, 4.78, 5.85, 6.35);
+    var along = array<f32, 9>(1.9, 2.3, 2.85, 3.08, 3.36, 4.55, 4.78, 5.85, 6.35);
     var aside = array<f32, 9>(0.25, -0.12, -0.42, -0.18, 0.06, 0.34, 0.52, -0.26, 0.08);
     var size = array<f32, 9>(0.34, 0.12, 0.22, 0.08, 0.13, 0.16, 0.06, 0.1, 0.065);
     for (var i = 0; i < 9; i++) {
         let centre = (u * along[i] + v * aside[i]) * s;
         let r = size[i] * s;
         let piece = broken_piece(p - centre, r, f32(i) * 1.37 + 0.4, px);
-        white = max(white, piece.x);
-        // (a) each piece its own tight bloom, by its size.
+        // Each piece under the disc, no two alike: some lit faces, some in their own shade.
+        let bri = 0.35 + 0.4 * fract(sin(f32(i) * 91.7 + 3.1) * 43758.5453);
+        white = max(white, piece.x * bri);
+        // (a) each piece its own tight bloom, by its size and light, at half s6b's reach.
         let dd = piece.y / s;
-        let amp = 0.45 + 0.4 * sqrt(size[i] / 0.36);
-        glare += amp * (0.6 * exp(-dd / (0.3 * size[i] + 0.03)) + 0.18 / (1.0 + (dd / (size[i] + 0.08)) * (dd / (size[i] + 0.08))))
-            * (1.0 - piece.x);
+        let amp = bri * (0.45 + 0.4 * sqrt(size[i] / 0.36));
+        let hr = 0.5 * size[i] + 0.04;
+        glare += amp * (0.6 * exp(-dd / (0.15 * size[i] + 0.015)) + 0.08 / (1.0 + (dd / hr) * (dd / hr))) * (1.0 - piece.x);
     }
     return vec3<f32>(white, glare, hot);
 }
@@ -242,13 +250,18 @@ fn fragmented_sun(dir: vec3<f32>, sun_dir: vec3<f32>, radius: f32, lux: vec3<f32
         // The surface at the ceiling while the sun is high; as the air takes its light (a low sun) it falls under the
         // ceiling and takes the air's colour, so its limb and bites show; still at least half the floor over the sky.
         let share = clamp(sun_lum / 50000.0, 0.0, 1.0);
-        let level = min(max(60000.0 * share * share, 0.4 * floor_lum), 60000.0);
+        let level_hi = min(max(60000.0 * share * share, 0.4 * floor_lum), 60000.0);
+        // A low sun warms and dims: as the air takes its light the surface falls under the clip, where the sky round
+        // it allows, and takes a deeper air colour.
+        let warm = 1.0 - smoothstep(0.2, 0.7, share);
+        let level = mix(level_hi, min(level_hi, max(34000.0, 0.25 * floor_lum)), warm);
+        let tint_w = tint * mix(vec3<f32>(1.0), vec3<f32>(1.08, 0.9, 0.68), warm);
         // No step anywhere: all of it fades out between 6.8 and 8.5 degrees.
         let fade = 1.0 - smoothstep(6.8 * s, 8.5 * s, r);
         if r < 8.6 * s {
             let b = broken_sun(p, t, s, px);
-            light += tint * level * min(b.x + b.y, 1.0) * fade;
-            light += vec3<f32>(1.0, 0.42, 0.12) * smoothstep(0.0, 200.0, sun_lum) * level * 0.55 * b.z * fade;
+            light += tint_w * level * min(b.x + b.y, 1.0) * fade;
+            light += vec3<f32>(1.0, 0.33, 0.07) * smoothstep(0.0, 200.0, sun_lum) * level * 0.5 * b.z * fade;
         }
         light += beside * 0.0006 * exp(-r / 1.5) * sun_hg(c, 0.95) * fade;
     } else if variant == 1 {
