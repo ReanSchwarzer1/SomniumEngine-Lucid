@@ -139,7 +139,7 @@ fn broken_piece(q: vec2<f32>, radius: f32, seed: f32, px: f32) -> vec3<f32> {
     let w = max(px, 0.012);
     let d = min(k * log(acc) - ragged, length(qr) - px);
     // A soft rim, some 0.12 degrees (a lens never draws a cut-out; the lead 19:22).
-    let edge = max(w * 1.2, 0.025 + 0.06 * radius);
+    let edge = max(w * 1.5, 0.04 + 0.1 * radius);
     let hotc = smoothstep(0.0, 0.5 * radius, -d);
     let core = 0.74 + 0.26 * hotc;
     return vec3<f32>((1.0 - smoothstep(-edge, edge, d)) * core, max(d - edge, 0.0), hotc);
@@ -192,14 +192,17 @@ fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32, low: f32) -> vec4<f32> {
     var white = inside * (0.8 + 0.2 * sqrt(1.0 - lu * lu));
     let dd0 = max(d, 0.0);
     // A low sun's near glare clips at its warm hue: held back there, or it rings red.
-    var glare = (0.95 * (1.0 - 0.65 * low) * exp(-dd0 / (0.3 * s)) * (1.0 - 0.6 * notch)
+    var glare = (0.7 * (1.0 - 0.85 * low) * exp(-dd0 / (0.25 * s)) * (1.0 - notch)
+        + 0.32 * (1.0 - low) * exp(-dd0 / (1.1 * s)) * (1.0 - notch)
         + 0.7 * piece_glare(2.0 * dd0 / s) * (1.0 - 0.85 * notch)) * (1.0 - inside);
-    // Warmth 0 white .. 1 the limb's colour: glare a little, the limb most.
-    var warmth = mix(mix(0.3, 0.15, low), 0.15 + 0.85 * smoothstep(0.45, 1.0, lu), inside);
+    // The sky's glow through the gap: over the ring, well under the disc (the panel read 0.45 as no gap at all).
+    glare = max(glare, 0.08 * notch);
+    // Warmth 0 white .. 1 the limb's colour: the glare none at noon (no orange ring), the limb a little.
+    var warmth = mix(0.15 * low, 0.05 + 0.3 * smoothstep(0.3, 1.0, lu), inside);
     // The trail: along u, a little off it either way, sizes by a power law.
-    var along = array<f32, 9>(1.95, 2.3, 2.95, 3.05, 3.8, 4.35, 5.15, 5.4, 6.2);
-    var aside = array<f32, 9>(0.3, -0.38, 0.06, -0.72, 0.55, -0.12, 0.82, -0.52, 0.16);
-    var size = array<f32, 9>(0.3, 0.085, 0.2, 0.05, 0.14, 0.07, 0.11, 0.045, 0.15);
+    var along = array<f32, 9>(1.95, 2.2, 2.75, 3.3, 3.45, 4.4, 4.9, 5.7, 6.1);
+    var aside = array<f32, 9>(0.35, -0.55, 0.15, -0.9, 0.7, -0.3, 1.05, -0.75, 0.4);
+    var size = array<f32, 9>(0.2, 0.08, 0.18, 0.065, 0.12, 0.09, 0.07, 0.1, 0.06);
     for (var i = 0; i < 9; i++) {
         let centre = (u * along[i] + v * (aside[i] + 0.025 * along[i] * along[i])) * s;
         let r = size[i] * s;
@@ -208,15 +211,17 @@ fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32, low: f32) -> vec4<f32> {
         // A low sun's bright sky would swallow them: lifted toward the disc as it sinks, still under it.
         let h1 = fract(sin(f32(i) * 91.7 + 3.1) * 43758.5453);
         let h2 = fract(sin(f32(i) * 27.3 + 1.7) * 24634.6345);
-        let bri = mix(0.64 + 0.28 * h1, 0.9, 0.5 * low);
+        let trail = 1.0 - 0.15 * smoothstep(2.0, 6.2, along[i]);
+        let bri = mix(0.66 + 0.26 * h1, 0.88, 0.5 * low) * trail;
         white = max(white, piece.x * bri);
-        warmth = mix(warmth, mix(0.3 + 0.4 * h2, 1.0, 1.0 - piece.z), smoothstep(0.0, 0.5, piece.x));
+        warmth = mix(warmth, (0.15 + 0.35 * h2) * (0.5 + 0.5 * (1.0 - piece.z)), smoothstep(0.0, 0.5, piece.x));
         // (a) each piece its own tight bloom, by its size and light, at half s6b's reach.
         let dd = piece.y / s;
-        let amp = bri * (0.45 + 0.4 * sqrt(size[i] / 0.36));
+        let amp = bri * (0.45 + 0.4 * sqrt(size[i] / 0.36)) * (1.0 - 0.6 * low);
         let hr = 0.5 * size[i] + 0.04;
-        glare += amp * (0.6 * exp(-dd / (0.15 * size[i] + 0.015)) + 0.08 / (1.0 + (dd / hr) * (dd / hr))) * (1.0 - piece.x);
+        glare += amp * (0.85 * exp(-dd / (0.25 * size[i] + 0.02)) + 0.1 / (1.0 + (dd / hr) * (dd / hr))) * (1.0 - piece.x);
     }
+    glare *= 1.0 - smoothstep(2.5 * s, 8.0 * s, length(p));
     return vec4<f32>(white, glare, hot, warmth);
 }
 
@@ -267,13 +272,22 @@ fn fragmented_sun(dir: vec3<f32>, sun_dir: vec3<f32>, radius: f32, lux: vec3<f32
         // By the sun's height (3 to 24 degrees): s7 keyed this on the light's share, which a 16:51 sun still passes.
         let warm = 1.0 - smoothstep(0.05, 0.4, sun_dir.y);
         let level = mix(level_hi, max(level_hi, 58000.0), warm);
-        let tint_w = tint * mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.68, 0.38), warm);
+        let tint_w = mix(tint, vec3<f32>(1.0, 0.7, 0.34), warm);
         // No step anywhere: all of it fades out between 6.8 and 8.5 degrees.
         let fade = 1.0 - smoothstep(6.8 * s, 8.5 * s, r);
         if r < 8.6 * s {
             let b = broken_sun(p, t, s, px, warm);
-            let c = tint_w * mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.84, 0.62), b.w);
-            light += c / max(max(c.r, c.g), max(c.b, 1e-4)) * level * min(b.x + b.y, 1.0) * fade;
+            // The glare in the light's own colour, as the sky's aureole is; only the surface takes the low sun's gold
+            // (a gold glare tonemaps to a pink annulus).
+            let surf = clamp(b.x / max(b.x + b.y, 1e-4), 0.0, 1.0);
+            let face = mix(mix(tint, vec3<f32>(1.0, 0.96, 0.88), warm), tint_w, clamp(2.5 * b.w, 0.0, 1.0));
+            let c = mix(tint, face, surf) * mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.9, 0.75), b.w * (1.0 - warm));
+            let cn = c / max(max(c.r, c.g), max(c.b, 1e-4));
+            // A warm surface's luminance falls under its brightest channel: raised so the low sun's surface still fills
+            // the clip (the clip keys on luminance); never the glare, never past the HDR target.
+            let lift = min(70000.0, 56000.0 / max(dot(cn, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.3));
+            let lv = mix(level, max(level, lift), surf);
+            light += cn * lv * min(b.x + b.y, 1.0) * fade;
             light += vec3<f32>(1.0, 0.33, 0.07) * smoothstep(0.0, 200.0, sun_lum) * level * 0.5 * b.z * fade;
         }
         light += beside * 0.0006 * exp(-r / 1.5) * sun_hg(c, 0.95) * fade;
