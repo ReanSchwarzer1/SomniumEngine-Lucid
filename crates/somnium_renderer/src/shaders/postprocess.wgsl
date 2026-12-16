@@ -735,8 +735,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         // By luminance: keyed on the brightest channel, a low sun's warm sky crossed the ramp for 4 degrees round it
         // and drew a salmon disc there (s7c, s7d).
         let k = smoothstep(SUN_CLIP_FROM, SUN_CLIP_TO, scene_lum);
-        let own = ldr / max(max(ldr.r, ldr.g), max(ldr.b, 1e-4));
-        ldr = mix(ldr, mix(own, mix(scene_hue, vec3<f32>(1.0), 0.3), k), k);
+        ldr = mix(ldr, mix(scene_hue, vec3<f32>(1.0), 0.3), k);
     }
 
     // Phase 24Y: grading, in display space after the curve. The photographic camera graded the light already and
