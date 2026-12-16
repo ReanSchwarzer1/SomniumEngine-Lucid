@@ -539,11 +539,21 @@ const GI_SPATIAL_RADIUS: f32 = 10.0;   // GI texels (at half resolution, 20 pixe
 /// behind the pixel there, and the normal test alone let stair treads, a bench top and the floor share reservoirs.
 const GI_PLANE_TEST: bool = false;
 
+/// GI's hemisphere, its cosine and its reuse tests by the triangle's interpolated vertex normal (`GiSurface.normal`),
+/// not by the face's (`SOMNIUM_GI_SHADING_NORMAL=0` gives the face's back; sunscar-engine 17 Dec 2026). By the face
+/// normal, a plaster wall a few millimetres out of true, smooth in its vertex normals and in the sun, took its ambient
+/// light triangle by triangle: flat facets on every rendered wall of the Great Stair (the film's cold judges).
+override gi_shading_normal: bool = true;
+
 /// Reconstruct the primary surface from depth and the visibility buffer.
 struct GiSurface {
     valid: bool,
     pos: vec3<f32>,
+    /// The normal GI samples and weighs by: the interpolated vertex normal on a mesh (on the face's side), the face's
+    /// on a grass blade or with `gi_shading_normal` off.
     normal: vec3<f32>,
+    /// The triangle's own normal, toward the camera: it pushes ray origins off the surface.
+    face: vec3<f32>,
     /// On a thin leaf (a two-sided cut-out), the share of light it lets through (`Material.transmission`); 0 on
     /// everything else. A leaf is lit from both sides: what the camera sees of it is the light its near side
     /// reflects and the light its far side lets through. The near side of a leaf that hangs over dark ground gets
@@ -569,10 +579,53 @@ fn gi_spatial_surface(index: u32, coord: vec2<i32>, dims: vec2<u32>) -> GiSurfac
     if gi_cache_surfaces {
         let cached = gi_surfaces[index];
         // `w` of the position: 0 no surface, 1 a surface, 2 the ground.
+        // The cache keeps one normal; the face is the one it keeps the least of a step away from.
         return GiSurface(cached.position_valid.w > 0.0, cached.position_valid.xyz, cached.normal.xyz,
-            cached.normal.w, cached.position_valid.w > 1.5);
+            cached.normal.xyz, cached.normal.w, cached.position_valid.w > 1.5);
     }
     return gi_primary_surface(coord, dims);
+}
+
+/// The triangle's vertex normal at `pos` (on its plane), in world space, on the side of `face`. The face's own where the
+/// interpolated one is degenerate or more than 60 degrees off it (a silhouette's averaged normal is no guide).
+fn gi_interpolated_normal(inst: Instance, prim: u32, p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, pos: vec3<f32>,
+    face: vec3<f32>) -> vec3<f32> {
+    let e1 = p1 - p0;
+    let e2 = p2 - p0;
+    let ep = pos - p0;
+    let d11 = dot(e1, e1);
+    let d12 = dot(e1, e2);
+    let d22 = dot(e2, e2);
+    let den = d11 * d22 - d12 * d12;
+    if den <= 1.0e-12 {
+        return face;
+    }
+    let b1 = (d22 * dot(ep, e1) - d12 * dot(ep, e2)) / den;
+    let b2 = (d11 * dot(ep, e2) - d12 * dot(ep, e1)) / den;
+    var b = clamp(vec3<f32>(1.0 - b1 - b2, b1, b2), vec3<f32>(0.0), vec3<f32>(1.0));
+    b = b / max(b.x + b.y + b.z, 1.0e-6);
+    let base = inst.index_offset + prim * 3u;
+    let a = vertices[inst.vertex_offset + indices[base]];
+    let c = vertices[inst.vertex_offset + indices[base + 1u]];
+    let d = vertices[inst.vertex_offset + indices[base + 2u]];
+    let nl = vec3<f32>(a.norm_x, a.norm_y, a.norm_z) * b.x + vec3<f32>(c.norm_x, c.norm_y, c.norm_z) * b.y
+        + vec3<f32>(d.norm_x, d.norm_y, d.norm_z) * b.z;
+    // The model's inverse transpose up to scale (and sign, which the flip below settles): its cofactors.
+    let m0 = inst.model[0].xyz;
+    let m1 = inst.model[1].xyz;
+    let m2 = inst.model[2].xyz;
+    let nw = mat3x3<f32>(cross(m1, m2), cross(m2, m0), cross(m0, m1)) * nl;
+    if dot(nw, nw) < 1.0e-20 {
+        return face;
+    }
+    var n = normalize(nw);
+    if dot(n, face) < 0.0 {
+        n = -n;
+    }
+    if dot(n, face) < 0.5 {
+        return face;
+    }
+    return n;
 }
 
 fn gi_primary_surface(coord: vec2<i32>, dims: vec2<u32>) -> GiSurface {
@@ -580,6 +633,7 @@ fn gi_primary_surface(coord: vec2<i32>, dims: vec2<u32>) -> GiSurface {
     s.valid = false;
     s.pos = vec3<f32>(0.0);
     s.normal = vec3<f32>(0.0, 1.0, 0.0);
+    s.face = s.normal;
     s.leaf = 0.0;
     s.ground = false;
 
@@ -614,7 +668,11 @@ fn gi_primary_surface(coord: vec2<i32>, dims: vec2<u32>) -> GiSurface {
     if dot(gn, gi.camera_pos - s.pos) < 0.0 {
         gn = -gn;
     }
+    s.face = gn;
     s.normal = gn;
+    if gi_shading_normal && !grass_material(materials[inst.material_id]) {
+        s.normal = gi_interpolated_normal(inst, vis.y, p0, p1, p2, s.pos, gn);
+    }
     s.valid = true;
     // Two-sided and cut out: a leaf, a blade, a frond (shading.wgsl's `thin_leaf`, the same test).
     if (materials[inst.material_id].flags & 1u) != 0u && materials[inst.material_id].alpha_cutoff > 0.0 {
@@ -666,8 +724,14 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // sides in two frames and each neighbourhood sees both in one.
     let far_side = surface.leaf > 0.0 && ((gid.x + gid.y + gi.frame) & 1u) == 1u;
     let ray_normal = select(surface.normal, -surface.normal, far_side);
-    let dir = gi_sample_cosine(ray_normal, u);
-    let origin = surface.pos + ray_normal * 0.05;
+    let push = select(surface.face, -surface.face, far_side);
+    var dir = gi_sample_cosine(ray_normal, u);
+    // A ray the vertex normal's hemisphere sends under the face is turned back over it (mirrored in the face).
+    let under = dot(dir, push);
+    if under < 0.0 {
+        dir = normalize(dir - 2.0 * under * push);
+    }
+    let origin = surface.pos + push * 0.05;
     rt_ground_origin = surface.ground;
     rt_ray_dir = dir;
     let hit = gi_trace(origin, dir, 0.05, gi.max_distance);
@@ -801,7 +865,7 @@ fn spatial_and_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         if GI_PLANE_TEST
-            && abs(dot(ns.pos - surface.pos, surface.normal)) > 0.02 * length(surface.pos - gi.camera_pos) + 0.01 {
+            && abs(dot(ns.pos - surface.pos, surface.face)) > 0.02 * length(surface.pos - gi.camera_pos) + 0.01 {
             continue;
         }
         let neighbour = gi_b[u32(ng.y) * dims.x + u32(ng.x)];
@@ -826,7 +890,7 @@ fn spatial_and_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     gi_a[index] = r;
     rt_ground_origin = surface.ground;
     rt_ray_dir = r.sample_pos - surface.pos;
-    if r.w > 0.0 && !gi_visible(surface.pos + surface.normal * 0.05, r.sample_pos, 0.05) {
+    if r.w > 0.0 && !gi_visible(surface.pos + surface.face * 0.05, r.sample_pos, 0.05) {
         r.w = 0.0;
     }
     rt_ground_origin = false;
