@@ -544,7 +544,7 @@ fn inverse_depth(p: vec2<i32>, dims: vec2<i32>) -> f32 {
 /// SOMNIUM_SUN_CLIP's line (light_switches.rs); the ramp, in cd/m2 before exposure.
 const SUN_CLIP: bool = false;
 const SUN_CLIP_FROM: f32 = 38000.0;
-const SUN_CLIP_TO: f32 = 55000.0;
+const SUN_CLIP_TO: f32 = 53500.0;
 
 fn tonemap(hdr: vec3<f32>) -> vec3<f32> {
     switch pp.tonemapper {
@@ -732,7 +732,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // front dims it under the ramp, so a sun behind thin cloud glows instead of clipping.
     if SUN_CLIP {
         // A sensor clips channel by channel: a white sun clips white, a low sun clips warm (its hue kept, lifted).
-        ldr = mix(ldr, mix(scene_hue, vec3<f32>(1.0), 0.3), smoothstep(SUN_CLIP_FROM, SUN_CLIP_TO, scene_max));
+        // By luminance: keyed on the brightest channel, a low sun's warm sky crossed the ramp for 4 degrees round it
+        // and drew a salmon disc there (s7c, s7d).
+        let k = smoothstep(SUN_CLIP_FROM, SUN_CLIP_TO, scene_lum);
+        ldr = mix(ldr, mix(scene_hue, vec3<f32>(1.0), 0.3), k);
     }
 
     // Phase 24Y: grading, in display space after the curve. The photographic camera graded the light already and
