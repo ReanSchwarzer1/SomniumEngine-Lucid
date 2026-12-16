@@ -1053,6 +1053,9 @@ fn interior_uv(
     return vec3<f32>(clamp(img, vec2<f32>(0.001), vec2<f32>(0.999)), 1.0);
 }
 
+/// SOMNIUM_RAY_GRAD's line (light_switches.rs): the analytic UV gradients of every triangle in the ray form.
+const RAY_GRAD: bool = false;
+
 /// Perspective-correct barycentric at an NDC sample (Phase 25N).
 fn vis_barycentric(
     ndc0: vec2<f32>, ndc1: vec2<f32>, ndc2: vec2<f32>,
@@ -2663,7 +2666,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let pixel = 1.0 / vec2<f32>(textureDimensions(vis_buffer));
         var bary_x = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
         var bary_y = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
-        if near_eye {
+        // SOMNIUM_RAY_GRAD (light_switches.rs): every triangle's gradients in the ray form, not only one near the eye.
+        // A long thin triangle far from the eye (the fans round a wall's windows) is thin on screen too, so the
+        // screen form divides by a near-zero area and each triangle picks its own mip: the normal map flatter on one
+        // than its neighbour, light and dark triangles across a flat plaster wall (the Great Stair's r189, 4 Dec).
+        // A perspective view only: the ray form starts every ray at the eye.
+        if near_eye || RAY_GRAD {
             let rx = ray_barycentric(p0, p1, p2, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
             let ry = ray_barycentric(p0, p1, p2, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
             if rx.w > 0.0 && ry.w > 0.0 {

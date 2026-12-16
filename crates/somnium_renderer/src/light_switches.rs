@@ -60,6 +60,9 @@ pub struct LightSwitches {
     /// `SOMNIUM_SUN_CLIP=1` (sunscar-weather, 4 Dec 2026): light at the HDR target's ceiling (only the sun's form 3
     /// reaches it) is shown white, as any camera clips a sun; see postprocess.wgsl `SUN_CLIP`.
     pub sun_clip: bool,
+    /// `SOMNIUM_RAY_GRAD=1` (sunscar-engine, 16 Dec 2026): every triangle's analytic UV gradients from camera rays,
+    /// not screen barycentrics, so a long thin triangle keeps its neighbours' mip; see shading.wgsl `RAY_GRAD`.
+    pub ray_grad: bool,
 }
 
 impl Default for LightSwitches {
@@ -68,7 +71,7 @@ impl Default for LightSwitches {
             gi_sky_traced: false, gi_contact: false, night_traced: false, fog_traced: false,
             fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None,
             gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false,
-            terrain_morph_fix: false, fog_traced_far: false, sun_clip: false }
+            terrain_morph_fix: false, fog_traced_far: false, sun_clip: false, ray_grad: false }
     }
 }
 
@@ -91,6 +94,7 @@ const GI_PLANE_TEST: &str = "const GI_PLANE_TEST: bool = false;";
 const TERRAIN_MORPH_FIX: &str = "const TERRAIN_MORPH_FIX: bool = false;";
 const FOG_TRACED_FAR: &str = "const FOG_TRACED_FAR: bool = false;";
 const SUN_CLIP: &str = "const SUN_CLIP: bool = false;";
+const RAY_GRAD: &str = "const RAY_GRAD: bool = false;";
 
 impl LightSwitches {
     fn from_env() -> Self {
@@ -145,6 +149,7 @@ impl LightSwitches {
             gi_plane_test: on("SOMNIUM_GI_PLANE_TEST"),
             terrain_morph_fix: on("SOMNIUM_TERRAIN_MORPH_FIX"),
             fog_traced_far: on("SOMNIUM_FOG_TRACED_FAR"),
+            ray_grad: on("SOMNIUM_RAY_GRAD"),
         }
     }
 
@@ -155,14 +160,14 @@ impl LightSwitches {
             || self.gi_sky_traced || self.gi_contact || self.night_traced
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
-            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip
+            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.ray_grad
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} ray_grad {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -182,7 +187,8 @@ impl LightSwitches {
             self.gi_plane_test,
             self.terrain_morph_fix,
             self.fog_traced_far,
-            self.sun_clip
+            self.sun_clip,
+            self.ray_grad
         )
     }
 
@@ -215,6 +221,7 @@ impl LightSwitches {
             (self.terrain_morph_fix, TERRAIN_MORPH_FIX),
             (self.fog_traced_far, FOG_TRACED_FAR),
             (self.sun_clip, SUN_CLIP),
+            (self.ray_grad, RAY_GRAD),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
@@ -281,6 +288,7 @@ mod tests {
         assert_eq!(TERRAIN_MORPH.matches(TERRAIN_MORPH_FIX).count(), 1);
         assert_eq!(VOLUMETRIC.matches(FOG_TRACED_FAR).count(), 1);
         assert_eq!(POSTPROCESS.matches(SUN_CLIP).count(), 1);
+        assert_eq!(SHADING.matches(RAY_GRAD).count(), 1);
     }
 
     #[test]
