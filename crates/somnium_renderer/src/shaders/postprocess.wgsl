@@ -544,7 +544,7 @@ fn inverse_depth(p: vec2<i32>, dims: vec2<i32>) -> f32 {
 /// SOMNIUM_SUN_CLIP's line (light_switches.rs); the ramp, in cd/m2 before exposure.
 const SUN_CLIP: bool = false;
 const SUN_CLIP_FROM: f32 = 38000.0;
-const SUN_CLIP_TO: f32 = 50000.0;
+const SUN_CLIP_TO: f32 = 53500.0;
 
 fn tonemap(hdr: vec3<f32>) -> vec3<f32> {
     switch pp.tonemapper {
