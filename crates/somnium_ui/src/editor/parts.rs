@@ -304,7 +304,7 @@ pub(crate) fn command_popup_items(
             .with_text(command.label)
             .with_font_size(12.0)
             .with_font_id(font_id)
-            .with_color(theme::active().semantic.text.primary.bytes())
+            // No colour of its own: the row's ink, which greys when the row cannot run (`refresh_menu_rows`).
             .build();
             ui.add_node(lbl, bh);
             if let Some(chord) = command.default_binding {

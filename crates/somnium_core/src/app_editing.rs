@@ -896,6 +896,8 @@ impl<G: GameApp> Engine<G> {
                 .filter(|(position, yaw, pitch)| position.is_finite() && yaw.is_finite() && pitch.is_finite());
         }
         if session.speed.is_finite() {
+            // The preference's speed is put on the camera at start (`camera_speed_applied`): the scene's own wins.
+            self.camera_speed_applied = Some(self.settings.editor().camera_speed);
             self.camera_speed_norm = session.speed.clamp(0.0, 1.0);
             let speed = crate::camera_speed_from_normalized(self.camera_speed_norm);
             if let Some(ui) = self.ui_manager.as_mut() {
