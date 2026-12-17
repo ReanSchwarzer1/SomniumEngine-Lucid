@@ -266,13 +266,27 @@ impl UserInterface {
         if self.audit_component_gallery || self.modal_focus.is_some() {
             return None;
         }
-        if !self.axis_widget_bounds.contains(pos) {
+        if !self.axis_widget_bounds.contains(pos) || !self.axis_widget_clear() {
             return None;
         }
         self.axis_widget
             .iter()
             .find(|(_, tip, _)| tip.distance(pos) <= 9.0)
             .map(|(axis, _, positive)| (*axis, *positive))
+    }
+
+    /// Whether the axis widget is in the open: nothing in the viewport's window (a popup such as the Help page, a
+    /// toast, a panel) lies over its corners or its centre. A covered widget is neither drawn nor clicked, so it never
+    /// shows through what sits in front of the view, nor takes that thing's clicks.
+    fn axis_widget_clear(&self) -> bool {
+        let root = to_ih(self.host_for(self.viewport_handle));
+        let b = self.axis_widget_bounds;
+        let (left, top, right, bottom) = (b.x + 1.0, b.y + 1.0, b.x + b.w - 1.0, b.y + b.h - 1.0);
+        let centre = (b.x + b.w * 0.5, b.y + b.h * 0.5);
+        [(left, top), (right, top), (left, bottom), (right, bottom), centre].into_iter().all(|(x, y)| {
+            let hit = to_nh(self.pick_node(root, Vec2::new(x, y)));
+            !hit.is_some() || hit == self.viewport_handle
+        })
     }
 
     /// The statistics overlay's lines and the viewport they sit in.
@@ -1332,7 +1346,7 @@ impl UserInterface {
 
     /// The corner axis widget. Three labelled ends, each a click target.
     fn draw_axis_widget(&mut self) {
-        if self.axis_widget.is_empty() {
+        if self.axis_widget.is_empty() || !self.axis_widget_clear() {
             return;
         }
         let bounds = self.axis_widget_bounds;
