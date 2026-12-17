@@ -76,9 +76,11 @@ enum ImageSource {
     Height,
 }
 
+// The id, and which decode: a `_disp` file a glTF names and the same file as a height sidecar decode to different
+// pixels (the 17 Dec review, key-identity-3).
 impl PartialEq for ImageFile {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && std::mem::discriminant(&self.source) == std::mem::discriminant(&other.source)
     }
 }
 
@@ -87,6 +89,7 @@ impl Eq for ImageFile {}
 impl std::hash::Hash for ImageFile {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state);
+        std::hash::Hash::hash(&std::mem::discriminant(&self.source), state);
     }
 }
 
@@ -162,8 +165,12 @@ pub fn decode_image_file(file: &std::sync::Arc<ImageFile>) -> Result<LoadedTextu
                     .map_err(|e| format!("image {}: {e}", file.path.display()))
             };
             let mut texture = if decoded::sharing() { decoded::shared(file.id.0.clone(), decode)? } else { decode()? };
-            if let Some(mask) = sidecar_alpha_path(base_dir, uri) {
-                write_alpha_mask(&mut texture, &mask);
+            // As the load that remembered it: masked if its id names a mask, and that mask applying in full (a load
+            // whose mask did not apply is never remembered), or these are not the pixels that were keyed.
+            if file.id.1.is_some()
+                && !sidecar_alpha_path(base_dir, uri).is_some_and(|mask| write_alpha_mask(&mut texture, &mask))
+            {
+                return Err(format!("image {}: its alpha sidecar did not apply", file.path.display()));
             }
             texture
         }
@@ -1029,13 +1036,19 @@ fn attach_sidecar_alpha(
             continue;
         };
         // A streamed load's remembered image has no pixels: they are masked when they are made
-        // ([`decode_image_file`]), and only whether the mask fits them is wanted here.
-        let fits = if tex.data.is_empty() && tex.file.is_some() {
-            image::image_dimensions(&mask_path).is_ok_and(|size| size == (tex.width, tex.height))
+        // ([`decode_image_file`]). It is remembered only after a load's full decode of the mask its id names applied
+        // that mask, so that decode is the answer here, not the mask's header (the 17 Dec review, key-identity-1).
+        let applied = if tex.data.is_empty() && tex.file.is_some() {
+            tex.file.as_ref().is_some_and(|file| file.id.1.is_some())
+        } else if write_alpha_mask(tex, &mask_path) {
+            true
         } else {
-            write_alpha_mask(tex, &mask_path)
+            // Unmasked, these are not the pixels the file's id names (it names the mask): never remembered, so every
+            // load decodes the image and tries its mask again, as each did before.
+            tex.file = None;
+            false
         };
-        if !fits {
+        if !applied {
             continue;
         }
         masked.insert(image.index());

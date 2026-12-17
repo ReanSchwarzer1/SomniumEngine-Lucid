@@ -157,13 +157,29 @@ fn held_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<[u8; 
     HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether this run remembers image files (on unless `SOMNIUM_LOAD_MEMO=0`): an image file keyed once is not decoded,
+/// hashed or scanned again, and a fill's readers read on until the view's near field is in (17 Dec 2026). Off, every
+/// load decodes and keys its images and the fill's readers end with the fill, as before: the fix undone without a
+/// rebuild (the 17 Dec review, callers-editor-6).
+pub fn memo() -> bool {
+    static MEMO: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_LOAD_MEMO").map_or(true, |v| v.trim() != "0"));
+    *MEMO
+}
+
 /// The key and alpha of `file`'s pixels read as colour or not, if this run has keyed them.
 pub(crate) fn known(file: &std::sync::Arc<somnium_asset::ImageFile>, colour: bool) -> Option<([u8; 32], bool)> {
+    if !memo() {
+        return None;
+    }
     known_lock().get(&(file.clone(), colour)).copied()
 }
 
 /// Keep `file`'s key and alpha, and tell the loader its streamed loads need not decode it again.
 pub(crate) fn know(file: &std::sync::Arc<somnium_asset::ImageFile>, colour: bool, key: [u8; 32], alpha: bool, size: (u32, u32)) {
+    if !memo() {
+        return;
+    }
     known_lock().insert((file.clone(), colour), (key, alpha));
     somnium_asset::remember_image(file, size.0, size.1);
 }

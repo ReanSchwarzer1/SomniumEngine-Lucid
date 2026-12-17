@@ -20,6 +20,9 @@ static FIRST_FILL_LIMIT: std::sync::LazyLock<std::time::Duration> = std::sync::L
     let seconds = std::env::var("SOMNIUM_FIRST_FILL_SECONDS").ok().and_then(|text| text.trim().parse().ok());
     std::time::Duration::from_secs(seconds.unwrap_or(90))
 });
+/// How long past [`FIRST_FILL_LIMIT`] the fill's readers may stay on for a near field not yet in: a near cell that
+/// keeps failing, or a view that keeps moving, would keep them on through play (the 17 Dec review, readers-3).
+const KEPT_READERS: std::time::Duration = std::time::Duration::from_secs(120);
 /// How often a first fill asks for the palette kinds its tiles draw. The ask walks every kind of every tile in: after
 /// each piece that arrived, it ran thousands of times in a fill.
 const PALETTE_ASK: std::time::Duration = std::time::Duration::from_millis(250);
@@ -104,8 +107,12 @@ impl<G: GameApp> Engine<G> {
         let first_fill = !self.cell_streamer.filled;
         self.zone_begin("Cell schedule");
         // What a fill leaves is read by as many readers as the fill had until the view's near field is all in once:
-        // four of them read the Great Stair's last dozen cells at a third of the pace (17 Dec 2026).
-        let readers = if first_fill || !self.cell_streamer.near_settled { cells::fill_readers() } else { cells::READERS };
+        // four of them read the Great Stair's last dozen cells at a third of the pace (17 Dec 2026). At most
+        // KEPT_READERS past the fill's limit, and not at all with SOMNIUM_LOAD_MEMO=0.
+        let kept = somnium_renderer::imported_bc::memo()
+            && !self.cell_streamer.near_settled
+            && self.cell_streamer.fill_started.is_some_and(|started| started.elapsed() < *FIRST_FILL_LIMIT + KEPT_READERS);
+        let readers = if first_fill || kept { cells::fill_readers() } else { cells::READERS };
         self.schedule_cells(&settings, focus, readers);
         self.zone_end();
         if first_fill && !self.cell_streamer.reading.is_empty() {
@@ -250,9 +257,9 @@ impl<G: GameApp> Engine<G> {
         let queued = u32::try_from(self.cell_streamer.queued).unwrap_or(u32::MAX);
         let streamer = &self.cell_streamer;
         let near = focus.filter(|_| !streamer.cells.is_empty()).map(|f| {
-            cells::near_counts(&streamer.cells, [f.x, f.z], radius, |i| {
-                streamer.loaded.contains_key(&i) || streamer.failed.contains_key(&i)
-            })
+            // In as a hold counts it (`CellStreamer::settled`): a near cell whose ground keeps failing is in after
+            // GROUND_TRIES reads, or it would hold the near field (and the fill's readers) open for good.
+            cells::near_counts(&streamer.cells, [f.x, f.z], radius, |i| streamer.settled(i))
         });
         let waiting = match near {
             Some((done, near)) if *CAPTURE_NEAR => (near - done) as usize,
@@ -268,7 +275,9 @@ impl<G: GameApp> Engine<G> {
                         && ((last.0 == last.1) != (done == near) || now.duration_since(at).as_millis() >= 500)
                 }
             };
-            if done == near && !self.cell_streamer.near_settled {
+            // Not before the fill began, nor with no near cell (a first frame before the spawn camera is placed): that
+            // would end the fill's readers before the view is in (the 17 Dec review, readers-5).
+            if done == near && near > 0 && self.cell_streamer.fill_started.is_some() && !self.cell_streamer.near_settled {
                 self.cell_streamer.near_settled = true;
                 // Since the fill began: whether this thread's uploads or the readers held the near field back.
                 if let Some(started) = self.cell_streamer.fill_started {
@@ -307,15 +316,17 @@ impl<G: GameApp> Engine<G> {
         }
     }
 
-    /// This thread's imported uploads since the fill began, in seconds: textures, meshes, and of those the BLAS.
+    /// This thread's imported uploads since the fill began, in seconds: textures, meshes, and of those the BLAS; and the
+    /// chains it read late, for textures let go after their reader left the chain unread (the held/evict race).
     fn main_thread_uploads(&self) -> String {
         let now = self.renderer.as_ref().map(|renderer| renderer.texture_upload_stats).unwrap_or_default();
-        let before = self.cell_streamer.fill_counts.0;
+        let spent = now - self.cell_streamer.fill_counts.0;
         format!(
-            "textures {:.1} meshes {:.1} blas {:.1}",
-            (now.upload_ms - before.upload_ms) / 1000.0,
-            (now.mesh_ms - before.mesh_ms) / 1000.0,
-            (now.blas_ms - before.blas_ms) / 1000.0
+            "textures {:.1} meshes {:.1} blas {:.1} late_chains {}",
+            spent.upload_ms / 1000.0,
+            spent.mesh_ms / 1000.0,
+            spent.blas_ms / 1000.0,
+            spent.late_chains
         )
     }
 

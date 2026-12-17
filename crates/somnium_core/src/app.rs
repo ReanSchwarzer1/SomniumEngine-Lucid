@@ -3068,9 +3068,9 @@ impl<G: GameApp> Engine<G> {
 
         // Imported nodes retain a durable source instead of saving GPU offsets.
         let imported_started = std::time::Instant::now();
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.texture_upload_stats = Default::default();
-        }
+        // The upload stats run on (a streamed fill's lines measure across many restores): this one's are the
+        // difference. Reset here, they left those lines measuring a sliver (the 17 Dec review, readers-2).
+        let uploads_before = self.renderer.as_ref().map(|renderer| renderer.texture_upload_stats).unwrap_or_default();
         let mut imported = std::collections::BTreeMap::<String, Vec<(Entity, u32)>>::new();
         for &entity in entities {
             if let Some(source) = self.world.get::<crate::ImportedMesh>(entity) {
@@ -3219,7 +3219,7 @@ impl<G: GameApp> Engine<G> {
         if let Some(renderer) = self.renderer.as_ref() {
             // One line per load, so a slow open says whether textures were
             // encoded (a level not warmed into the BC7 cache) or not.
-            let stats = renderer.texture_upload_stats;
+            let stats = renderer.texture_upload_stats - uploads_before;
             info!(
                 seconds = format!("{:.1}", imported_started.elapsed().as_secs_f64()),
                 textures_cached = stats.cached,
