@@ -156,6 +156,13 @@ fn sample_weather(world_xz: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(weather_tex, cloud_sampler, uv, 0.0);
 }
 
+/// The share of the layer a heap's column may reach for its cover (`CloudPass::heap`): the column's profile is read
+/// as if the layer were that much thinner, so a small heap is squeezed into the layer's bottom. 1 with no heaps.
+/// (0.18 and a wide ramp: the smallest remnants of a field stood as upright dashes at 0.3.)
+fn heap_squash(coverage: f32) -> f32 {
+    return mix(1.0, mix(0.18, 1.0, smoothstep(0.1, 0.85, coverage)), cp.heap);
+}
+
 /// The slab's density at a world point. `cheap` skips the detail erosion, which is what
 /// makes the long-step search affordable.
 fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
@@ -176,8 +183,7 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
     // column's profile is read as if the layer were thinner where the cloud's cover is thin: a third at its edge.
     var profile_height = height;
     if cp.heap > 0.0 {
-        // (0.18 and a wide ramp: the smallest remnants of a field stood as upright dashes at 0.3.)
-        profile_height = height / mix(1.0, mix(0.18, 1.0, smoothstep(0.1, 0.85, coverage)), cp.heap);
+        profile_height = height / heap_squash(coverage);
     }
 
     // The wind carries the *shape* as well as the weather field, and the two
@@ -1246,16 +1252,21 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
         // Precipitating columns absorb more, which is what makes the base of a
         // rain cloud read as dark rather than merely thick.
         var raining = 1.0;
+        var weather_here = vec4<f32>(0.0);
         if slab > 0.0 {
-            raining = 1.0 + sample_weather(p.xz).b * cp.precipitation * 2.0;
+            weather_here = sample_weather(p.xz);
+            raining = 1.0 + weather_here.b * cp.precipitation * 2.0;
         }
         // A heap's underside sees the ground and the cloud over it, not the sky: its diffused light falls to half at
         // the base (Sunscar, 17 Dec 2026: every judge of w95b and w96 named the heaps' lit, flat undersides). The sun's
-        // own octaves, its silver edges, are left as they are.
+        // own octaves, its silver edges, are left as they are. The height is the heap's own (`heap_squash`), not the
+        // layer's: a small heap stands in the layer's bottom fifth, and by the layer's height it was underside all
+        // through, grey from base to sunlit top (e85 review, 17 Dec: the field's remnant heaps).
         var underside = 1.0;
         if cp.heap > 0.0 && slab > 0.0 {
             let in_layer = clamp((p.y - cp.layer_bottom) / max(cp.layer_thickness, 1.0), 0.0, 1.0);
-            underside = mix(1.0, mix(0.5, 1.0, smoothstep(0.0, 0.4, in_layer)), cp.heap * slab / density);
+            let in_heap = clamp(in_layer / heap_squash(weather_here.r * storm_slab(p.xz)), 0.0, 1.0);
+            underside = mix(1.0, mix(0.5, 1.0, smoothstep(0.0, 0.4, in_heap)), cp.heap * slab / density);
         }
         let extinction = (slab * raining + body.density) * 0.05;
         // Inside a storm body the light is marched at the body's own scale. Where the body is thin (a rain shaft is
@@ -1296,7 +1307,9 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
         if planet_on {
             let planet_here = cloud_light_at(p, r, planet_dir, 0.06) * cp.planet_light.rgb;
             let planet_energy = select(0.0, sun_octaves(optical_depth, cos_planet), planet_night);
-            luminance += planet_here * (planet_energy + CLOUD_DIFFUSE * thick * diffusion * 0.5 / CLOUD_PI);
+            // The planet's diffused light falls under a heap as the sun's does (e85 review, 17 Dec: by a planet-lit
+            // night the heaps' flat, bright undersides came back).
+            luminance += planet_here * (planet_energy + CLOUD_DIFFUSE * thick * diffusion * 0.5 / CLOUD_PI * underside);
         }
         if flashes && storm.counts.y > 0u {
             luminance += storm_flashes(p, density);
