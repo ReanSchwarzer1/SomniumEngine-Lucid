@@ -26,6 +26,7 @@
 //! light or gust field): `look.y` for the gen, the material's `reserved` for shading, and the record's signs.
 
 use crate::instance::GpuInstanceData;
+use crate::terrain::SWARD_WATER_DEPTH_M;
 use crate::material::pool::{
     GpuMaterial, MaterialPool, MATERIAL_FLAG_DOUBLE_SIDED, MATERIAL_FLAG_FOLIAGE, MATERIAL_FLAG_GRASS,
 };
@@ -803,15 +804,12 @@ impl GrassPass {
             let cell = t.desc.cell_size;
             let texel_size = size.x / sw as f32;
             // Nothing grows over a hole (`TerrainData::set_holes`): a texel whose centre is over one is bare, as the
-            // ground cover's `layer_weight` is (blades stood on the Montara stair at sill height, 28 Nov 2026).
-            if t.holes.is_some() {
+            // ground cover's `layer_weight` is (blades stood on the Montara stair at sill height, 28 Nov 2026). Nor
+            // under water deeper than a sward stands in (`TerrainData::set_water`): river-bank grass grew on the beds of
+            // the Celestine's river and harbour and showed through the water (Sunscar, 17 Dec 2026, two blind panels).
+            if t.holes.is_some() || t.water.is_some() {
                 let bare = HabitatTable::habitat_word(map, &[0; 32]);
-                for (i, w) in words.iter_mut().enumerate() {
-                    let (x, z) = (((i % sw) as f32 + 0.5) * texel_size, ((i / sw) as f32 + 0.5) * texel_size);
-                    if t.is_hole_at(x, z) {
-                        *w = bare;
-                    }
-                }
+                leave_bare(&mut words, sw, texel_size, bare, |x, z| t.is_hole_at(x, z), |x, z| t.water_depth_at(x, z));
             }
             let tiles = [(size.x / TILE).floor() as u32, (size.y / TILE).floor() as u32];
             let tile_range = tile_ranges(&heights, nx, &words, sw, cell, texel_size, tiles);
@@ -1016,6 +1014,25 @@ fn tile_candidates(per_cell: u32, d_lod: f32, d: f32) -> u32 {
     (per_cell as f32 * keep).ceil() as u32
 }
 
+/// Make `bare` (the word of no habitat) the habitat word of every texel whose centre is over a hole or under water
+/// deeper than a sward stands in ([`SWARD_WATER_DEPTH_M`]): `sw` texels a row from the least z, `texel_size` metres
+/// each; `hole` and `depth` read the terrain at a terrain-local point.
+fn leave_bare(
+    words: &mut [u32],
+    sw: usize,
+    texel_size: f32,
+    bare: u32,
+    hole: impl Fn(f32, f32) -> bool,
+    depth: impl Fn(f32, f32) -> f32,
+) {
+    for (i, w) in words.iter_mut().enumerate() {
+        let (x, z) = (((i % sw) as f32 + 0.5) * texel_size, ((i / sw) as f32 + 0.5) * texel_size);
+        if hole(x, z) || depth(x, z) > SWARD_WATER_DEPTH_M {
+            *w = bare;
+        }
+    }
+}
+
 /// Per 8 m tile of a terrain: its ground's (lowest, highest) heights, or NaN where no grass can grow (no texel of it
 /// reaches the 0.35 grassland weight presence starts at).
 fn tile_ranges(heights: &[f32], nx: usize, words: &[u32], texels: usize, cell: f32, texel_size: f32, tiles: [u32; 2]) -> Vec<[f32; 2]> {
@@ -1205,5 +1222,18 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuDraw>(), 16);
         // A blade is one pool vertex.
         assert_eq!(std::mem::size_of::<somnium_asset::Vertex>(), 32);
+    }
+
+    #[test]
+    fn the_grass_leaves_bare_what_is_over_a_hole_or_under_water_deeper_than_a_sward() {
+        // 4 x 2 texels of 1 m. The first row: dry, at the sward's limit, just deeper, dry over a hole; the second all
+        // 5.1 m deep.
+        let depth = |x: f32, z: f32| if z > 1.0 { 5.1 } else { [0.0, SWARD_WATER_DEPTH_M, 0.12, 0.0][x as usize] };
+        let mut words = [7u32; 8];
+        leave_bare(&mut words, 4, 1.0, 99, |x, z| x > 3.0 && z < 1.0, depth);
+        assert_eq!(words, [7, 7, 99, 99, 99, 99, 99, 99]);
+        let mut dry = [7u32; 8];
+        leave_bare(&mut dry, 4, 1.0, 99, |_, _| false, |_, _| 0.0);
+        assert_eq!(dry, [7; 8], "no hole and no water: as before");
     }
 }

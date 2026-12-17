@@ -511,6 +511,9 @@ pub struct TerrainData {
     /// The tile's hole mask, one byte per quad (row-major, Z-major), 128 and over a hole; none for most tiles
     /// ([`Self::set_holes`], the sidecar's `{path}.holes.png`).
     pub holes: Option<std::sync::Arc<[u8]>>,
+    /// The water's depth over the tile's ground, one byte per quad (row-major, Z-major) in 2 cm steps, 255 for 5.1 m
+    /// or deeper; none for a dry tile ([`Self::set_water`], the sidecar's `{path}.water.png`).
+    pub water: Option<std::sync::Arc<[u8]>>,
     /// Per chunk: whether it holds a hole quad (it then draws at its finest level from its own lists).
     hole_chunks: Vec<bool>,
     /// A hole chunk's own index lists, by `(chunk, edge_mask)`: its finest level without the hole quads.
@@ -972,6 +975,7 @@ impl TerrainData {
             virtual_texture_frame: 0,
             index_blocks: HashMap::new(),
             holes: None,
+            water: None,
             hole_chunks: Vec::new(),
             hole_blocks: HashMap::new(),
             stale_hole_blocks: Vec::new(),
@@ -2103,6 +2107,25 @@ impl TerrainData {
         quad_hole(holes, qx, qz, self.desc.cell_size, local_x, local_z)
     }
 
+    /// Take a tile's water depths (one byte per quad, [`TerrainSidecar::water`]), or none: a map of the wrong size or
+    /// with no water in it is none. Ground cover and the GPU grass read it ([`Self::water_depth_at`]) and grow nothing
+    /// under water deeper than a kind stands in; nothing else changes (the ground draws and collides as before).
+    pub fn set_water(&mut self, water: Option<Vec<u8>>) {
+        let qx = self.desc.total_vertices_x().saturating_sub(1);
+        let qz = self.desc.total_vertices_z().saturating_sub(1);
+        self.water = water.filter(|w| w.len() == (qx * qz) as usize && w.iter().any(|&v| v > 0)).map(Into::into);
+    }
+
+    /// The water's depth over the ground at the terrain-local point `(x, z)`, metres: 0 where it is dry or the tile
+    /// has no water map.
+    #[must_use]
+    pub fn water_depth_at(&self, local_x: f32, local_z: f32) -> f32 {
+        let Some(water) = self.water.as_deref() else { return 0.0 };
+        let qx = i64::from(self.desc.total_vertices_x().saturating_sub(1));
+        let qz = i64::from(self.desc.total_vertices_z().saturating_sub(1));
+        quad_water(water, qx, qz, self.desc.cell_size, local_x, local_z)
+    }
+
     /// Whether a collider sample at the terrain-local point `(x, z)` takes no collision: only where every quad that
     /// meets it is a hole ([`hole_all_round`]).
     fn collider_hole(&self, local_x: f32, local_z: f32) -> bool {
@@ -2220,6 +2243,7 @@ impl TerrainData {
         self.splatmap.data = sidecar.splat;
         self.painted_foliage = sidecar.foliage;
         self.set_holes(sidecar.holes);
+        self.set_water(sidecar.water);
         self.macro_dirty = true;
         self.horizon_dirty = true;
         for chunk in &mut self.chunks {
@@ -2251,7 +2275,7 @@ impl TerrainData {
         model: glam::Mat4,
         geometry_distance: f32,
     ) -> Result<(), String> {
-        let TerrainSidecar { heights, splat, foliage, dims, baked, strata, holes, .. } = sidecar;
+        let TerrainSidecar { heights, splat, foliage, dims, baked, strata, holes, water, .. } = sidecar;
         let [tx, tz, sw, sh] = dims;
         if dims != self.sidecar_dims()
             || heights.len() != (tx * tz) as usize
@@ -2264,6 +2288,8 @@ impl TerrainData {
         self.painted_foliage = foliage;
         // The tile's holes, or none: a slot that took a tile with holes and then one without must not keep them.
         self.set_holes(holes);
+        // The tile's water, or none: likewise, a slot must not keep the last tile's.
+        self.set_water(water);
         // The tile's strata datum, or none: a slot that took a tile with one and then one without must not keep it.
         self.strata_ready = match (&self.strata_gpu, strata) {
             (Some((texture, _)), Some(grid)) => {
@@ -2413,6 +2439,9 @@ pub struct TerrainSidecar {
     pub strata: Option<Vec<f32>>,
     /// The hole mask beside it (`{path}.holes.png`, one byte per quad), if there is one ([`TerrainData::set_holes`]).
     pub holes: Option<Vec<u8>>,
+    /// The water's depths beside it (`{path}.water.png`, one byte per quad in 2 cm steps), if there is one
+    /// ([`TerrainData::set_water`]).
+    pub water: Option<Vec<u8>>,
 }
 
 impl TerrainSidecar {
@@ -2484,6 +2513,7 @@ pub fn read_sidecar(path: &str, expected: [u32; 4]) -> Result<TerrainSidecar, St
         canopy: read_canopy(path),
         strata: read_strata(path),
         holes: read_holes(path, expected),
+        water: read_water(path, expected),
     })
 }
 
@@ -2494,6 +2524,19 @@ fn read_holes(path: &str, dims: [u32; 4]) -> Option<Vec<u8>> {
     let (qx, qz) = (dims[0].saturating_sub(1), dims[1].saturating_sub(1));
     if image.width() != qx || image.height() != qz {
         tracing::warn!("{path}.holes.png: not {qx} x {qz} (a pixel per quad); the tile has no holes");
+        return None;
+    }
+    Some(image.into_raw())
+}
+
+/// sunscar-groundplants' water map beside a sidecar (`{path}.water.png`: 8-bit, one pixel per quad, row by row from
+/// the least z, the water's depth over the ground in 2 cm steps, 0 dry and 255 for 5.1 m or deeper), if there is one
+/// of the tile's quad size. Read as the holes are: a tile without one, or with one that does not read, is dry.
+fn read_water(path: &str, dims: [u32; 4]) -> Option<Vec<u8>> {
+    let image = image::open(format!("{path}.water.png")).ok()?.to_luma8();
+    let (qx, qz) = (dims[0].saturating_sub(1), dims[1].saturating_sub(1));
+    if image.width() != qx || image.height() != qz {
+        tracing::warn!("{path}.water.png: not {qx} x {qz} (a pixel per quad); the tile is dry");
         return None;
     }
     Some(image.into_raw())
@@ -2521,6 +2564,24 @@ fn lod_distance(camera: glam::Vec3, lo: glam::Vec3, hi: glam::Vec3) -> f32 {
     camera.distance((lo + hi) * 0.5).min(outside + half).max(0.01)
 }
 
+/// The deepest water a sward of grass stands in, metres: ground cover without a limit of its own
+/// (`GroundCoverRules::max_water_depth_m`) and the GPU grass grow nothing under deeper water
+/// ([`TerrainData::set_water`]).
+pub const SWARD_WATER_DEPTH_M: f32 = 0.1;
+/// The water map's steps: a byte is its quad's depth in 2 cm steps, 255 for 5.1 m or deeper.
+const WATER_STEPS_PER_M: f32 = 50.0;
+
+/// The water's depth over the quad under the terrain-local point `(x, z)` in `water` (`qx` x `qz` quads of `cell`
+/// metres, row by row from the least z, [`WATER_STEPS_PER_M`] steps a metre), metres. Outside the grid: dry.
+fn quad_water(water: &[u8], qx: i64, qz: i64, cell: f32, x: f32, z: f32) -> f32 {
+    let (ix, iz) = ((x / cell).floor() as i64, (z / cell).floor() as i64);
+    if (0..qx).contains(&ix) && (0..qz).contains(&iz) {
+        f32::from(water[(iz * qx + ix) as usize]) / WATER_STEPS_PER_M
+    } else {
+        0.0
+    }
+}
+
 /// Whether the quad under the terrain-local point `(x, z)` is a hole in `holes` (`qx` x `qz` quads of `cell` metres,
 /// row by row from the least z, 128 or more a hole). Outside the grid: no.
 fn quad_hole(holes: &[u8], qx: i64, qz: i64, cell: f32, x: f32, z: f32) -> bool {
@@ -2535,6 +2596,43 @@ fn quad_hole(holes: &[u8], qx: i64, qz: i64, cell: f32, x: f32, z: f32) -> bool 
 fn hole_all_round(holes: &[u8], qx: i64, qz: i64, cell: f32, x: f32, z: f32) -> bool {
     let h = cell * 0.5;
     [-h, h].iter().all(|&dx| [-h, h].iter().all(|&dz| quad_hole(holes, qx, qz, cell, x + dx, z + dz)))
+}
+
+#[cfg(test)]
+mod water_tests {
+    use super::{quad_water, read_water, SWARD_WATER_DEPTH_M};
+
+    /// 4 x 3 quads of 2 m, row by row from the least z: dry, the sward's limit (5 steps), just deeper (6), the
+    /// deepest (255); a dry row; then a reed bed's limit (60 steps) and just deeper (61).
+    const WATER: [u8; 12] = [0, 5, 6, 255, 0, 0, 0, 0, 60, 61, 0, 0];
+
+    #[test]
+    fn a_quads_depth_is_read_in_two_centimetre_steps_row_by_row_from_the_least_z() {
+        let at = |x: f32, z: f32| quad_water(&WATER, 4, 3, 2.0, x, z);
+        assert_eq!(at(1.0, 1.0), 0.0, "dry");
+        assert_eq!(at(3.0, 1.0), SWARD_WATER_DEPTH_M, "5 steps: the sward's limit, exactly");
+        assert!(at(5.9, 0.1) > SWARD_WATER_DEPTH_M, "6 steps: deeper");
+        assert!((at(7.0, 1.0) - 5.1).abs() < 1e-6, "255: 5.1 m or deeper");
+        assert_eq!(at(7.0, 3.0), 0.0, "the second row");
+        assert!((at(1.0, 5.0) - 1.2).abs() < 1e-6, "the third row's first quad");
+        assert!((at(3.0, 5.0) - 1.22).abs() < 1e-6);
+        assert_eq!(at(-0.1, 1.0), 0.0, "outside the grid: dry");
+        assert_eq!(at(1.0, 6.0), 0.0, "past the last row: dry");
+    }
+
+    #[test]
+    fn a_water_map_reads_only_at_the_tiles_quad_size_and_none_is_dry() {
+        let dir = std::env::temp_dir().join(format!("somnium_water_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.scene.json.terrain0.bin");
+        let path = file.to_str().unwrap();
+        let dims = [5, 4, 8, 8]; // 4 x 3 quads
+        assert_eq!(read_water(path, dims), None, "no map: dry, quietly");
+        image::GrayImage::from_raw(4, 3, WATER.to_vec()).unwrap().save(format!("{path}.water.png")).unwrap();
+        assert_eq!(read_water(path, dims).as_deref(), Some(&WATER[..]));
+        assert_eq!(read_water(path, [6, 4, 8, 8]), None, "a map of another size: dry");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]
