@@ -1307,3 +1307,32 @@ fn paint_layers_read_the_slot_header_the_pool_writes() {
     let body = &shading[shading.find("fn paint_layer_plane(").unwrap()..shading.find("fn paint_layer_add(").unwrap()];
     assert!(!body.contains("textureSample("), "paint layers must use textureSampleGrad");
 }
+
+/// Under the traced sun the cascades hold the small casters, and two faults of theirs are fixed behind switches
+/// (17 Dec 2026): the depth epsilon was a constant of a box two kilometres deep (0.4 m, so nothing small threw a
+/// shadow), and the shadow was one compare whatever the caster's height. The default frame keeps both.
+#[test]
+fn cascade_shadows_take_a_metric_epsilon_and_the_suns_penumbra_behind_switches() {
+    let shading = composed("shading.wgsl");
+    let start = shading.find("fn sample_shadow_cascade(").expect("the cascade lookup is still there");
+    let end = start + shading[start..].find("fn sample_virtual_shadow(").expect("the sparse lookup still follows it");
+    let lookup = &shading[start..end];
+    // The constant stays the default, and the metric epsilon never exceeds it.
+    assert!(lookup.contains("var compare_depth = ndc.z - 0.0002;"));
+    assert!(lookup.contains("if light.shadow_bias_m > 0.0 {"));
+    assert!(lookup.contains("min(max(light.shadow_bias_m, texel_world) / cascade_depth_metres(cascade), 0.0002)"));
+    // A thin card lit from behind is sampled on its sun side, only with the metric epsilon.
+    assert!(lookup.contains("let flip = light.shadow_bias_m > 0.0 && cascade_receiver_thin && sun_ward < 0.0;"));
+    assert!(shading.contains("cascade_receiver_thin = (material.flags & 1u) != 0u;"));
+    // The penumbra is behind its uniform bit and comes before the PCSS switch, which the traced sun compiles out.
+    let bit = lookup.find("if (cluster_params.shading_mode & 1024u) != 0u {").expect("the penumbra's bit");
+    assert!(bit < lookup.find("if !enable_pcss").expect("the PCSS switch"));
+    let penumbra = &shading[shading.find("fn cascade_penumbra_shadow(").expect("the penumbra")..start];
+    // Its width is the gap in metres times the sun's own angle, and its filter reads an explicit level.
+    assert!(penumbra.contains("let spread = tan(light.sun_angular_radius);"));
+    assert!(penumbra.contains("* cascade_depth_metres(cascade);"));
+    assert!(penumbra.contains("textureSampleCompareLevel("));
+    assert!(!penumbra.contains("textureSampleCompare("));
+    // The shading side's name for the field the renderer writes (`GpuDirectionalLight::_pad0`, offset 12).
+    assert!(shading.contains("shadow_bias_m:   f32,                     // offset  12"));
+}

@@ -2007,6 +2007,88 @@ fn blocker_search(
     return blocker_sum / blocker_count;
 }
 
+/// How many taps look for a caster above a point (the first on the point itself), and how many weigh its shadow
+/// (`cascade_penumbra_shadow`).
+const CASCADE_PENUMBRA_BLOCKER_SAMPLES: i32 = 9;
+const CASCADE_PENUMBRA_FILTER_SAMPLES: i32 = 12;
+/// The tallest gap between a caster and its receiver that the search allows for, in metres.
+const CASCADE_PENUMBRA_MAX_GAP: f32 = 30.0;
+/// The widest search and the widest filter, in shadow texels; and the narrowest filter, which keeps a contact crisp.
+const CASCADE_PENUMBRA_MAX_TEXELS: f32 = 10.0;
+const CASCADE_PENUMBRA_MIN_TEXELS: f32 = 0.5;
+
+/// Whether the surface being shaded is a thin two-sided card (material flag 1): its cascade sample goes to the sun's
+/// side (`sample_shadow_cascade`).
+var<private> cascade_receiver_thin: bool = false;
+
+/// Metres of light-space depth in a cascade's box: `ndc.z` is `dot(row 2, world)`, and for an orthographic box that
+/// row is one over its depth long. Two kilometres and more (`CASTER_DEPTH_EXTENSION` on both sides of the slab).
+fn cascade_depth_metres(cascade: u32) -> f32 {
+    let m = light.view_proj[cascade];
+    return 1.0 / max(length(vec3<f32>(m[0].z, m[1].z, m[2].z)), 1.0e-9);
+}
+
+/// A cascade shadow with the sun's own penumbra (17 Dec 2026; `shading_mode` bit 10, `SOMNIUM_CASCADE_PENUMBRA=1`).
+///
+/// Under the traced sun the cascades hold what its rays leave out: leaf and grass cards, anything under a metre
+/// across, posed bodies. PCSS is off there (its 16 + 24 taps on every pixel were the cost the traced sun took
+/// away), so their shadow was one compare, as sharp from a canopy twelve metres up as from a weed, beside traced
+/// shadows that soften with distance. Blind judges named it: "leaf shadows uniformly hard-edged". The sun is a
+/// disc, and the edge of a shadow is as wide as the gap between caster and receiver times the disc's angle
+/// (`light.sun_angular_radius`, which follows the sun's form): 9 mm for each metre under a whole sun.
+///
+/// PCSS's width was no help: `(receiver - blocker) / blocker` is the similar-triangles ratio of a light at a
+/// finite distance, and on an orthographic cascade two kilometres deep it comes to a fiftieth of a texel for a
+/// canopy twelve metres up, so its filter sat at its one-texel floor whatever the gap. Here the gap is in metres,
+/// and so is the width.
+///
+/// Nine loads find the casters; where there are none the point is lit and nothing more is read.
+fn cascade_penumbra_shadow(
+    atlas_coord: vec2<f32>,
+    cascade: u32,
+    compare_depth: f32,
+    texel_world: f32,
+    rotation: f32,
+) -> f32 {
+    let texel_size = 1.0 / light.shadow_map_size;
+    // Metres of penumbra radius for each metre between caster and receiver.
+    let spread = tan(light.sun_angular_radius);
+    let reach = clamp(CASCADE_PENUMBRA_MAX_GAP * spread / texel_world, 1.5, CASCADE_PENUMBRA_MAX_TEXELS);
+    let quadrant_min = atlas_uv(cascade, vec2<f32>(0.0));
+    let quadrant_max = atlas_uv(cascade, vec2<f32>(1.0));
+
+    var blocker_sum = 0.0;
+    var blockers = 0.0;
+    for (var i = 0; i < CASCADE_PENUMBRA_BLOCKER_SAMPLES; i = i + 1) {
+        // The first tap on the point itself: a twig one texel wide is missed by a ring of eight around it.
+        var offset = vec2<f32>(0.0);
+        if i > 0 {
+            offset = vogel_disk_sample(u32(i - 1), u32(CASCADE_PENUMBRA_BLOCKER_SAMPLES - 1), rotation)
+                * (reach * texel_size);
+        }
+        let at = clamp(atlas_coord + offset, quadrant_min, quadrant_max);
+        let depth = textureLoad(shadow_atlas, vec2<i32>(at * light.shadow_map_size), 0);
+        if depth < compare_depth {
+            blocker_sum += depth;
+            blockers += 1.0;
+        }
+    }
+    if blockers == 0.0 {
+        return 1.0;
+    }
+
+    let gap = (compare_depth - blocker_sum / blockers) * cascade_depth_metres(cascade);
+    let radius = clamp(gap * spread / texel_world, CASCADE_PENUMBRA_MIN_TEXELS, reach) * texel_size;
+    var lit = 0.0;
+    for (var i = 0; i < CASCADE_PENUMBRA_FILTER_SAMPLES; i = i + 1) {
+        let offset = vogel_disk_sample(u32(i), u32(CASCADE_PENUMBRA_FILTER_SAMPLES), rotation) * radius;
+        // An explicit level: the blocker test above is not uniform control flow, and the atlas has one level.
+        lit += textureSampleCompareLevel(
+            shadow_atlas, shadow_sampler, clamp(atlas_coord + offset, quadrant_min, quadrant_max), compare_depth);
+    }
+    return lit / f32(CASCADE_PENUMBRA_FILTER_SAMPLES);
+}
+
 /// Percentage-closer soft shadows for one cascade.
 fn sample_shadow_cascade(
     world_pos: vec3<f32>,
@@ -2055,7 +2137,13 @@ fn sample_shadow_cascade(
     // half the atlas dimension, spanning 2 NDC units.
     let texel_world = 2.0 * world_per_ndc / (light.shadow_map_size * 0.5);
 
-    let n_dot_l = saturate(dot(normal, normalize(light.direction)));
+    // A thin card lit from behind is offset to its sun side (with the epsilon in metres below): its frame faces the
+    // eye, so the offset put the sample behind the card, in the card's own shadow, and the light through a leaf
+    // went out. The old epsilon is deeper than any card, which is the only reason it never showed.
+    let sun_ward = dot(normal, normalize(light.direction));
+    let flip = light.shadow_bias_m > 0.0 && cascade_receiver_thin && sun_ward < 0.0;
+    let offset_normal = select(normal, -normal, flip);
+    let n_dot_l = saturate(select(sun_ward, -sun_ward, flip));
     // Offset along the surface normal, widened at grazing angles where one
     // texel spans more depth. Offsetting in the plane of the surface rather
     // than along depth is what avoids the acne/peter-panning trade entirely.
@@ -2064,7 +2152,7 @@ fn sample_shadow_cascade(
     // too mild for the large texel sizes of outer cascades at grazing angles.
     let grazing = 1.0 - n_dot_l;
     let offset_pos = world_pos
-        + normal * texel_world * max(1.0, 4.0 * grazing * grazing) * SHADOW_NORMAL_OFFSET_TEXELS;
+        + offset_normal * texel_world * max(1.0, 4.0 * grazing * grazing) * SHADOW_NORMAL_OFFSET_TEXELS;
     let light_clip = light.view_proj[cascade] * vec4<f32>(offset_pos, 1.0);
     let ndc = light_clip.xyz / light_clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 1.0 - (ndc.y * 0.5 + 0.5));
@@ -2075,7 +2163,18 @@ fn sample_shadow_cascade(
     // metres and cannot be multiplied directly into an NDC depth bias; doing
     // so made the offset explode at grazing angles. The world-space normal
     // offset above is the dimensionally correct grazing-angle treatment.
-    let compare_depth = ndc.z - 0.0002;
+    // **17 Dec 2026: the epsilon in metres (`light.shadow_bias_m`, `SOMNIUM_CASCADE_BIAS_M`; 0 keeps the constant).**
+    // The constant is an NDC depth, and the cascade's box grew a kilometre on both sides for low-sun terrain casters
+    // (`CASTER_DEPTH_EXTENSION`): 0.0002 of it is 0.4 m in the nearest cascade and 0.9 m in the last. Nothing in a
+    // cascade shadowed a receiver nearer than that along the ray, so at a high sun no stone, weed, grass tuft or
+    // foot threw a shadow at all, and a crown's leaves shadowed nothing within 0.4 m. The contact march used to
+    // hide it; under the traced sun the march is off and the cascades hold exactly the small things. The caster
+    // side's slope-scaled raster bias and the normal offset above are what stop acne; the epsilon left over is
+    // for what they do not see, never less than a texel of this cascade and never more than the old constant.
+    var compare_depth = ndc.z - 0.0002;
+    if light.shadow_bias_m > 0.0 {
+        compare_depth = ndc.z - min(max(light.shadow_bias_m, texel_world) / cascade_depth_metres(cascade), 0.0002);
+    }
 
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || compare_depth > 1.0 {
         return 1.0;
@@ -2084,6 +2183,12 @@ fn sample_shadow_cascade(
     let texel_size = 1.0 / light.shadow_map_size;
     let rotation = interleaved_gradient_noise(pixel, u32(light.shadow_map_size) % 64u)
         * 6.28318530;
+
+    // Bit 10 of shading_mode: the shadow takes the sun's penumbra. A uniform bit, so the frame without it runs the
+    // one compare below and none of this.
+    if (cluster_params.shading_mode & 1024u) != 0u {
+        return cascade_penumbra_shadow(atlas_coord, cascade, compare_depth, texel_world, rotation);
+    }
 
     // Bit 1 of shading_mode: PCSS. Off is a single comparison so shadows still
     // exist without the 16+24 tap filter. `enable_pcss` is the compile-time
@@ -2804,6 +2909,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         geo_normal = -geo_normal;
         shadow_normal = -shadow_normal;
     }
+    cascade_receiver_thin = (material.flags & 1u) != 0u;
 
     // TBN matrix (derived from edge vectors + UV deltas, no vertex tangents)
     let edge0 = p1 - p0;

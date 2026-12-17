@@ -5591,6 +5591,10 @@ impl SomniumRenderer {
         if self.brdf_micro_shadow {
             shading_mode |= 256;
         }
+        // What the cascades still shadow under the traced sun takes the sun's penumbra (`cascade_penumbra_shadow`).
+        if shading_mode & 16 != 0 && cascade_penumbra() {
+            shading_mode |= 1024;
+        }
         shading_mode |= ((self.light_ramp.clamp(0.0, 1.0) * 255.0).round() as u32) << 24;
         crate::cluster::keep_most_seen(&mut self.local_lights, self.camera_pos);
         self.global_pool.cluster_grid.assign_and_upload(
@@ -5751,7 +5755,9 @@ impl SomniumRenderer {
         }
         let gpu_light = GpuDirectionalLight {
             direction: self.light_direction.to_array(),
-            _pad0: 0.0,
+            // The cascades' depth epsilon in metres, under the traced sun only (`shadow_bias_m`, shading.wgsl): there
+            // they hold the small casters whose contact the constant epsilon swallowed. 0 keeps the constant.
+            _pad0: if self.restir_pass.active() && self.raytrace_pass.tlas().is_some() { cascade_bias_m() } else { 0.0 },
             color: self.light_color.to_array(),
             sky_above_air: f32::from(u8::from(self.sky_above_air)),
             view_proj: std::array::from_fn(|i| cascades[i].view_proj.to_cols_array_2d()),
@@ -9374,6 +9380,27 @@ fn tlas_min_radius() -> f32 {
 /// With the traced sun, the cascades skip casters lower than this (`flat_caster`); grass blades stand above it.
 const FLAT_CASTER_M: f32 = 0.12;
 
+/// `SOMNIUM_CASCADE_PENUMBRA=1` (17 Dec 2026): under the traced sun, the shadows the cascades still draw (cut-out
+/// cards, casters under a metre, posed bodies) take the sun's penumbra, as the traced ones beside them do. Off unless
+/// set, until it wins its blind pair.
+fn cascade_penumbra() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_CASCADE_PENUMBRA").as_deref() == Ok("1"));
+    *ON
+}
+
+/// `SOMNIUM_CASCADE_BIAS_M=<metres>` (17 Dec 2026): the cascades' depth epsilon under the traced sun, in metres (0.05
+/// is the value to try). Unset or 0 keeps the constant, 0.0002 of a box two kilometres deep and more: 0.4 m at the
+/// least, within which nothing in a cascade shadows its receiver.
+fn cascade_bias_m() -> f32 {
+    static BIAS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| parse_cascade_bias(std::env::var("SOMNIUM_CASCADE_BIAS_M").ok().as_deref()));
+    *BIAS
+}
+
+fn parse_cascade_bias(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0)
+}
+
 /// Horizontal metres from the eye within which instance batches' copies are traced (`instance_batch.rs`), and how
 /// many at most: near foliage shadows traced lights and shows in reflections; beyond, a copy is raster-only.
 const BATCH_RT_REACH: f32 = 60.0;
@@ -9565,6 +9592,18 @@ fn follow_aerosol(held: f32, asked: f32, last: f32) -> f32 {
         asked
     } else {
         held
+    }
+}
+
+#[cfg(test)]
+mod cascade_bias_tests {
+    #[test]
+    fn the_cascade_bias_is_metres_or_the_old_constant() {
+        assert_eq!(super::parse_cascade_bias(None), 0.0);
+        assert_eq!(super::parse_cascade_bias(Some(" 0.05 ")), 0.05);
+        for bad in ["", "x", "-1", "0", "nan", "inf"] {
+            assert_eq!(super::parse_cascade_bias(Some(bad)), 0.0, "{bad}");
+        }
     }
 }
 
