@@ -54,6 +54,12 @@ pub struct PrecipitationSettings {
     /// shared among three nested boxes (`extent`, three and nine times it), so the rain has depth: each drawn drop in
     /// a far box stands for the ones left out (sunscar-particles, 26 Nov).
     pub density: f32,
+    /// The most physical drops one drawn drop in a far box stands for, 1 to 64 (64, as before). Past it the far rain
+    /// thins. A far drawn drop is a streak at the thinnest a pixel allows, carrying its whole share: at 64 times a game's
+    /// opacity of 2.5 the two far boxes drew tens of thousands of bright, even lines over a rain picture (sunscar-weather's
+    /// w98a panel, 17 Dec 2026: 'straight white rain lines painted over the whole frame'). Rain past a few metres is a
+    /// veil, not lines, and a game's fog can carry what a lower cap leaves out.
+    pub far_fold: f32,
     /// Splashes where the rain meets open ground and roofs, 0..1 (rain only).
     pub splash: f32,
     /// 1 when the eye is under a roof: what the picture cannot show above a drop or a splash is taken as covered.
@@ -74,6 +80,7 @@ impl Default for PrecipitationSettings {
             tint: Vec3::ONE,
             opacity: 1.0,
             density: 0.0,
+            far_fold: 64.0,
             splash: 0.0,
             sheltered: 0.0,
         }
@@ -389,20 +396,7 @@ impl PrecipitationPass {
             return;
         };
         let count = s.count.min(MAX_DROPS);
-        // The three boxes: half the drops near, the rest in two hollow boxes three and nine times as large. Each drawn
-        // drop stands for the share of the physical ones its box holds (at most 64, past that the far rain thins).
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let (layers, folds) = if s.density > 0.0 {
-            let n0 = (count as f32 * 0.5).floor();
-            let n1 = (count as f32 * 0.3).floor();
-            let n2 = count as f32 - n0 - n1;
-            let e = s.extent.max(Vec3::splat(0.5));
-            let v0 = 8.0 * e.x * e.y * e.z;
-            let fold = |wanted: f32, n: f32| (wanted / n.max(1.0)).clamp(1.0, 64.0) * s.opacity.max(0.0);
-            ([n0, n1, n2], [fold(s.density * v0, n0), fold(s.density * v0 * 26.0, n1), fold(s.density * v0 * 26.0 * 27.0, n2)])
-        } else {
-            ([count as f32, 0.0, 0.0], [s.opacity.max(0.0); 3])
-        };
+        let (layers, folds) = box_folds(&s, count);
         // Splashes a square metre a second: what lands, as the drops fall (Marshall and Palmer's count by their speed).
         let flux = if s.density > 0.0 { s.density * (-s.velocity.y).max(0.5) } else { 400.0 };
         let ahead = Vec3::new(look.x, 0.0, look.z).normalize_or_zero();
@@ -574,9 +568,50 @@ fn halve(level: &[u8], side: u32) -> Vec<u8> {
     out
 }
 
+/// The three boxes' drawn drops, and what each drawn drop stands for (the opacity in): half the drops near, the rest
+/// in two hollow boxes three and nine times as large. Each drawn drop stands for the share of the physical ones its box
+/// holds, at most 64 near and `far_fold` far; past that the far rain thins. Without a density one box draws them all.
+#[allow(clippy::cast_precision_loss)]
+fn box_folds(s: &PrecipitationSettings, count: u32) -> ([f32; 3], [f32; 3]) {
+    if s.density > 0.0 {
+        let n0 = (count as f32 * 0.5).floor();
+        let n1 = (count as f32 * 0.3).floor();
+        let n2 = count as f32 - n0 - n1;
+        let e = s.extent.max(Vec3::splat(0.5));
+        let v0 = 8.0 * e.x * e.y * e.z;
+        let fold = |wanted: f32, n: f32, most: f32| (wanted / n.max(1.0)).clamp(1.0, most) * s.opacity.max(0.0);
+        let far = s.far_fold.clamp(1.0, 64.0);
+        ([n0, n1, n2], [fold(s.density * v0, n0, 64.0), fold(s.density * v0 * 26.0, n1, far), fold(s.density * v0 * 26.0 * 27.0, n2, far)])
+    } else {
+        ([count as f32, 0.0, 0.0], [s.opacity.max(0.0); 3])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_far_drawn_drop_stands_for_at_most_far_fold() {
+        // Sunscar's rain state as its weather asks it (0.65: about 427 drops of a millimetre and more a cubic metre).
+        let rain = PrecipitationSettings {
+            count: MAX_DROPS,
+            density: 427.0,
+            extent: Vec3::new(4.0, 3.5, 4.0),
+            opacity: 2.5,
+            ..PrecipitationSettings::default()
+        };
+        assert!((rain.far_fold - 64.0).abs() < f32::EPSILON, "the default is the old cap");
+        let (layers, folds) = box_folds(&rain, rain.count);
+        assert_eq!(layers, [100_000.0, 60_000.0, 40_000.0]);
+        assert!((folds[1] - 160.0).abs() < 1e-3 && (folds[2] - 160.0).abs() < 1e-3, "{folds:?}");
+        let (_, capped) = box_folds(&PrecipitationSettings { far_fold: 8.0, ..rain }, rain.count);
+        assert!((capped[0] - folds[0]).abs() < 1e-6, "the near box keeps its fold");
+        assert!((capped[1] - 20.0).abs() < 1e-3 && (capped[2] - 20.0).abs() < 1e-3, "{capped:?}");
+        // Without a density one box draws every drop at the opacity.
+        let (one, plain) = box_folds(&PrecipitationSettings { count: 500, opacity: 2.0, ..PrecipitationSettings::default() }, 500);
+        assert_eq!((one, plain), ([500.0, 0.0, 0.0], [2.0; 3]));
+    }
 
     #[test]
     fn a_mip_is_the_mean_of_four() {
