@@ -1,6 +1,7 @@
-# editor-ux/dec17b: what it holds, and known bugs
+# editor-ux/dec17b: what it holds
 
-Pushed on 17 Dec 2026 by editor-ux2 for a later Edit build. It is not in Play or Edit: e85 has e84's editor code.
+Pushed on 17 Dec 2026 by editor-ux2 for the next Edit build, through sunscar-engine. It is not in Play or Edit yet:
+e85 has e84's editor code.
 
 The branch sits on `editor-ux/dec17` (3576123, which is in e84):
 
@@ -14,16 +15,41 @@ The branch sits on `editor-ux/dec17` (3576123, which is in e84):
   - a model from outside Content gets its own folder in Imported;
   - the reuse check looks past a gap in the numbered copies.
 - 89716b8: a greyed row's label greys too, and the restored camera speed is no longer overwritten at start.
+- b8f174d: this note (then with the two known bugs below, open).
+- 446684f: a scene a game asks for during editor Play neither saves nor restores the editor's camera. Its bookmarks still come along for after Play (known bug 1).
+- cac082c: Alt+drag on the handle of a part of a selected model is refused, with a toast saying to click the model and then Alt+drag (known bug 2).
+- fb47463: the glow keeps its children map until the hierarchy changes. Before, every hover over a model of more than 16 parts rebuilt it from every entity in the world, a hitch each time the pointer reached another big model.
 
-At 89716b8 the lib tests pass: somnium_core 653, somnium_ui 898, somnium_asset 87. The gym run at 14:54 used the build of 8e3d2f2 and showed the session restore, the Alt+drag copy and the tooltips. The rest has tests only and has not been seen in the gym.
+## Tests
+
+At fb47463 the lib tests pass: somnium_core 655, somnium_ui 898. somnium_asset passed 87 at 89716b8; no later commit touches it.
+
+## Seen in the editor
+
+- The gym run at 14:54 (build of 8e3d2f2): the session restore, the Alt+drag copy and the tooltips.
+- The gym run at 19:48 (build dec17e = fb47463, sha256 a3fd4b5e): all as built. Proofs in
+  `D:/Dev/scratch/editor-ux/proofs/dec17e_gym/`.
+  - The kept speed: 0.8 in all three session entries, and still 0.8 after the quit.
+  - The Edit menu greys the labels with nothing selected. Select All and Find Floating Objects stay lit.
+  - A 20-part model lights all 20 parts, both when the model is selected and when a part of it is primary.
+  - Alt+drag with a part as primary (part plus one more selected) is refused: the toast names the model's handle, no
+    copy is made (41 objects before and after), and the script's drag takes no handle.
+  - Delete, undo, undo the import, redo the import, redo the delete: gone, back by the same persistent id
+    (`...0003`), gone again (20 objects).
+  - Two outside models both named `scene` go to `Imported/scene` and `Imported/scene_1`, each with its own
+    `.source`.
+  - Seen, not from this branch (code of 5 Nov): a material imported seconds before reads "not in the content folder"
+    on the hover card and "Missing asset" in Details. The ids are right (each recomputed from its path); the
+    published asset list had not yet taken the new file. Not checked: whether it clears at the next publish.
+
+Not seen: known bug 1's fix. It needs a game that asks for a scene during Play, and the gym's game does not. It has
+its unit test only (`a_scene_a_game_asks_for_in_play_moves_no_camera_but_keeps_its_bookmarks`).
 
 ## Known bugs
 
-These come from the lead's adversarial review of 17 Dec, 15:15 (`review_e84/E85_FINDINGS.md`, group editor-dec17b). They are not fixed. Fix them before this branch goes into Edit.
+None open. The lead's adversarial review of 17 Dec, 15:15 (`review_e84/E85_FINDINGS.md`, group editor-dec17b) had four:
 
-1. **A game's scene request during editor Play.** The engine handles the request with StopSimulation, then the load, then PlaySimulation (app.rs about 5420-5442). For that moment, `editor_session_allowed()` is true. The load's `reset_editing` then saves the Play camera's pose over the old scene's editor pose: the renderer still holds the player's view. `restore_editor_session` then puts the new scene's editor pose in as a pose request. Play takes that request, so the player's camera jumps, and "Back where you left off" shows in Play. The fix is to skip both the save and the restore while a Play session is active or resuming.
-2. **The Alt+drag copy jumps when the primary is a part under a selected model root.** The drag state comes from the part: start_transform, parent_world and its inverse, gizmo_pos, start_world_rotation and part_handle. `EntityClipboard::copy` keeps only the root, so `drag.entity_index` becomes the copied root, and the part's transform is written onto it. There are two possible fixes:
-   - when the primary has a selected ancestor, build the drag state again from the copy of that ancestor;
-   - or refuse the Alt copy with a toast.
-
-The review's #0, the saved camera speed overwritten on every editor start, is fixed in 89716b8 but has not been seen in the gym. Its #3, Ctrl+S during an Alt drag, was refuted.
+- #0, the saved camera speed overwritten on every editor start: fixed in 89716b8.
+- #1, a game's scene request during editor Play: fixed in 446684f. Before the fix, the load's `reset_editing` saved the Play camera's pose over the old scene's editor pose, and the new scene's editor pose went in as a pose request, so the player's camera jumped.
+- #2, the Alt+drag copy jumping when the primary is a part under a selected model: fixed in cac082c (refused with a toast).
+- #3, Ctrl+S during an Alt drag: refuted.
