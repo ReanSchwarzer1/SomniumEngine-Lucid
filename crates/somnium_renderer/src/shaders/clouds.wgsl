@@ -226,8 +226,9 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
         let detail_fbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
         let modifier = mix(detail_fbm, 1.0 - detail_fbm, clamp(profile_height * 5.0, 0.0, 1.0));
         sheet = clamp(cloud_remap(sheet, modifier * cp.detail_strength * 0.35, 1.0, 0.0, 1.0), 0.0, 1.0);
-        // A heap's billows push its surface in (never out: the cheap density must hold all the cloud there is).
-        inside -= modifier * cp.detail_strength * DOME_BILLOW;
+        // A heap's billows push its surface in (never out: the cheap density must hold all the cloud there is), as far
+        // as the sheet's erosion reaches into its margin, so a state keeps the amount of cloud it was set for.
+        inside -= modifier * cp.detail_strength * 0.35 / coverage;
     }
     // A heap is full a short way inside its surface: a cumulus edge is crisp, not a haze, and softest at its base,
     // where it is evaporating. The cheap density (the light march, the ground's shadow, the search) keeps the old ramp's
@@ -237,8 +238,6 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
     return mix(sheet, heaped, cp.heap) * cp.density;
 }
 
-/// How far, in the heap's margin, the detail noise's billows cut into its surface (at `detail_strength` 1).
-const DOME_BILLOW: f32 = 0.4;
 /// The margin over which a heap goes from clear at its surface to full: over its dome, and at its base.
 const DOME_EDGE: f32 = 0.18;
 const DOME_EDGE_BASE: f32 = 0.35;
