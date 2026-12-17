@@ -3130,9 +3130,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let foliage_roughness_floor = mix(0.6, 0.35, foliage_ndv);
         surface.roughness = max(surface.roughness, foliage_roughness_floor);
     }
-    // A leaf card is any two-sided cut-out (as `thin_leaf` below; the foliage flag marks a sidecar mask only).
-    // Debug view 48 keeps the plain Fresnel on it, to compare in one exe.
-    brdf_leaf_card = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0 && dbg != 48.0;
+    // A leaf card is any two-sided cut-out, or a one-sided one that passes light (an impostor crown's cards, which
+    // must stay one-sided: each is two coincident quads back to back), as `thin_leaf` below; the foliage flag marks a
+    // sidecar mask only. Debug view 48 keeps the plain Fresnel on it, to compare in one exe.
+    brdf_leaf_card = ((material.flags & 1u) != 0u || material.transmission > 0.0) && material.alpha_cutoff > 0.0
+        && dbg != 48.0;
 
     // ── Terrain (Phase 25A-2) ────────────────────────────────────────────────
     //
@@ -3856,7 +3858,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // A thin leaf takes the sky's share as traced: in a crown GTAO is dark with the very leaves the rays met, and
         // held under it the crowns went black. A leaf here is any two-sided cut-out. The foliage flag will not do:
         // it marks a sidecar mask, and a grown tree's leaves are cut out by their glTF's own alpha mode.
-        let thin_leaf = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0;
+        // A one-sided cut-out that passes light is a leaf too: an impostor crown past 200 m was AO-darkened and
+        // passed no light, so against a low sun the far woods went near black (Sunscar, 17 Dec 2026).
+        let thin_leaf = ((material.flags & 1u) != 0u || material.transmission > 0.0) && material.alpha_cutoff > 0.0;
         let gi_texel = gi_upsample(in.clip_pos.xy, length(hit_point - view.camera_pos),
             select(screen_occlusion, 1.0, thin_leaf), select(0.0, material.transmission, thin_leaf));
         var ambient = evaluate_ibl(surface, gi_texel);
