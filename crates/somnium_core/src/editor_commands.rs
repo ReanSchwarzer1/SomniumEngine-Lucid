@@ -1265,9 +1265,10 @@ impl CreateModelCmd {
 
 impl EditorCommand for CreateModelCmd {
     fn execute(&mut self, world: &mut World, selected: &mut Option<Entity>) {
-        let mut root = self.root.clone();
-        root.children = Some(Children::empty());
-        let root = root.respawn(world);
+        let root = self.root.clone().respawn(world);
+        // `respawn` keeps a snapshot's Children on only a few kinds of entity, so the root is given its own here, as
+        // the clipboard's paste does. Without it the parts point at the root, but the root does not list them.
+        let _ = world.insert_component(root, Children::empty());
         self.spawned = vec![root.index()];
         for part in &self.parts {
             let mut part = part.clone();
@@ -2445,6 +2446,47 @@ mod landscape_tests {
         );
         assert!(undo.redo(&mut world, &mut selected));
         assert_eq!(world.entities().count(), before + 4);
+    }
+
+    /// A model of several parts dropped from the Content Drawer is one object: a root with the parts under it, selected,
+    /// gone in one undo, back in one redo with its parts under it again.
+    #[test]
+    fn a_dropped_model_is_one_object_and_one_undo_step() {
+        let mut world = World::new();
+        let mut selected = None;
+        let mut undo = UndoStack::new(8);
+        let before = world.entities().count();
+        let snapshot = |name: &str, at: glam::Vec3| EntitySnapshot {
+            name: Some(Name::new(name)),
+            transform: Some(Transform { translation: at, ..Transform::default() }),
+            ..EntitySnapshot::default()
+        };
+        let parts = (0..3).map(|i| snapshot(&format!("part{i}"), glam::Vec3::new(i as f32, 0.5, 0.0))).collect();
+        undo.push(
+            Box::new(CreateModelCmd::new(snapshot("Barrel", glam::Vec3::new(10.0, 2.0, -4.0)), parts)),
+            &mut world,
+            &mut selected,
+        );
+        let one_object = |world: &World, selected: Option<Entity>| {
+            let root = selected.expect("the dropped model is selected");
+            assert_eq!(world.get::<Name>(root).map(|n| n.as_str().to_owned()).as_deref(), Some("Barrel"));
+            let children = world.get::<Children>(root).expect("the root holds its parts");
+            assert_eq!(children.as_slice().len(), 3);
+            for part in children.as_slice() {
+                assert_eq!(world.get::<Parent>(*part).map(|p| p.entity), Some(root), "each part is under the root");
+            }
+        };
+        assert_eq!(world.entities().count(), before + 4);
+        one_object(&world, selected);
+        assert_eq!(undo.next_undo_name(), Some("Import Model"));
+
+        assert!(undo.undo(&mut world, &mut selected));
+        assert_eq!(world.entities().count(), before, "one undo takes the root and every part");
+        assert!(selected.is_none());
+
+        assert!(undo.redo(&mut world, &mut selected));
+        assert_eq!(world.entities().count(), before + 4);
+        one_object(&world, selected);
     }
 
     /// An empty group is a no-op, so a drop that resolved to nothing cannot
