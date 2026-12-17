@@ -77,6 +77,20 @@ fn env_strength(name: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
+/// The far-detail rail from `SOMNIUM_TERRAIN_FAR_DETAIL`'s value (`terrain_far_detail_band` in WGSL, carried in
+/// `GpuTerrainMaterial::strata[3]`): unset, 0 or unparseable is off and the shader skips its reads; up to 1 scales the
+/// first band (the strongest layer read again at 0.27 of its tiling, in over 40-160 m); 1 to 2 brings in the second
+/// (0.073 of the tiling, 350-900 m).
+fn far_detail_rail(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 2.0))
+}
+
+/// [`far_detail_rail`] of the environment, read once: `gpu_material` runs per terrain per frame.
+fn far_detail() -> f32 {
+    static RAIL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *RAIL.get_or_init(|| far_detail_rail(std::env::var("SOMNIUM_TERRAIN_FAR_DETAIL").ok().as_deref()))
+}
+
 impl Default for TerrainDescriptor {
     fn default() -> Self {
         Self {
@@ -1515,7 +1529,12 @@ impl TerrainData {
                 (self.wall_mask() & 0xFFFF) as f32,
                 (self.wall_mask() >> 16) as f32,
             ],
-            strata: [-1.0, 0.0, if self.strata_ready && !self.strata_beds.is_empty() { 1.0 } else { 0.0 }, 0.0],
+            strata: [
+                -1.0,
+                0.0,
+                if self.strata_ready && !self.strata_beds.is_empty() { 1.0 } else { 0.0 },
+                far_detail(),
+            ],
         }
     }
 
@@ -2650,6 +2669,18 @@ mod hole_collider_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Off is the default and the answer to anything that is not a number: the old path must be what a launch
+    /// without the switch draws.
+    #[test]
+    fn the_far_detail_rail_is_off_unless_asked_and_stops_at_two() {
+        for off in [None, Some("0"), Some(""), Some("on"), Some("-1"), Some("NaN"), Some("inf")] {
+            assert_eq!(far_detail_rail(off), 0.0, "{off:?}");
+        }
+        assert_eq!(far_detail_rail(Some(" 1 ")), 1.0);
+        assert_eq!(far_detail_rail(Some("1.5")), 1.5);
+        assert_eq!(far_detail_rail(Some("9")), 2.0);
+    }
 
     /// The Vela Canyon's rim chunk (heights 425..828 m, 128 m wide) from an eye on its edge at 829 m, and a level
     /// chunk from 200 m off.

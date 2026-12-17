@@ -3229,6 +3229,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
 
+        // The far detail's normal (`terrain_far_detail_band`) rides on whichever normal won above: past
+        // `relief_takeover` that is the relief normal, which knows nothing under a metre. Skipped whole with the
+        // rail off, so the old path's normal is not even renormalised.
+        if terrain_materials[tm_idx].strata.w > 0.0 {
+            surface.normal = resolve_surfgrad(surface.normal, terrain.far_grad);
+        }
+
         // ── Baked terrain visibility (Phases TSUSHIMA-B, TSUSHIMA-C) ────────
         //
         // Applied here rather than inside either material function, because
