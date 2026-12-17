@@ -682,7 +682,7 @@ fn specular_aa_runs_after_every_normal_and_roughness_writer() {
         "surface.normal = terrain.normal;",
         "widen_roughness_toksvig(surface.roughness, relief.w)",
         "apply_decals(&surface, hit_point, decal_froxel);",
-        "apply_wetness(&surface, material.porosity);",
+        "apply_wetness(&surface, material.porosity * (1.0 - ground_blend_w));",
     ] {
         let at = source
             .find(writer)
@@ -700,7 +700,7 @@ fn specular_aa_runs_after_every_normal_and_roughness_writer() {
         .find("surface.f0       = mix(vec3<f32>(0.04)")
         .expect("f0 derivation is still there");
     let wetness = source
-        .find("apply_wetness(&surface, material.porosity);")
+        .find("apply_wetness(&surface, material.porosity * (1.0 - ground_blend_w));")
         .expect("mesh wetness is still there");
     let shading = source
         .find("let view_pos   = view.view * vec4<f32>(hit_point, 1.0);")
@@ -767,7 +767,7 @@ fn sun_transmission_uses_sun_visibility() {
         .find("// Transmitted sunlight")
         .expect("the transmitted sunlight block is still there");
     let end = source[start..]
-        .find("let gi_texel")
+        .find("var gi_texel")
         .map(|offset| start + offset)
         .expect("GI setup still follows transmitted sunlight");
     let compact: String = source[start..end]
@@ -1170,6 +1170,39 @@ fn one_parallax_march_serves_both_frames() {
     }
 }
 
+/// The march reads the relief that is drawn (17 Dec 2026).
+///
+/// The first terrain parallax lost a blind panel twelve votes to none: it marched the plain scan at mip 0 under a
+/// hex-tiled layer, twenty depths along the ground at a grazing angle. Each of the three is a line that a tidy-up
+/// could take back out without any shader failing to compile.
+#[test]
+fn the_parallax_march_reads_the_relief_that_is_drawn() {
+    let source = composed("shading.wgsl");
+    let body = |name: &str| {
+        let start = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name} is gone"));
+        let end = source[start..].find("\n}").unwrap() + start;
+        &source[start..end]
+    };
+    let height = body("terrain_parallax_height");
+    assert!(
+        height.contains("hex_grid(uv)") && height.contains("hex_weights(g.w") && height.matches("hex_tap(").count() == 3,
+        "a hex-tiled layer is marched through the plain scan again: another place's relief"
+    );
+    assert!(!height.contains(", 0.0).a"), "the height is read at mip 0 again, whatever the pixel covers");
+    for march in ["terrain_parallax_offset", "terrain_projected_offset"] {
+        assert!(
+            body(march).contains("max(abs(") && body(march).contains("TERRAIN_POM_MIN_STEEPNESS"),
+            "{march} has no limit on its travel at a grazing angle"
+        );
+    }
+    let ground = body("evaluate_terrain_material");
+    assert!(
+        ground.contains("let march_hex = hex && dominant == selected[0];")
+            && ground.matches("lod, march_hex,").count() == 2,
+        "the view march and the relief's shadow no longer read the same height as the layer's own taps"
+    );
+}
+
 #[test]
 fn the_taa_dynamic_coverage_module_validates() {
     check("taa.wgsl", &composed("taa.wgsl"));
@@ -1273,4 +1306,63 @@ fn paint_layers_read_the_slot_header_the_pool_writes() {
     // read may sit inside the per-channel branches.
     let body = &shading[shading.find("fn paint_layer_plane(").unwrap()..shading.find("fn paint_layer_add(").unwrap()];
     assert!(!body.contains("textureSample("), "paint layers must use textureSampleGrad");
+}
+
+/// Under the traced sun the cascades hold the small casters, and two faults of theirs are fixed behind switches
+/// (17 Dec 2026): the depth epsilon was a constant of a box two kilometres deep (0.4 m, so nothing small threw a
+/// shadow), and the shadow was one compare whatever the caster's height. The default frame keeps both.
+#[test]
+fn cascade_shadows_take_a_metric_epsilon_and_the_suns_penumbra_behind_switches() {
+    let shading = composed("shading.wgsl");
+    let start = shading.find("fn sample_shadow_cascade(").expect("the cascade lookup is still there");
+    let end = start + shading[start..].find("fn sample_virtual_shadow(").expect("the sparse lookup still follows it");
+    let lookup = &shading[start..end];
+    // The constant stays the default, and the metric epsilon never exceeds it.
+    assert!(lookup.contains("var compare_depth = ndc.z - 0.0002;"));
+    assert!(lookup.contains("if light.shadow_bias_m > 0.0 {"));
+    assert!(lookup.contains("min(max(light.shadow_bias_m, texel_world) / cascade_depth_metres(cascade), 0.0002)"));
+    // A thin card lit from behind is sampled on its sun side, only with the metric epsilon.
+    assert!(lookup.contains("let flip = light.shadow_bias_m > 0.0 && cascade_receiver_thin && sun_ward < 0.0;"));
+    assert!(shading.contains("cascade_receiver_thin = (material.flags & 1u) != 0u;"));
+    // The penumbra is behind its uniform bit and comes before the PCSS switch, which the traced sun compiles out.
+    let bit = lookup.find("if (cluster_params.shading_mode & 1024u) != 0u {").expect("the penumbra's bit");
+    assert!(bit < lookup.find("if !enable_pcss").expect("the PCSS switch"));
+    let penumbra = &shading[shading.find("fn cascade_penumbra_shadow(").expect("the penumbra")..start];
+    // Its width is the gap in metres times the sun's own angle, and its filter reads an explicit level.
+    assert!(penumbra.contains("let spread = tan(light.sun_angular_radius);"));
+    assert!(penumbra.contains("* cascade_depth_metres(cascade);"));
+    assert!(penumbra.contains("textureSampleCompareLevel("));
+    assert!(!penumbra.contains("textureSampleCompare("));
+    // The shading side's name for the field the renderer writes (`GpuDirectionalLight::_pad0`, offset 12).
+    assert!(shading.contains("shadow_bias_m:   f32,                     // offset  12"));
+}
+
+/// `SOMNIUM_VERTEX_TANGENTS=1` (`shading_mode` bit 2048): a normal map's frame comes from the three corners' own
+/// tangents (geometry.rs `vertex_tangents`, one word a vertex beside the pool), interpolated like the normal, where
+/// the triangle's own edge frame turned at every edge and a grazing sun drew the triangles on rock. The triangle's
+/// frame stays for a corner without a tangent, a vertex past the buffer, grass, and far ground, whose own frame
+/// still comes after.
+#[test]
+fn a_normal_map_takes_its_frame_from_the_corners_tangents_behind_a_switch() {
+    let shading = include_str!("../src/shaders/shading.wgsl");
+    assert!(shading.contains("@group(1) @binding(37) var<storage, read> vertex_tangents: array<u32>;"));
+    assert!(shading.contains("if (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {"));
+    let at = shading.find("if (cluster_params.shading_mode & 2048u) != 0u").unwrap();
+    let block = &shading[at..at + shading[at..].find("// Handedness, from the sign of the UV determinant.").unwrap()];
+    for line in [
+        "let held = arrayLength(&vertex_tangents);",
+        "if all(corner < vec3<u32>(held)) {",
+        "if (word0 & word1 & word2 & 0x80000000u) != 0u {",
+        "let in_world = (instance.model * vec4<f32>(own_space, 0.0)).xyz;",
+        "let on_surface = in_world - dot(in_world, geo_normal) * geo_normal;",
+    ] {
+        assert!(block.contains(line), "{line}");
+    }
+    // After the triangle's own frame and its arbitrary stand-in, before far ground's frame and the handedness.
+    assert!(shading.find("tangent = normalize(cross(up, geo_normal));").unwrap() < at);
+    assert!(at < shading.find("let far_x = vec3<f32>(1.0, 0.0, 0.0) - geo_normal.x * geo_normal;").unwrap());
+    assert!(at < shading.find("let handedness = select(-1.0, 1.0, tbn_det >= 0.0);").unwrap());
+    // The decode is the pool's packing: 15 bits an axis, folded back below the equator.
+    assert!(shading.contains("let e = vec2<f32>(f32(word & 0x7fffu), f32((word >> 15u) & 0x7fffu)) / 32767.0 * 2.0 - 1.0;"));
+    assert!(shading.contains("let fold = max(-z, 0.0);"));
 }

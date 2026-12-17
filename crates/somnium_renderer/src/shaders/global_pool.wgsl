@@ -77,7 +77,8 @@ struct Material {
     wind_flutter: f32,
     // Light under the surface, 0..1 (`pool.rs` `subsurface`): skin; see `shading.wgsl` `skin_scatter`.
     subsurface: f32,
-    _reserved: f32,
+    /// Metres within which the mesh blends into the ground (ground_blend.wgsl); 0 the scene's, negative never.
+    ground_blend: f32,
 }
 
 // Phase 11D: view matrix added at offset 128 (Option A — buffer expanded to 208 bytes).
@@ -112,7 +113,7 @@ struct View {
 // GpuDirectionalLight (336 bytes) — matches shadow/mod.rs::GpuDirectionalLight.
 struct DirectionalLight {
     direction:       vec3<f32>,               // offset   0
-    _pad0:           f32,                     // offset  12
+    shadow_bias_m:   f32,                     // offset  12  cascade depth epsilon in metres; 0: the constant
     color:           vec3<f32>,               // offset  16  pre-multiplied by intensity
     sky_above_air:   f32,                     // offset  28  1: the sky is lit above the air (stars by the air)
     view_proj:       array<mat4x4<f32>, 4>,   // offset  32  (256 bytes)
