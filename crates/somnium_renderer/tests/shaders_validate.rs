@@ -1394,3 +1394,25 @@ fn far_ground_wears_the_tiles_far_detail_behind_a_switch_and_both_fade_on_steep_
     assert!(terrain.contains("* min(tm.strata.w, 1.0) * far_level);"));
     assert!(terrain.contains("* min(tm.strata.w - 1.0, 1.0)") && terrain.contains("                    * far_level);"));
 }
+
+/// wgpu counts a stage's uniform buffers, storage buffers and acceleration structures together, and refuses a pipeline
+/// layout past what the device was asked for (28 unless asked). The vertex tangents made the shading pass's 29th and
+/// the engine stopped at start with every test green (18 Dec 2026): the fullest shading variant stays under the ask.
+#[test]
+fn the_shading_pass_binds_no_more_buffers_a_stage_than_the_device_is_asked_for() {
+    let flags = somnium_renderer::shaders::define::DREAMS_STF.with(somnium_renderer::shaders::define::LOCAL_SHADOWS);
+    let source = Shaders::new().source("shading.wgsl", flags).unwrap();
+    let module = naga::front::wgsl::parse_str(&source).expect("shading parses");
+    let bound = module
+        .global_variables
+        .iter()
+        .filter(|(_, var)| var.binding.is_some())
+        .filter(|(_, var)| {
+            matches!(var.space, naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. })
+                || matches!(module.types[var.ty].inner, naga::TypeInner::AccelerationStructure { .. })
+        })
+        .count() as u32;
+    // What the shader declares (31 by its text on 18 Dec); wgpu counted the 29 the layout shows the fragment stage.
+    println!("shading declares {bound} buffers and acceleration structures");
+    assert!(bound <= somnium_renderer::context::STAGE_BUFFERS_ASKED, "{bound}");
+}

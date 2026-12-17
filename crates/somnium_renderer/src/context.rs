@@ -27,6 +27,10 @@ pub fn set_gpu_errors_fatal(fatal: bool) {
     GPU_ERRORS_FATAL.store(fatal, Ordering::Relaxed);
 }
 
+/// The buffers and acceleration structures one shader stage may bind, as asked of the adapter. wgpu's default is 28;
+/// the shading pass binds 29 with the vertex tangents (`tests/shaders_validate.rs` holds it under this).
+pub const STAGE_BUFFERS_ASKED: u32 = 40;
+
 /// The GPU the program draws with, named for a crash report once its device exists.
 static GPU_IN_USE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -593,6 +597,16 @@ impl RenderContext {
             .limits()
             .max_storage_buffers_per_shader_stage
             .clamp(16, 32);
+        // wgpu 30 also counts a stage's uniform buffers, storage buffers and acceleration structures together, against
+        // a default of 28. The shading pass stood at exactly 28 until the vertex tangents (binding 37) made it 29, and
+        // its pipeline layout was then refused at start on every adapter. Vulkan and DX12 report no cap of their own.
+        // ponytail: an adapter capped under 29 (Metal's 31 is not) still fails; a shading variant without the
+        // tangent binding is the way out if one ever matters.
+        limits.max_buffers_and_acceleration_structures_per_shader_stage = adapter
+            .limits()
+            .max_buffers_and_acceleration_structures_per_shader_stage
+            .min(STAGE_BUFFERS_ASKED)
+            .max(limits.max_buffers_and_acceleration_structures_per_shader_stage);
         // Phase 24AC / FSR: SPD writes six mip UAVs from one dispatch, and FSR's
         // luma pyramid binds those plus two more. wgpu's default ceiling is four
         // storage textures per stage. Asked for from the adapter rather than
