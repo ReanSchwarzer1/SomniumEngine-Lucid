@@ -130,8 +130,9 @@ const BODY_STEP_SHARE: f32 = 0.35;
 /// `SOMNIUM_CLOUD_HAZE=1` (light_switches.rs): the air past the froxel volume lies over a cloud as it lies over the
 /// ground (`cloud_air_beyond`). Off, a far cloud keeps only the volume's 1.2 km of haze.
 const CLOUD_HAZE: bool = false;
-/// `SOMNIUM_HEAP_UNDERSIDE=1`: a heap's underside darkens by the heap's own height (`heap_squash`), and the planet's
-/// diffused light takes the underside as the sun's does. Off, by the layer's height, and none under the planet.
+/// `SOMNIUM_HEAP_UNDERSIDE=1`: a heap's underside darkens by the heap's own height (`heap_squash`) and only as much as
+/// the cloud there is thick (a wisp keeps the sky's fill), and the planet's diffused light takes the underside as the
+/// sun's does. Off, by the layer's height at any density, and none under the planet.
 const HEAP_UNDERSIDE: bool = false;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1272,7 +1273,10 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
         if cp.heap > 0.0 && slab > 0.0 {
             let in_layer = clamp((p.y - cp.layer_bottom) / max(cp.layer_thickness, 1.0), 0.0, 1.0);
             let in_heap = clamp(in_layer / heap_squash(weather_here.r * storm_slab(p.xz)), 0.0, 1.0);
-            underside = mix(1.0, mix(0.5, 1.0, smoothstep(0.0, 0.4, select(in_layer, in_heap, HEAP_UNDERSIDE))), cp.heap * slab / density);
+            // The shade is the heap's mass over the sample, so a thin wisp keeps the sky's fill: at half fill its
+            // light came to less than the sky it hides, and it read as a dark streak (C16, the lead's 15:15 look).
+            let massed = select(1.0, 1.0 - exp(-4.0 * density), HEAP_UNDERSIDE);
+            underside = mix(1.0, mix(0.5, 1.0, smoothstep(0.0, 0.4, select(in_layer, in_heap, HEAP_UNDERSIDE))), cp.heap * slab / density * massed);
         }
         let extinction = (slab * raining + body.density) * 0.05;
         // Inside a storm body the light is marched at the body's own scale. Where the body is thin (a rain shaft is

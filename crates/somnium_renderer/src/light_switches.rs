@@ -24,7 +24,7 @@
 //! | `SOMNIUM_FOG_TRACED_FAR` | 0 | 1: the fog's traced sun ray answers for the whole volume, not only cascade 2's 46 m (sets `SOMNIUM_FOG_TRACED` too). |
 //! | `SOMNIUM_GI_SCALE` | 2 | The GI grid step in pixels, 1 for full resolution: read in `pass/restir_gi.rs`, listed so the table is whole. |
 //! | `SOMNIUM_CLOUD_HAZE` | 0 | 1: the air past the froxel volume lies over a far cloud as it lies over the ground (`clouds.wgsl` `cloud_air_beyond`). |
-//! | `SOMNIUM_HEAP_UNDERSIDE` | 0 | 1: a heap's underside darkens by the heap's own height, and under the planet's diffused light too (`clouds.wgsl`). |
+//! | `SOMNIUM_HEAP_UNDERSIDE` | 0 | 1: a heap's underside darkens by the heap's own height and only where the cloud is thick (a wisp keeps the sky's fill), and under the planet's diffused light too (`clouds.wgsl`). |
 //!
 //! The aerosol finding behind the first switch is lucid/sky-aerosol 5291071 (sunscar-photoreal and sunscar-sky, 19 Nov
 //! 2026): Hillaire's published Mie is a very clean day, an aerosol optical depth of about 0.005 at 550 nm, against 0.1
