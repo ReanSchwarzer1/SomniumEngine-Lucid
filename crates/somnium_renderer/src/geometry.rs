@@ -1208,12 +1208,14 @@ mod tests {
             let t = glam::Vec3::new(r * a.cos(), y, r * a.sin());
             let word = encode_tangent(t);
             assert!(word & TANGENT_VALID != 0);
-            worst = worst.max(decode_tangent(word).angle_between(t).to_degrees());
+            // The sine of the angle between them: an f32 arc cosine cannot tell angles under 0.028 degrees apart.
+            worst = worst.max(decode_tangent(word).cross(t).length());
         }
         for axis in [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, -glam::Vec3::X, -glam::Vec3::Y, -glam::Vec3::Z] {
-            worst = worst.max(decode_tangent(encode_tangent(axis)).angle_between(axis).to_degrees());
+            worst = worst.max(decode_tangent(encode_tangent(axis)).cross(axis).length());
         }
-        assert!(worst < 0.02, "{worst} degrees");
+        // 15 bits an axis: under a hundredth of a degree.
+        assert!(worst < 1.7e-4, "{} degrees", worst.asin().to_degrees());
     }
 
     fn at(p: [f32; 3], normal: [f32; 3], uv: [f32; 2]) -> Vertex {
