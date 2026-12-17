@@ -85,6 +85,7 @@ struct StaticSpan {
 /// `SOMNIUM_VERTEX_TANGENTS=1` (17 Dec 2026): every static mesh carries a tangent a vertex ([`vertex_tangents`]) in
 /// a buffer beside the pool's, and the shading pass builds a normal map's frame from the three corners' tangents
 /// instead of from the triangle's own edges. Off unless set: the buffer is then one word and nothing is computed.
+/// On, the buffer follows the static meshes' high-water ([`tangent_capacity_for`]), not the pool's size.
 pub(crate) fn vertex_tangents_on() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("SOMNIUM_VERTEX_TANGENTS").as_deref() == Ok("1"));
@@ -162,16 +163,48 @@ pub fn vertex_tangents(vertices: &[Vertex], indices: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// A change to the tangent buffer that waits for [`GeometryPool::sync_tangents`].
+enum TangentOp {
+    /// A static mesh's words, at its vertex offset.
+    Write(u32, Vec<u32>),
+    /// A released static span (offset, vertices): its next owner may be a terrain chunk or a posed body, which
+    /// writes none.
+    Clear(u32, u32),
+}
+
+/// Vertices the tangent buffer holds for a static high-water of `high`: an eighth over, in steps of 2^20 vertices
+/// (4 MB), never past the pool's own. The buffer follows what the game holds, not what the pool could: a word for
+/// each of Sunscar's 62.5 million pool vertices would be 250 MB held for nothing.
+fn tangent_capacity_for(high: u32, pool_vertices: u32) -> u32 {
+    const STEP: u64 = 1 << 20;
+    let want = (u64::from(high) + u64::from(high) / 8).div_ceil(STEP) * STEP;
+    want.min(u64::from(pool_vertices)).max(u64::from(high)) as u32
+}
+
+fn make_tangent_buffer(device: &wgpu::Device, vertices: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Global Vertex Tangents"),
+        // Created zeroed: no vertex has a tangent until a static upload writes one.
+        size: u64::from(vertices.max(1)) * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
 /// Manages large GPU buffers for all scene geometry.
 pub struct GeometryPool {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
-    /// One word a vertex of the pool ([`vertex_tangents`]) when [`vertex_tangents_on`], one word in all when not.
-    /// Bound by the shading pass alone; every other pass and the acceleration structures keep the 32-byte vertex.
+    /// One word a vertex ([`vertex_tangents`]) up to the static meshes' high-water, grown by
+    /// [`GeometryPool::sync_tangents`]; one word in all unless [`vertex_tangents_on`]. Bound by the shading pass
+    /// alone: every other pass and the acceleration structures keep the 32-byte vertex.
     pub tangent_buffer: wgpu::Buffer,
-    /// Released static spans (offset, vertices) whose tangent words are still to be zeroed: a span's next owner may
-    /// be a terrain chunk or a posed body, which writes none ([`GeometryPool::flush_tangent_clears`]).
-    tangent_clears: Vec<(u32, u32)>,
+    /// Vertices `tangent_buffer` holds.
+    tangent_capacity: u32,
+    /// One past the last vertex a static mesh with tangents has held.
+    tangent_high: u32,
+    /// The writes and clears since the last [`GeometryPool::sync_tangents`], in their order.
+    tangent_ops: Vec<TangentOp>,
 
     // Bump allocator for static meshes (Phase 7), plus a first-fit free list
     // for dynamic meshes that are freed and reallocated (Phase 14 voxel chunks).
@@ -277,22 +310,17 @@ impl GeometryPool {
             mapped_at_creation: false,
         });
 
-        let tangent_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Global Vertex Tangents"),
-            // Created zeroed: no vertex has a tangent until a static upload writes one.
-            size: if vertex_tangents_on() { vertex_bytes / std::mem::size_of::<Vertex>() as u64 * 4 } else { 4 },
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         if vertex_tangents_on() {
-            tracing::info!("Vertex tangents on: {:.0} MB beside the vertex pool", tangent_buffer.size() as f64 / 1048576.0);
+            tracing::info!("Vertex tangents on (SOMNIUM_VERTEX_TANGENTS=1): a word a static vertex, grown as meshes load");
         }
 
         Self {
             vertex_buffer,
             index_buffer,
-            tangent_buffer,
-            tangent_clears: Vec::new(),
+            tangent_buffer: make_tangent_buffer(device, 1),
+            tangent_capacity: 1,
+            tangent_high: 0,
+            tangent_ops: Vec::new(),
             next_vertex: 0,
             next_index: 0,
             free_blocks: Vec::new(),
@@ -381,10 +409,10 @@ impl GeometryPool {
             index_capacity: indices.len() as u32,
         };
         self.write_mesh(queue, &alloc, vertices, indices);
-        // A span released since the last frame is zeroed before its new owner's words go in.
-        self.flush_tangent_clears(queue);
-        if vertex_tangents_on() && !tangents.is_empty() && tangents.len() == vertices.len() {
-            queue.write_buffer(&self.tangent_buffer, u64::from(v_offset) * 4, bytemuck::cast_slice(&tangents));
+        // Empty unless `vertex_tangents_on`.
+        if !tangents.is_empty() && tangents.len() == vertices.len() {
+            self.tangent_high = self.tangent_high.max(v_offset + v_count);
+            self.tangent_ops.push(TangentOp::Write(v_offset, tangents));
         }
         if !build.meshlets.is_empty() {
             self.meshlets.insert(v_offset, build.meshlets);
@@ -607,8 +635,9 @@ impl GeometryPool {
         self.meshlets.remove(&vertex_offset);
         self.sdf_bricks.remove(&vertex_offset);
         self.bounds_revision += 1;
-        if vertex_tangents_on() && span.vertex_count > 0 {
-            self.tangent_clears.push((vertex_offset, span.vertex_count));
+        // Only a span under the tangents' high-water can hold words (none at all with the switch off).
+        if vertex_offset < self.tangent_high {
+            self.tangent_ops.push(TangentOp::Clear(vertex_offset, span.vertex_count));
         }
         release_span(
             &mut self.free_vertex_spans,
@@ -627,12 +656,52 @@ impl GeometryPool {
         true
     }
 
-    /// Zero the tangent words of every static span released since the last call. Once a frame before anything is
-    /// shaded (`SomniumRenderer`), and before a static upload writes its own: wgpu keeps the queue's writes in order.
-    pub fn flush_tangent_clears(&mut self, queue: &wgpu::Queue) {
-        for (offset, count) in self.tangent_clears.drain(..) {
-            queue.write_buffer(&self.tangent_buffer, u64::from(offset) * 4, bytemuck::cast_slice(&vec![0u32; count as usize]));
+    /// Once a frame, before anything is shaded: grow the tangent buffer to the static meshes' high-water
+    /// ([`tangent_capacity_for`]) and apply the writes and clears queued since the last call, in their order. True
+    /// when the buffer is a new one, which the shading pass then binds (`ShadingPass::set_vertex_tangents`).
+    ///
+    /// A mesh uploaded after a frame's call is shaded with the triangle's own frame until the next (or, where its
+    /// span was a released mesh's, with that mesh's words for the one frame).
+    pub fn sync_tangents(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.tangent_ops.is_empty() {
+            return false;
         }
+        let grown = self.tangent_high > self.tangent_capacity;
+        if grown {
+            let pool_vertices = (self.vertex_bytes / std::mem::size_of::<Vertex>() as u64) as u32;
+            let capacity = tangent_capacity_for(self.tangent_high, pool_vertices);
+            let buffer = make_tangent_buffer(device, capacity);
+            // The words already written move over on the GPU. Submitted now, so the copy runs before the writes
+            // below, which the queue applies at the frame's own submit.
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Vertex Tangents Grow"),
+            });
+            encoder.copy_buffer_to_buffer(&self.tangent_buffer, 0, &buffer, 0, u64::from(self.tangent_capacity) * 4);
+            queue.submit(Some(encoder.finish()));
+            tracing::info!(
+                "Vertex tangents: {:.0} MB for a static high-water of {} vertices (the pool's own: {})",
+                buffer.size() as f64 / 1048576.0,
+                self.tangent_high,
+                self.next_vertex,
+            );
+            self.tangent_buffer = buffer;
+            self.tangent_capacity = capacity;
+        }
+        for op in self.tangent_ops.drain(..) {
+            match op {
+                TangentOp::Write(offset, words) => {
+                    queue.write_buffer(&self.tangent_buffer, u64::from(offset) * 4, bytemuck::cast_slice(&words));
+                }
+                TangentOp::Clear(offset, count) => {
+                    let count = count.min(self.tangent_capacity.saturating_sub(offset));
+                    if count > 0 {
+                        let zeros = vec![0u32; count as usize];
+                        queue.write_buffer(&self.tangent_buffer, u64::from(offset) * 4, bytemuck::cast_slice(&zeros));
+                    }
+                }
+            }
+        }
+        grown
     }
 
     /// Bytes of the vertex and index pools below their high-water marks that
@@ -1109,6 +1178,23 @@ mod tests {
         let fold = (-z).max(0.0);
         glam::Vec3::new(e.x + if e.x >= 0.0 { -fold } else { fold }, e.y + if e.y >= 0.0 { -fold } else { fold }, z)
             .normalize()
+    }
+
+    /// The tangent buffer follows what the game holds: an eighth over the static high-water in 4 MB steps, the
+    /// pool's own size at most, and never less than what is held.
+    #[test]
+    fn the_tangent_buffer_is_cut_to_the_static_high_water() {
+        let pool = 62_500_000;
+        assert_eq!(tangent_capacity_for(1, pool), 1 << 20);
+        assert_eq!(tangent_capacity_for(1 << 20, pool), 2 << 20);
+        // 8 million static vertices: 36 MB, where a word for every pool vertex was 250 MB.
+        assert_eq!(u64::from(tangent_capacity_for(8_000_000, pool)) * 4, 36 << 20);
+        assert_eq!(tangent_capacity_for(60_000_000, pool), pool);
+        assert_eq!(tangent_capacity_for(pool, pool), pool);
+        for high in [1, 999_999, 1 << 20, 7_654_321, 62_499_999] {
+            let held = tangent_capacity_for(high, pool);
+            assert!(held >= high && held <= pool, "{high}");
+        }
     }
 
     #[test]

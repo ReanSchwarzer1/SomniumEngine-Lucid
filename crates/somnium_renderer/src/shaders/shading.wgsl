@@ -314,6 +314,19 @@ struct VirtualShadowParams {
 // the built-in weathering (R dirt, G rust, B wetness, A blood).
 @group(1) @binding(30) var<storage, read> vertex_paint: array<u32>;
 
+// A tangent word a vertex of the geometry pool (geometry.rs `vertex_tangents`): bit 31 says the vertex has one,
+// bits 0-29 hold it. One zero word in all unless SOMNIUM_VERTEX_TANGENTS=1, and then only as far as the static
+// meshes reach in the pool: a vertex past the buffer has none.
+@group(1) @binding(37) var<storage, read> vertex_tangents: array<u32>;
+
+/// The inverse of geometry.rs `encode_tangent`: octahedral, 15 bits an axis, in the mesh's own space.
+fn decode_vertex_tangent(word: u32) -> vec3<f32> {
+    let e = vec2<f32>(f32(word & 0x7fffu), f32((word >> 15u) & 0x7fffu)) / 32767.0 * 2.0 - 1.0;
+    let z = 1.0 - abs(e.x) - abs(e.y);
+    let fold = max(-z, 0.0);
+    return normalize(vec3<f32>(e.x + select(fold, -fold, e.x >= 0.0), e.y + select(fold, -fold, e.y >= 0.0), z));
+}
+
 // While the path tracer runs (path mode bit, 29 Oct 2026): each pixel's finished surface, so it traces the bounced
 // light from exactly the material lit here (path_tracer.wgsl `pt_raster_surface`). Albedo and metallic; the shading
 // normal and roughness; the material's own occlusion (negative: the light is baked into the surface, trace nothing)
@@ -2840,6 +2853,30 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             abs(geo_normal.y) > 0.99,
         );
         tangent = normalize(cross(up, geo_normal));
+    }
+    // Per-vertex tangents (SOMNIUM_VERTEX_TANGENTS=1, `shading_mode` bit 2048). The frame above is the triangle's
+    // own, so it turns at every edge inside a UV island (1 to 4 degrees at the median on the cliff scans, 20 and
+    // more at the worst edges) and a grazing sun draws the triangles on the rock; the map was baked against a
+    // tangent that varies across the surface. Where all three corners carry one, the tangent is theirs,
+    // interpolated like the normal. A corner without (a mirror line, terrain, grass, a posed body) keeps the
+    // triangle's frame for the whole triangle, and so does far ground below.
+    if (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {
+        let held = arrayLength(&vertex_tangents);
+        let corner = vec3<u32>(i0, i1, i2) + vec3<u32>(instance.vertex_offset);
+        if all(corner < vec3<u32>(held)) {
+            let word0 = vertex_tangents[corner.x];
+            let word1 = vertex_tangents[corner.y];
+            let word2 = vertex_tangents[corner.z];
+            if (word0 & word1 & word2 & 0x80000000u) != 0u {
+                let own_space = decode_vertex_tangent(word0) * bary.x + decode_vertex_tangent(word1) * bary.y
+                    + decode_vertex_tangent(word2) * bary.z;
+                let in_world = (instance.model * vec4<f32>(own_space, 0.0)).xyz;
+                let on_surface = in_world - dot(in_world, geo_normal) * geo_normal;
+                if dot(on_surface, on_surface) > 1.0e-12 {
+                    tangent = normalize(on_surface);
+                }
+            }
+        }
     }
     // Handedness, from the sign of the UV determinant.
     //

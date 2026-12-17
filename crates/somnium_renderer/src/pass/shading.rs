@@ -265,6 +265,9 @@ pub struct ShadingPass {
     /// Vertex paint words (see `crate::vertex_paint`), grown on demand.
     paint_buffer: wgpu::Buffer,
     paint_capacity_words: u64,
+    /// The geometry pool's tangent words (binding 37, `GeometryPool::tangent_buffer`): one zero word, which reads
+    /// "no vertex has a tangent", until the renderer hands the pool's over (`set_vertex_tangents`).
+    vertex_tangents: wgpu::Buffer,
     /// Where the finished surface goes while the path tracer runs (bindings 31-33).
     path_surface: [wgpu::TextureView; 3],
     /// Snow lying on surfaces (snow.wgsl's `SnowParams`, binding 34): 96 bytes, all zero when there is none.
@@ -618,6 +621,17 @@ impl ShadingPass {
                     },
                     count: None,
                 },
+                // binding 37: a tangent word a vertex of the geometry pool (geometry.rs `vertex_tangents`)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 37,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ];
         // bindings 31-33: the finished surface, for the path tracer while it runs (path_tracer.rs `surface_views`).
         for binding in 31..34 {
@@ -751,6 +765,8 @@ impl ShadingPass {
 
         let paint_capacity_words = 1024;
         let paint_buffer = Self::make_paint_buffer(device, paint_capacity_words);
+        // One zero word: no vertex has a tangent.
+        let vertex_tangents = Self::make_paint_buffer(device, 1);
         // Snow lying on surfaces (binding 34): created zeroed, so the layer starts off.
         let snow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Snow Params"),
@@ -789,6 +805,7 @@ impl ShadingPass {
             &virtual_shadow_params,
             grain_packed,
             &paint_buffer,
+            &vertex_tangents,
             local_shadow_tlas,
             path_surface,
             &snow_buffer,
@@ -924,6 +941,7 @@ impl ShadingPass {
             grain_packed: grain_packed.clone(),
             paint_buffer,
             paint_capacity_words,
+            vertex_tangents,
             path_surface: path_surface.map(Clone::clone),
             snow_buffer,
             snow_map,
@@ -1415,6 +1433,7 @@ impl ShadingPass {
         virtual_shadow_params: &wgpu::Buffer,
         grain_packed: &wgpu::Buffer,
         paint: &wgpu::Buffer,
+        vertex_tangents: &wgpu::Buffer,
         local_shadow_tlas: Option<&wgpu::Tlas>,
         path_surface: [&wgpu::TextureView; 3],
         snow: &wgpu::Buffer,
@@ -1540,6 +1559,10 @@ impl ShadingPass {
                 wgpu::BindGroupEntry {
                     binding: 30,
                     resource: paint.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 37,
+                    resource: vertex_tangents.as_entire_binding(),
                 },
             ];
         if let Some(tlas) = local_shadow_tlas {
@@ -1769,6 +1792,7 @@ impl ShadingPass {
             &self.virtual_shadow_params,
             &self.grain_packed,
             &self.paint_buffer,
+            &self.vertex_tangents,
             self.local_shadow_tlas.as_ref(),
             [&self.path_surface[0], &self.path_surface[1], &self.path_surface[2]],
             &self.snow_buffer,
@@ -1779,6 +1803,13 @@ impl ShadingPass {
     /// The vertex-paint words (the post-process reads the instance table's `OUTSIDE_RETRO` bits).
     pub fn paint_buffer(&self) -> &wgpu::Buffer {
         &self.paint_buffer
+    }
+
+    /// Bind the geometry pool's tangent words: a new buffer each time the pool grows it
+    /// (`GeometryPool::sync_tangents`).
+    pub fn set_vertex_tangents(&mut self, device: &wgpu::Device, buffer: &wgpu::Buffer) {
+        self.vertex_tangents = buffer.clone();
+        self.rebind(device);
     }
 
     fn make_paint_buffer(device: &wgpu::Device, words: u64) -> wgpu::Buffer {
