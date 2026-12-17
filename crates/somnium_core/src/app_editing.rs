@@ -3896,7 +3896,9 @@ impl<G: GameApp> Engine<G> {
                 lines.push(format!("material  {material}"));
             }
         } else {
-            let children = children_map(&self.world);
+            let children = kept_children(&mut self.children_cache, &self.world)
+                .get_or_insert_with(|| Arc::new(children_map(&self.world)))
+                .clone();
             let members = subtree(&children, entity);
             let parts = members.len() - 1;
             // What the parts draw: the asset files an object is made of.
@@ -3922,7 +3924,9 @@ impl<G: GameApp> Engine<G> {
                     format!(", {:.2} x {:.2} x {:.2} m", s.x, s.y, s.z)
                 })
                 .unwrap_or_default();
-            lines.push(format!("object    {parts} part{}{size}", if parts == 1 { "" } else { "s" }));
+            // A click on the selected object picks the part under the pointer (`object_for_click`): say so.
+            let again = if parts > 0 && members.len() <= CONTAINER_PARTS { "   click again for one part" } else { "" };
+            lines.push(format!("object    {parts} part{}{size}{again}", if parts == 1 { "" } else { "s" }));
         }
 
         // Whether its surface is closed: a rock or cliff open on a side is hollow from behind.
