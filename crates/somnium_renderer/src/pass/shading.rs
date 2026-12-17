@@ -89,10 +89,21 @@ impl ShadingSpec {
         ablate: ablate::OFF,
     };
 
-    fn constants(self) -> [(&'static str, f64); 12] {
+    fn constants(self) -> [(&'static str, f64); 14] {
         static BRANCHLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let branchless = *BRANCHLESS.get_or_init(|| {
             std::env::var("SOMNIUM_TERRAIN_BRANCHLESS_SELECT").as_deref() == Ok("1")
+        });
+        // snow.wgsl's `snow_far_ground` and `snow_bury` (17 Dec 2026): far ground keeps its baked snow unless
+        // SOMNIUM_FAR_SNOW=1; SOMNIUM_SNOW_BURY sets the normal pull (0.85 before).
+        static FAR_SNOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let far_snow = *FAR_SNOW.get_or_init(|| std::env::var("SOMNIUM_FAR_SNOW").as_deref() == Ok("1"));
+        static SNOW_BURY: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        let snow_bury = *SNOW_BURY.get_or_init(|| {
+            std::env::var("SOMNIUM_SNOW_BURY")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .map_or(0.85, |v| v.clamp(0.0, 1.0))
         });
         static STORAGE_READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let storage_reads = *STORAGE_READS.get_or_init(|| {
@@ -117,6 +128,8 @@ impl ShadingSpec {
             ("terrain_active_layers", f64::from(self.terrain_active_layers)),
             ("terrain_branchless_select", f64::from(u32::from(branchless))),
             ("terrain_storage_reads", f64::from(u32::from(storage_reads))),
+            ("snow_far_ground", f64::from(u32::from(far_snow))),
+            ("snow_bury", snow_bury),
         ]
     }
 }

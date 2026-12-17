@@ -21,6 +21,15 @@ struct SnowParams {
 @group(1) @binding(34) var<uniform> snow_params: SnowParams;
 @group(1) @binding(35) var<storage, read> snow_map: array<f32>;
 
+/// Far ground (stand-ins and backdrop, material flag 64) takes the engine's snow only when this is on. Its baked
+/// colour already holds snow where it lies (tools/far_terrain.py: gentle ground over ~1900 m, rock showing on
+/// faces); the scene's snowline (850 to 1500 m) on top whitened every far mountain over ~1.2 km and pulled its
+/// normals up, and a blind panel's first tell was "flat untextured white mountains" (17 Dec 2026).
+/// SOMNIUM_FAR_SNOW=1 puts the old way back for an A/B.
+override snow_far_ground: bool = false;
+/// How far snow pulls the shading normal toward its buried one (0.85 until 17 Dec 2026): SOMNIUM_SNOW_BURY.
+override snow_bury: f32 = 0.85;
+
 /// The snowline here: the map's where it covers (blended into the look's over its outer 8 cells), else the look's.
 /// Returns (snowline m, how much the map holds 0..1).
 fn snow_line_at(xz: vec2<f32>) -> vec2<f32> {
@@ -171,8 +180,8 @@ fn apply_snow(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>) -> Surfac
     s.roughness = mix(s.roughness, mix(0.6, 0.85, age), amount);
     s.metallic = mix(s.metallic, 0.0, amount);
     let buried = normalize(mix(geo_n, vec3<f32>(0.0, 1.0, 0.0), 0.35));
-    s.normal = normalize(mix(s.normal, buried, amount * 0.85));
-    s.bent_normal = normalize(mix(s.bent_normal, buried, amount * 0.85));
+    s.normal = normalize(mix(s.normal, buried, amount * snow_bury));
+    s.bent_normal = normalize(mix(s.bent_normal, buried, amount * snow_bury));
     // Wind ripples, 0.7 m across the wind and 4 m along it, 3 cm high; gone before a pixel is too coarse for them.
     let wind = select(vec2<f32>(0.0, 1.0), normalize(snow_params.p3.xy), length(snow_params.p3.xy) > 1e-3);
     let side = vec2<f32>(-wind.y, wind.x);
