@@ -7100,6 +7100,12 @@ impl SomniumRenderer {
         self.cloud_pass.sun_moving = self.sun_moving;
         self.cloud_pass.above_air = self.sky_above_air;
         self.cloud_pass.planet = self.planet_march_params();
+        // The air and the fog past the froxel volume, as the ground takes them (`set_volumetric_range`, `set_fog_top`).
+        let fog = &self.volumetric_pass.fog;
+        self.cloud_pass.haze = [
+            [fog.density, fog.height_falloff, fog.base_height, self.aerosol_held],
+            [fog.top_height, fog.top_softness, 0.0, 0.0],
+        ];
         self.cloud_pass.record(
             &mut encoder,
             &ctx.queue,

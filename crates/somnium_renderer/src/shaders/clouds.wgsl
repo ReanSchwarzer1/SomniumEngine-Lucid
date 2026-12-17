@@ -96,6 +96,11 @@ struct CloudParams {
     planet_light: vec4<f32>,
     /// Metres the noise has risen through the layer (`CloudPass::advance_wind`): the field's slow churn.
     churn: f32,
+    /// The air and the height fog past the froxel volume, as `shading.wgsl`'s `VolumetricRange` holds them for the
+    /// ground (`CloudPass::haze`): x the fog's density, y its falloff, z its base, w the aerosols' factor; then x the
+    /// fog's flat top (at or under the base: none), y the metres it fades over.
+    haze_a: vec4<f32>,
+    haze_b: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> cp: CloudParams;
@@ -935,6 +940,66 @@ fn cloud_aerial(view_uv: vec2<f32>, distance: f32) -> vec4<f32> {
     return vec4<f32>(exp(sample.rgb), clamp(sample.a, 0.0, 1.0));
 }
 
+/// Level metres equal to `run` metres climbing `dy` a metre through a density that thins over `scale` metres: its
+/// exponential integrated exactly, against the density where the run starts.
+fn cloud_slope_run(dy: f32, run: f32, scale: f32) -> f32 {
+    let k = clamp(dy * run / scale, -20.0, 20.0);
+    return select(run * (1.0 - exp(-k)) / k, run, abs(k) < 1e-3);
+}
+
+/// The height fog's optical depth from the froxel volume's end out `beyond` metres along `dir`: `shading.wgsl`'s
+/// `fog_depth_beyond`, line for line, on the cloud pass's copy of the fog (`haze_a`, `haze_b`).
+fn cloud_fog_beyond(dir: vec3<f32>, beyond: f32) -> f32 {
+    let fog = cp.haze_a.x;
+    if fog <= 0.0 || beyond <= 0.0 {
+        return 0.0;
+    }
+    let falloff = max(cp.haze_a.y, 1.0);
+    let base = cp.haze_a.z;
+    let top = cp.haze_b.x + 0.5 * cp.haze_b.y;
+    let y0 = cp.camera_pos.y + dir.y * cp.volumetric_range;
+    var enters = 0.0;
+    var leaves = beyond;
+    if cp.haze_b.x > base {
+        if abs(dir.y) > 1e-5 {
+            let crossing = (top - y0) / dir.y;
+            if dir.y > 0.0 {
+                leaves = min(leaves, max(crossing, 0.0));
+            } else {
+                enters = max(crossing, 0.0);
+            }
+        } else if y0 > top {
+            return 0.0;
+        }
+    }
+    let run = leaves - enters;
+    if run <= 0.0 {
+        return 0.0;
+    }
+    let start = fog * exp(-max(y0 + dir.y * enters - base, 0.0) / falloff);
+    return start * cloud_slope_run(dir.y, run, falloff);
+}
+
+/// What the air and the height fog leave of a cloud `distance` metres along `dir`, past the froxel volume (rgb; one
+/// inside it). The ground has had this since ENGINE_AUDIT E21/E52 (`shading.wgsl`, "aerial perspective past the
+/// volume's range"); the clouds took only the volume's last slice, so a cloud 15 km out kept less haze than a cliff
+/// 5 km before it, and its shaded base read as in front of the cliff (C16, sunscar-weather, 17 Dec 2026). The air
+/// is the ground's (Rayleigh and the aerosols' Mie at the height where the volume ends), but integrated up the
+/// ray's climb over each one's scale height: a cloud ray rises, and the eye's own density held for 15 km would haze
+/// a cloud 2 km up as thick as the valley floor.
+fn cloud_air_beyond(dir: vec3<f32>, distance: f32) -> vec3<f32> {
+    let beyond = distance - cp.volumetric_range;
+    if cp.volumetric_range <= 0.0 || beyond <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let h_km = max(cp.camera_pos.y + dir.y * cp.volumetric_range, 0.0) * 0.001;
+    let rayleigh = RAYLEIGH_SCATTERING
+        * (exp(-h_km / RAYLEIGH_SCALE_H) * 0.001 * cloud_slope_run(dir.y, beyond, RAYLEIGH_SCALE_H * 1000.0));
+    let mie = MIE_EXTINCTION * cp.haze_a.w * exp(-h_km / MIE_SCALE_H) * 0.001
+        * cloud_slope_run(dir.y, beyond, MIE_SCALE_H * 1000.0);
+    return exp(-(rayleigh + vec3<f32>(mie + cloud_fog_beyond(dir, beyond))));
+}
+
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // The march
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1345,6 +1410,12 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Aerial perspective, at the cloud's own transmittance-weighted depth.
     let cloud_distance = cloud.depth;
     let aerial = cloud_aerial(uv, cloud_distance);
+    // Past the volume the air before the cloud dims its light and lays its own over it, where it covers the sky. That
+    // air's light is the volume's own along this ray (its inscatter over what it hid, as `shading.wgsl` takes a valley
+    // fog's): under a deck it is the deck's grey, not the clear sky's blue behind it. All of it then through the volume.
+    let air = cloud_air_beyond(ray_dir, cloud_distance);
+    let source = aerial.rgb / max(1.0 - aerial.a, 1e-3);
+    scatter = scatter * air + source * (1.0 - air) * (1.0 - transmittance);
     scatter = scatter * aerial.a + aerial.rgb * (1.0 - transmittance);
     // The target is 16-bit float: cloud beside a flash can pass its ceiling, and an infinity there becomes a NaN in
     // the history's variance and black in the picture.
