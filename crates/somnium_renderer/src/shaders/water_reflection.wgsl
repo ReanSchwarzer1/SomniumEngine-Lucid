@@ -48,6 +48,8 @@ struct ReflectParams {
 
 const ENV_MAX_MIP: f32 = 5.0;
 const IOR_WATER: f32 = 1.333;
+// The least rise of a reflection ray off water seen from above (sine of about 0.6 degrees): 3 m over 300 m.
+const MIN_REFLECT_RISE: f32 = 0.01;
 
 fn reflect_rand(seed: ptr<function, u32>) -> f32 {
     *seed = *seed * 747796405u + 2891336453u;
@@ -319,6 +321,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if dot(dir, n) <= 0.0 {
                     dir = reflect(-wo, n);
                 }
+            }
+            // Seen from above at a grazing angle, a wave's tilt turns the mirror ray below the horizon: it hits the
+            // river's own bed a metre off and the far bank never shows (sunscar-terrain, bridge_upstream, 27 Nov).
+            // The ray keeps at least a little rise, as off the mean surface.
+            if params.camera_pos.y > world.y && dir.y < MIN_REFLECT_RISE {
+                dir = normalize(vec3<f32>(dir.x, MIN_REFLECT_RISE, dir.z));
             }
 
             let origin = world + n * 0.05;

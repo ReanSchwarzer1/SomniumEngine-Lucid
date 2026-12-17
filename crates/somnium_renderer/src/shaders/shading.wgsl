@@ -860,6 +860,14 @@ fn apply_decals(surface: ptr<function, Surface>, world_pos: vec3<f32>, froxel: u
 /// Highest mip index of the environment map (must match `IblPass::MIP_COUNT - 1`).
 const ENV_MAX_MIP: f32 = 5.0;
 
+/// `SOMNIUM_GI_CONTACT=1` (light_switches.rs, 4 Dec 2026): GTAO darkens the traced bounce by half (`gathered_light`).
+/// Only the bounce: the sky's share is already bounded by `traced.contact`. Off, nothing changes.
+const GI_CONTACT_BOUNCE: bool = false;
+/// `SOMNIUM_NIGHT_TRACED=1`: by night (the sun more than 6 degrees under, renderer.rs's restir record) the traced
+/// ray goes to the planet or the moon and the night's light takes its shadow; without it that light came through
+/// every roof and wall. Off, nothing changes.
+const NIGHT_TRACED: bool = false;
+
 // Pipeline overrides. The compact PSO (Island, hex/POM off, ReSTIR sun)
 // sets these false so DXC deletes PCSS/contact/clipmap/debug from the
 // shader. Runtime `shading_mode` bits cannot do that.
@@ -1319,9 +1327,11 @@ fn far_ground_noise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-fn apply_far_ground(surface: ptr<function, Surface>, world_pos: vec3<f32>, distance: f32) {
+fn apply_far_ground(surface: ptr<function, Surface>, world_pos: vec3<f32>, distance: f32, geo_normal: vec3<f32>) {
     // Metres a pixel spans there (about 1 mrad at 1440p after FSR), and a scale shows once it is 4+ pixels wide.
     let footprint = max(distance * 0.001, 0.01);
+    // On a steep face noise in x and z stands in columns down the wall: there it fades, and strata run across instead.
+    let steep = far_ground_steep(geo_normal);
     let scales = array<f32, 4>(8.0, 24.0, 72.0, 216.0);
     let colour_amp = array<f32, 4>(0.07, 0.08, 0.08, 0.06);
     var tone = 0.0;
@@ -1342,10 +1352,20 @@ fn apply_far_ground(surface: ptr<function, Surface>, world_pos: vec3<f32>, dista
         grad += w * 0.12 * vec2<f32>(nx - n0, nz - n0) / e;
     }
     let dry = far_ground_noise(world_pos.xz / 55.0 + vec2<f32>(3.7, 9.1));
-    (*surface).albedo = (*surface).albedo * (1.0 + tone)
-        * mix(vec3<f32>(1.0), vec3<f32>(1.06, 1.0, 0.9), saturate(dry * 2.0 - 1.0) * saturate(30.0 / footprint));
+    // Along the face, horizontally (as `apply_weathering`): beds 4 m high that wander over 60 m.
+    let along = world_pos.x * geo_normal.z - world_pos.z * geo_normal.x;
+    let strata = 0.12 * (2.0 * far_ground_noise(vec2<f32>(along / 60.0, world_pos.y / 4.0)) - 1.0);
+    let level = 1.0 - steep;
+    (*surface).albedo = (*surface).albedo * (1.0 + tone * level + strata * steep)
+        * mix(vec3<f32>(1.0), vec3<f32>(1.06, 1.0, 0.9), saturate(dry * 2.0 - 1.0) * saturate(30.0 / footprint) * level);
     let n = (*surface).normal;
-    (*surface).normal = normalize(vec3<f32>(n.x - grad.x, n.y, n.z - grad.y));
+    (*surface).normal = normalize(vec3<f32>(n.x - grad.x * level, n.y, n.z - grad.y * level));
+}
+
+/// How steep far ground is, 0 to 1 from 1 - |n.y| = 0.4 to 0.7 (about 53 to 73 degrees): its top-down colour map
+/// streaks there.
+fn far_ground_steep(geo_normal: vec3<f32>) -> f32 {
+    return smoothstep(0.4, 0.7, 1.0 - abs(geo_normal.y));
 }
 
 fn apply_weathering(
@@ -1665,7 +1685,11 @@ fn gathered_light(surface: Surface, traced: TracedLight, sky: vec3<f32>) -> vec3
     }
     let fine = surface.occlusion / (max(screen_occlusion, 0.004) * max(baked_sky_vis, 0.05));
     gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
-    var gathered = sky * min(traced.sky, traced.contact) + traced.bounce;
+    var bounce = traced.bounce;
+    if GI_CONTACT_BOUNCE {
+        bounce *= mix(1.0, traced.contact, 0.5);
+    }
+    var gathered = sky * min(traced.sky, traced.contact) + bounce;
     if traced.through > 0.0 {
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
             * (light.ibl_intensity * traced.through);
@@ -2430,6 +2454,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let floor_lum = max(20.0 * low_sun, 4.0) * dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722));
             detail += fragmented_sun(ray_dir, sun_dir, light.sun_angular_radius, light.color, beside, pole,
                 view.time, i32(light.sun_form.x), floor_lum, light.sun_form.w);
+            // Form 3 writes its pieces at the fp16 ceiling, so the sky and the sun together are held under it: past
+            // 65,504 the target holds infinity (sunscar-weather, 4 Dec).
+            if i32(light.sun_form.x) == 3 {
+                detail = min(detail, max(vec3<f32>(60000.0) - sky, vec3<f32>(0.0)));
+            }
             // The wreck's debris ring across the sky: lit by the sun from below the horizon at dusk, cut by the
             // world's shadow by night, outshone by day.
             ring = debris_ring(ray_dir, sun_dir, pole, beside, view.time);
@@ -2519,6 +2548,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let is_grass = grass_material(material);
     var grass_tint = vec3<f32>(1.0);
     var grass_root_ao = 0.0;
+    // `SOMNIUM_GRASS_REAL` (the grass material's `_reserved`, grass.rs): each blade lit by its own state.
+    let grass_real = is_grass && material._reserved > 0.5;
+    var grass_head = 0.0;
+    // How green the blade is, 0 straw to 1 fresh leaf (the table's fresh green has (g - r) / g near 0.44).
+    var grass_green = 0.0;
+    // A per-blade number in 0..1, from its root.
+    var grass_rand = 0.5;
     if is_grass {
         let blade = grass_pool_tri(instance.vertex_offset, prim_id, material, view.wind_time.x);
         v0 = blade.v[0];
@@ -2529,6 +2565,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         p2 = vec3<f32>(v2.pos_x, v2.pos_y, v2.pos_z);
         grass_tint = blade.colour;
         grass_root_ao = blade.root_ao;
+        grass_head = blade.head;
+        grass_green = saturate((blade.colour.g - blade.colour.r) / max(blade.colour.g, 1e-4) / 0.4);
+        grass_rand = f32(grass_leaf_hash(u32(abs(blade.root.x) * 97.0) ^ (u32(abs(blade.root.z) * 89.0) * 3u)) & 255u)
+            / 255.0;
     } else {
         i0 = indices[instance.index_offset + prim_id * 3u + 0u];
         i1 = indices[instance.index_offset + prim_id * 3u + 1u];
@@ -2861,6 +2901,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Skin's scatter, 0 for everything else. The albedo texture's alpha
     // scales it per texel (an ear more than a brow).
     var skin = material.subsurface;
+    // Far ground (flag 64) takes its colour map from above, so on a steep face one texel runs down the whole wall in a
+    // streak: there the map is read at level 3 instead, the slope's own tone without the smear (eyes_far21, 27 Nov).
+    var far_steep = 0.0;
+    var far_steep_albedo = vec3<f32>(1.0);
+    if (material.flags & 64u) != 0u && material.albedo_map >= 0 {
+        far_steep = far_ground_steep(geo_normal);
+        if far_steep > 0.0 {
+            far_steep_albedo = textureSampleLevel(textures[material.albedo_map], default_sampler, uv, 3.0).rgb;
+        }
+    }
     if material.albedo_map >= 0 {
         if detiled {
             let a = textureSampleGrad(textures[material.albedo_map], default_sampler, dt.a, uv_ddx, uv_ddy).rgb;
@@ -2870,11 +2920,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else if analytic_grad {
             let texel = textureSampleGrad(
                 textures[material.albedo_map], default_sampler, uv, uv_ddx, uv_ddy);
-            surface.albedo *= texel.rgb;
+            surface.albedo *= mix(texel.rgb, far_steep_albedo, far_steep);
             skin *= texel.a;
         } else {
             let texel = textureSample(textures[material.albedo_map], default_sampler, uv);
-            surface.albedo *= texel.rgb;
+            surface.albedo *= mix(texel.rgb, far_steep_albedo, far_steep);
             skin *= texel.a;
         }
     }
@@ -2882,7 +2932,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if is_grass {
         // Dark at the root, bright at the tip: low in the sward a blade sits in the others' shadow for the sun as well
         // as the sky (grass casts none), and its tip catches the light (the lead, 21:42: "one flat tone").
-        surface.albedo *= grass_tint * mix(0.6, 1.1, pow(saturate(uv.y), 0.6));
+        if grass_real {
+            // Deeper at the root (the photographs' sward is dark between its tops, gaps_sheet 3 Dec); a green blade's
+            // last fifth browns toward straw; a seed stem's shaft is olive-straw under its head (or flower).
+            let along = saturate(uv.y);
+            var tint = grass_tint;
+            if grass_head > 0.5 {
+                // A flower (2) is coloured on its tip's dot only; a seed head from 0.6 up, darker than bleached straw.
+                let head_from = select(0.6, 0.91, grass_head > 1.5);
+                let top = select(grass_tint * 0.72, grass_tint, grass_head > 1.5);
+                tint = mix(mix(vec3<f32>(0.15, 0.13, 0.065), grass_tint, 0.25), top, smoothstep(head_from, head_from + 0.04, along));
+            }
+            tint = mix(tint, tint * vec3<f32>(1.2, 1.0, 0.62), 0.5 * smoothstep(0.8, 1.0, along) * grass_green);
+            surface.albedo *= tint * mix(0.55, 1.2, pow(along, 0.6));
+        } else {
+            surface.albedo *= grass_tint * mix(0.6, 1.1, pow(saturate(uv.y), 0.6));
+        }
     }
     // Foliage remembered alive (`VertexPaintPool::green`, header word 7): withered leaf colour is
     // pulled to a living green at the leaf's own brightness.
@@ -2902,6 +2967,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             analytic_grad);
         surface.roughness = max(mr.g, 0.05);
         surface.metallic  = mr.b;
+    }
+    // A fresh leaf's cuticle is waxier than straw: 0.42 green to 0.78 dry, each blade 0.85x to 1.15x its own (one
+    // 0.55 for every blade read as plastic). The foliage floor below still holds it off a mirror at grazing angles.
+    if grass_real {
+        surface.roughness = mix(0.78, 0.42, grass_green) * mix(0.85, 1.15, grass_rand);
     }
     // Phase 24I: fold screen-space occlusion into the baked term.
     //
@@ -2988,7 +3058,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Far ground; see `apply_far_ground`.
     if (material.flags & 64u) != 0u {
-        apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos));
+        apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal);
     }
 
     // ── Foliage: curved card normals (Phase 17E, re-gated in TSUSHIMA-J) ─────
@@ -3050,6 +3120,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let foliage_roughness_floor = mix(0.6, 0.35, foliage_ndv);
         surface.roughness = max(surface.roughness, foliage_roughness_floor);
     }
+    // A leaf card is any two-sided cut-out (as `thin_leaf` below; the foliage flag marks a sidecar mask only).
+    // Debug view 48 keeps the plain Fresnel on it, to compare in one exe.
+    brdf_leaf_card = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0 && dbg != 48.0;
 
     // ── Terrain (Phase 25A-2) ────────────────────────────────────────────────
     //
@@ -3712,6 +3785,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // would make every isolated back-facing grass texel glow through
             // terrain and neighbouring blades. Reflected moonlight remains.
         }
+        // NIGHT_TRACED: the traced ray went to this light (the same test as renderer.rs's restir record).
+        if NIGHT_TRACED && (cluster_params.shading_mode & 16u) != 0u && light.direction.y < -0.1045 {
+            moonlight *= traced.r;
+        }
 
         // Direct sunlight + directional moonlight
         // Phase TSUSHIMA-H: the sun's lobe is bounded before it is scaled by
@@ -3737,8 +3814,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // other direct term, with no independent elevation threshold.
         var transmitted = vec3<f32>(0.0);
         if sun_illuminance > 1.0e-6 {
+            // A grass blade (with the variation on) passes light through its own face, not the up-tilted normal it is
+            // lit by (which hid a low sun behind it), and by its state: a fresh leaf 1.2x the material's, straw 0.5x
+            // (the table's translucency: green 0.35, dead 0.15).
+            // The first form is every other surface's, word for word (shaders_validate reads it for the shadow factor).
             transmitted = transmitted_light(
                 surface, light_dir, light_color, material.transmission) * shadow_factor;
+            if grass_real {
+                var blade_surface = surface;
+                blade_surface.normal = geo_normal;
+                transmitted = transmitted_light(blade_surface, light_dir, light_color,
+                    material.transmission * mix(0.5, 1.2, grass_green)) * shadow_factor;
+            }
             if skin > 0.0 {
                 // Facing the sun the ordinary shadow term stands; at and past
                 // the edge the surface shadows itself, and how much of itself

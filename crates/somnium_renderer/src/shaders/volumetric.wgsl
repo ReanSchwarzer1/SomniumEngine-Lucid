@@ -5,6 +5,11 @@
 // hoists every `enable` above everything.
 //!include "atmosphere.wgsl"
 //!include "froxel_depth.wgsl"
+//!if LOCAL_SHADOWS
+enable wgpu_ray_query;
+/// `SOMNIUM_FOG_TRACED=1` only (pass/volumetric.rs): the scene's TLAS, for `fog_traced_visibility`.
+@group(0) @binding(17) var fog_accel: acceleration_structure;
+//!endif
 
 // Somnium Engine — Froxel volumetrics: aerial perspective + fog (24U, 25I).
 //
@@ -299,6 +304,61 @@ fn volume_sun_visibility(world_pos: vec3<f32>, view_depth: f32) -> f32 {
     return select(1.0, 0.0, stored < ndc.z - 0.0015);
 }
 
+/// `SOMNIUM_FOG_TRACED=1` (light_switches.rs, 4 Dec 2026). Under the traced sun the cascades hold no opaque casters
+/// (renderer.rs, `rays_shade_opaque`), so `volume_sun_visibility` saw none and the air in a hall was lit as if it stood
+/// in open sun. Within cascade 2's reach one opaque-only ray toward the sun answers for them; the leaves stay the
+/// cascades'. One answer per sample is enough: the jitter and the history blend below smooth it as they smooth the
+/// atlas tap. Without the define, 1.
+fn fog_traced_visibility(world_pos: vec3<f32>, view_depth: f32) -> f32 {
+    //!if LOCAL_SHADOWS
+    if FOG_SUN_TRACED && (FOG_TRACED_FAR || view_depth < vol_light.cascade_splits.z) {
+        var rq: ray_query;
+        // 0x5: force opaque and stop at the first hit; mask 0x1: opaque casters (raytrace.rs), as the sun's own ray.
+        rayQueryInitialize(&rq, fog_accel, RayDesc(0x5u, 0x1u, 0.05, 4000.0, world_pos, normalize(vol_light.direction)));
+        rayQueryProceed(&rq);
+        if rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE {
+            return 0.0;
+        }
+    }
+    //!endif
+    return 1.0;
+}
+
+/// `SOMNIUM_FOG_TRACED=1`: the TLAS is bound for it or for FOG_SKY_TRACED; each answers only to its own switch.
+const FOG_SUN_TRACED: bool = false;
+/// `SOMNIUM_FOG_TRACED_FAR=1` (sunscar-engine 4 Dec 2026, the film sheet's finding 6): the sun's ray above asks for every
+/// fog sample, not only within cascade 2's split (46.4 m of a 1,200 m volume). Past it the cascades hold only cut-outs and
+/// small casters (to 100 m) and nothing at all beyond, so a building threw no shaft there. At most 48 x 27 x 64 x 2 rays a
+/// frame. The switch sets FOG_SUN_TRACED too.
+const FOG_TRACED_FAR: bool = false;
+/// `SOMNIUM_FOG_SKY_TRACED=1` (light_switches.rs, 4 Dec 2026, B5). The air's sky light (Rayleigh and Mie times the
+/// multiscatter LUT) took no visibility at all, and the fog's took the sun's shadow as a stand-in: in a hall whose
+/// walls were truly dark (B1) ten metres of air under an open sky's light was as bright as the walls, a blue-grey
+/// veil. Within cascade 2's reach both take one cosine ray up instead (`fog_sky_visibility`); the jitter and the
+/// history blend smooth it as they smooth the rest.
+const FOG_SKY_TRACED: bool = false;
+
+/// Whether one cosine-weighted ray about +Y from the sample escapes (300 m, opaque casters, as GI's sky ray). Without
+/// the TLAS, `fallback`.
+fn fog_sky_visibility(world_pos: vec3<f32>, fallback: f32, seed: u32) -> f32 {
+    var seen = fallback;
+    //!if LOCAL_SHADOWS
+    var h = seed * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    let u1 = f32(h & 0xffffu) / 65536.0;
+    let u2 = f32(h >> 16u) / 65536.0;
+    let r = sqrt(u1);
+    let phi = 6.28318530718 * u2;
+    let d = vec3<f32>(r * cos(phi), sqrt(max(1.0 - u1, 0.0)), r * sin(phi));
+    var rq: ray_query;
+    rayQueryInitialize(&rq, fog_accel, RayDesc(0x5u, 0x1u, 0.05, 300.0, world_pos, d));
+    rayQueryProceed(&rq);
+    seen = select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
+    //!endif
+    return seen;
+}
+
 /// Fog density at a world height, with an exponential falloff so it pools in
 /// valleys rather than filling the sky.
 fn fog_density_at(world_y: f32) -> f32 {
@@ -429,7 +489,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // They only match at screen centre; using t selected a wrong
                 // cascade toward the edges and made shafts appear absent.
                 let view_depth = max(-(vol.view * vec4<f32>(world_pos, 1.0)).z, 0.0);
-                let shadow_vis = volume_sun_visibility(world_pos, view_depth);
+                let shadow_vis = volume_sun_visibility(world_pos, view_depth)
+                    * fog_traced_visibility(world_pos, view_depth);
                 // "Shaft amount" is contrast, not a global light multiplier.
                 // Multiplying all lit froxels made the enabled image globally
                 // brighter; auto exposure then normalized that shift and made
@@ -445,12 +506,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // a closed room glowed with the whole sky (the Forest lodge).
                 sky_vis = mix(1.0, shadow_vis, saturate(vol.fog_sky_occlusion));
             }
+            // FOG_SKY_TRACED (B5): within cascade 2's reach the air and the fog see the sky by one ray up.
+            var air_sky_vis = 1.0;
+            if FOG_SKY_TRACED {
+                let sky_depth = max(-(vol.view * vec4<f32>(world_pos, 1.0)).z, 0.0);
+                if sky_depth < vol_light.cascade_splits.z {
+                    let seed = (gid.x + gid.y * 64u + (slice * VOL_STEPS_PER_SLICE + step) * 4096u) ^ (vol.frame * 2654435761u);
+                    air_sky_vis = fog_sky_visibility(world_pos, sky_vis, seed);
+                    sky_vis = air_sky_vis;
+                }
+            }
             sun_vis *= cloud_sun_at(world_pos);
             multiscatter = multiscatter * sky_through + sky_clouds;
 
             var step_scatter = (scatter_rayleigh * rayleigh + scatter_mie * mie)
                 * sun_transmittance * sun_vis
-                + (scatter_rayleigh + scatter_mie) * multiscatter;
+                + (scatter_rayleigh + scatter_mie) * multiscatter * air_sky_vis;
 
             // ── Fog medium and shafts (24U) ─────────────────────────────────
             let fog = fog_density_at(world_pos.y);
@@ -511,7 +582,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let glow = sample_multiscatter_twilight(multiscatter_lut, lut_sampler, sample_r, planet_dir.y) * sky_through;
                 let cos_p = dot(ray_dir, planet_dir);
                 var planet_scatter = (scatter_rayleigh * rayleigh_phase(cos_p) + scatter_mie * mie_phase(cos_p)) * through_air
-                    + (scatter_rayleigh + scatter_mie) * glow;
+                    + (scatter_rayleigh + scatter_mie) * glow * air_sky_vis;
                 if fog > 0.0 {
                     planet_scatter += vec3<f32>(fog * hg_phase(cos_p, vol.fog_asymmetry)) * through_air
                         + vec3<f32>(fog) * glow * sky_vis * vol.fog_skylight;

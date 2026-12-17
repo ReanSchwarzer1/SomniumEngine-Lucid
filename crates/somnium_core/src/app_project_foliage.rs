@@ -9,7 +9,9 @@ impl<G: GameApp> Engine<G> {
     /// A streamed world's first frame loaded every palette source it drew, one after another, on the main thread: at
     /// Monargent that frame took over a minute after the first fill's ninety seconds, and each tile that came into
     /// reach afterwards stalled a frame for its new kinds (Sunscar, 12 Nov 2026).
-    fn palette_source(&mut self, source: &std::path::Path, leaves_by_material: bool) -> Option<bool> {
+    ///
+    /// `ordered`: a cooked tree hierarchy (`tree_hier.rs`), whose triangles keep the file's order and are not traced.
+    fn palette_source(&mut self, source: &std::path::Path, leaves_by_material: bool, ordered: bool) -> Option<bool> {
         if self.project_foliage_sources.contains_key(source) {
             return Some(true);
         }
@@ -28,7 +30,11 @@ impl<G: GameApp> Engine<G> {
                 // A turn at the cells' gate: the palette and the cells read as many at once between them.
                 let _turn = gate.take();
                 let read = somnium_asset::load_gltf(&path).map_err(|error| error.to_string()).map(|scene| {
-                    let prepared = somnium_renderer::SomniumRenderer::prepare_scene_for(&scene, None, compressing);
+                    let prepared = if ordered {
+                        somnium_renderer::SomniumRenderer::prepare_scene_ordered_for(&scene, None, compressing)
+                    } else {
+                        somnium_renderer::SomniumRenderer::prepare_scene_for(&scene, None, compressing)
+                    };
                     (scene, prepared)
                 });
                 let _ = send.send(read);
@@ -83,6 +89,61 @@ impl<G: GameApp> Engine<G> {
             }
         }
         !self.palette_reads.is_empty()
+    }
+
+    /// `SOMNIUM_TREE_HIER=1`: a streamed world's kinds with a cooked tree hierarchy (`tree_hier.rs`) go to the tree
+    /// renderer once their own mesh is in, the hierarchy's glTF is uploaded and the renderer has its tree pass (from
+    /// its first frame); until then, and for every other kind, nothing changes. Their own meshes still load as ever:
+    /// they cast the kind's shadows.
+    pub(super) fn pump_tree_hier(&mut self) {
+        if !crate::tree_hier::enabled() || self.cell_streamer.key.is_none() {
+            return;
+        }
+        let config = &self.config;
+        let kinds = self.tree_hier.get_or_insert_with(|| crate::tree_hier::load(config.project_root.as_deref()));
+        let pending: Vec<(u16, crate::tree_hier::HierKind)> = kinds
+            .iter()
+            .filter(|&(&kind, _)| {
+                let k = usize::from(kind);
+                !self.foliage_batches.hier.get(k).copied().unwrap_or(false)
+                    && self.foliage_meshes.get(k).is_some_and(Option::is_some)
+            })
+            .map(|(&kind, hier)| (kind, hier.clone()))
+            .collect();
+        for (kind, hier) in pending {
+            match self.palette_source(&hier.gltf, false, true) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    if let Some(kinds) = self.tree_hier.as_mut() {
+                        kinds.remove(&kind);
+                    }
+                    continue;
+                }
+            }
+            let Some(renderer) = self.renderer.as_mut().filter(|r| r.trees_on()) else { return };
+            let parts: Vec<(u32, u32, u32)> = self.project_foliage_sources[&hier.gltf]
+                .iter()
+                .map(|p| (p.material_id, p.vertex_offset, p.index_offset))
+                .collect();
+            let variant = std::fs::read(&hier.sidecar)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .and_then(|sidecar| crate::tree_hier::tree_variant(&sidecar, hier.variant, &parts));
+            if variant.is_some_and(|variant| renderer.set_tree_variant(u32::from(kind), &variant)) {
+                let marks = &mut self.foliage_batches.hier;
+                if marks.len() <= usize::from(kind) {
+                    marks.resize(usize::from(kind) + 1, false);
+                }
+                marks[usize::from(kind)] = true;
+                info!(kind, gltf = %hier.gltf.display(), variant = hier.variant, "Tree renderer draws the kind");
+            } else {
+                warn!(kind, sidecar = %hier.sidecar.display(), "Tree hierarchy sidecar did not read; the kind draws as before");
+                if let Some(kinds) = self.tree_hier.as_mut() {
+                    kinds.remove(&kind);
+                }
+            }
+        }
     }
 
     /// Ask for the palette meshes the terrains in the world draw (their painted kinds, and the cover their ground set
@@ -185,7 +246,7 @@ impl<G: GameApp> Engine<G> {
             ];
             for (source, own) in wanted {
                 let Some(source) = source else { continue };
-                match self.palette_source(source, own) {
+                match self.palette_source(source, own, false) {
                     Some(true) => {}
                     Some(false) => waiting = true,
                     // Its own mesh did not read: the kind is not drawn. A far form that did not read is left out

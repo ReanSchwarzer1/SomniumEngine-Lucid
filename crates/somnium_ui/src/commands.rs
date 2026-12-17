@@ -2526,6 +2526,20 @@ pub fn fuzzy_score(text: &str, query: &str) -> Option<i64> {
     let text = text.to_ascii_lowercase();
     let query = query.to_ascii_lowercase();
     let bytes = text.as_bytes();
+    // The query found whole outranks any scattered match, and a whole word most: typed "snow", Enter must pick
+    // "Weather: Snow", not "Sun Only" (s-n-o from its first letters) or "Single-pass Downsample". (3 Dec 2026: the
+    // developer's "when i ctrl + p and select a weather it doesnt happen".)
+    // Rows that hold it alike are told apart by where it stands and how long the row is, not by stray letters before
+    // it (the length coarsely, so rows that differ by a few letters still fall to recency): typed "rain", "Weather: Rain" comes before "Go to The rain well near the Hospice of the Wall" (4 Dec).
+    let whole = text.match_indices(query.as_str()).map(|(at, _)| {
+        let starts = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let ends = bytes.get(at + query.len()).is_none_or(|after| !after.is_ascii_alphanumeric());
+        let at = i64::try_from(at.min(60)).unwrap_or(60);
+        300 + if starts { 100 } else { 0 } + if starts && ends { 100 } else { 0 } - at
+    }).max();
+    if let Some(whole) = whole {
+        return Some(whole - i64::try_from(text.len().min(160) / 32).unwrap_or(5));
+    }
     let mut cursor = 0usize;
     let mut score = 0i64;
     let mut previous = None;
@@ -3124,6 +3138,38 @@ mod tests {
             fuzzy_score("Save Scene", "ss").unwrap()
                 > fuzzy_score("Toggle Shading", "ss").unwrap_or(i64::MIN)
         );
+    }
+
+    /// Typed "snow" and Enter in his Edit (4 Dec 02:44) ran "Sun Only": the scattered match at the text's start beat
+    /// "Weather: Snow". A row that holds the word whole comes first; a whole word before a part of one.
+    #[test]
+    fn a_word_typed_whole_ranks_its_row_first() {
+        let snow = fuzzy_score("Weather: Snow Panel sunscar.weather.snow", "snow").unwrap();
+        for other in ["Sun Only editor.view.sun_only", "Single-pass Downsample editor.view.downsample", "Show Content Drawer editor.window.content"] {
+            assert!(snow > fuzzy_score(other, "snow").unwrap_or(i64::MIN), "{other}");
+        }
+        let thunder = fuzzy_score("Weather: Thunderstorm overhead Panel sunscar.weather.thunder", "thunderstorm").unwrap();
+        assert!(thunder > fuzzy_score("Weather: Event: a thunderstorm ahead Panel sunscar.weather.event.thunderstorm", "thunderstorm").unwrap());
+        let sky = fuzzy_score("Sky: Storm editor.sky.storm", "storm").unwrap();
+        assert!(sky > fuzzy_score("Weather: Thunderstorm overhead Panel sunscar.weather.thunder", "storm").unwrap());
+    }
+
+    /// Typed "rain" (4 Dec 03:43, his Edit): four "Go to The rain well" places came before "Weather: Rain", so Enter
+    /// moved the camera to a cave. Of rows that hold the word whole, the nearer word and the shorter row come first,
+    /// and a row holding it whole still beats any scattered match.
+    #[test]
+    fn of_rows_holding_the_word_the_nearer_and_shorter_comes_first() {
+        let rain = fuzzy_score("Weather: Rain Panel sunscar.weather.rain", "rain").unwrap();
+        for place in [
+            "Go to The rain well near the Hospice of the Wall Panel cave sunscar.place.cave.rain_well_hospice",
+            "Go to The rain well near Dar Shir Panel cave sunscar.place.cave.rain_well_dar_shir",
+            "Go to The rain well near Aurelfont Panel cave sunscar.place.cave.rain_well_aurelfont",
+        ] {
+            assert!(rain > fuzzy_score(place, "rain").unwrap(), "{place}");
+        }
+        let event = fuzzy_score("Weather: Event: a rain bomb ahead Panel sunscar.weather.event.rain_bomb", "rain").unwrap();
+        assert!(rain > event);
+        assert!(event > fuzzy_score("Ray-traced Terrain editor.view.rt_terrain", "rain").unwrap_or(i64::MIN));
     }
 
     #[test]

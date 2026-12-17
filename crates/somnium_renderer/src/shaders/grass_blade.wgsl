@@ -14,6 +14,10 @@
 //   7     bend (6 bits) | stiffness (4) << 6 | root occlusion (4) << 10 | segments - 1 (2) << 14 | seed (8) << 16
 //         (segments 4: a tiller, leaves from one root, one triangle each: `grass_corner`)
 //
+// Two flags ride on signs, so the record stays real numbers (3 Dec 2026, `SOMNIUM_GRASS_REAL`): height < 0 is a seed
+// stem with a head (its top segment widened), width < 0 a blade grown with the variation on (its own taper, the gust
+// field). `SOMNIUM_GRASS_REAL=0` writes both positive: the blade is built exactly as before.
+//
 // The visibility buffer names a blade's triangle as (grass instance + 1, slot << 3 | triangle).
 // A blade of S segments is a strip of 2S + 1 points (pairs up the blade, one at the tip): 2S - 1 triangles, triangle
 // k on points k, k + 1, k + 2. Its winding alternates; the blade is two-sided.
@@ -34,6 +38,10 @@ struct GrassBlade {
     root_ao: f32,
     segments: u32,
     seed: u32,
+    /// Grown with `SOMNIUM_GRASS_REAL` on (the width's sign).
+    real: bool,
+    /// A seed stem with a head (the height's sign).
+    head: bool,
 }
 
 struct GrassVertex {
@@ -49,8 +57,10 @@ fn grass_int(x: f32) -> u32 {
 fn grass_decode(a: vec4<f32>, b: vec4<f32>) -> GrassBlade {
     var g: GrassBlade;
     g.root = a.xyz;
-    g.height = a.w;
-    g.width = b.x;
+    g.height = abs(a.w);
+    g.head = a.w < 0.0;
+    g.width = abs(b.x);
+    g.real = b.x < 0.0;
     let fl = grass_int(b.y);
     g.facing = f32(fl & 0xffffu) * (6.2831855 / 65536.0);
     g.lean = f32((fl >> 16u) & 255u) * (1.5707964 / 255.0);
@@ -66,7 +76,12 @@ fn grass_decode(a: vec4<f32>, b: vec4<f32>) -> GrassBlade {
     return g;
 }
 
-/// The record's second half (words 4..7); the first is (root, height).
+/// The record's first half: (root, height), the height negative for a head.
+fn grass_encode_head(g: GrassBlade) -> vec4<f32> {
+    return vec4<f32>(g.root, select(g.height, -g.height, g.head));
+}
+
+/// The record's second half (words 4..7), the width negative for a blade grown with the variation on.
 fn grass_encode_tail(g: GrassBlade) -> vec4<f32> {
     let facing = u32(fract(g.facing / 6.2831855) * 65535.0 + 0.5);
     let lean = u32(clamp(g.lean / 1.5707964, 0.0, 1.0) * 255.0 + 0.5);
@@ -77,7 +92,8 @@ fn grass_encode_tail(g: GrassBlade) -> vec4<f32> {
         | (u32(clamp(g.root_ao, 0.0, 1.0) * 15.0 + 0.5) << 10u)
         | ((clamp(g.segments, 1u, 4u) - 1u) << 14u)
         | ((g.seed & 255u) << 16u);
-    return vec4<f32>(g.width, f32(facing | (lean << 16u)), f32(c.x | (c.y << 8u) | (c.z << 16u)), f32(m));
+    return vec4<f32>(select(g.width, -g.width, g.real), f32(facing | (lean << 16u)), f32(c.x | (c.y << 8u) | (c.z << 16u)),
+                     f32(m));
 }
 
 /// Triangles in a blade of `segments` segments (a tiller: five leaves at most, as many as its class draws).
@@ -102,9 +118,45 @@ fn grass_seg_t(segments: u32, j: u32) -> f32 {
     return f32(j) / f32(segments);
 }
 
+/// Smooth value noise in 0..1 on a unit grid (grass_gen.wgsl's `patch_noise` is not included here).
+fn grass_noise(p: vec2<f32>, seed: u32) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let h00 = grass_leaf_hash(bitcast<u32>(i.x) ^ grass_leaf_hash(bitcast<u32>(i.y) ^ seed));
+    let h10 = grass_leaf_hash(bitcast<u32>(i.x + 1) ^ grass_leaf_hash(bitcast<u32>(i.y) ^ seed));
+    let h01 = grass_leaf_hash(bitcast<u32>(i.x) ^ grass_leaf_hash(bitcast<u32>(i.y + 1) ^ seed));
+    let h11 = grass_leaf_hash(bitcast<u32>(i.x + 1) ^ grass_leaf_hash(bitcast<u32>(i.y + 1) ^ seed));
+    let s = 1.0 / 16777216.0;
+    let a = f32(h00 >> 8u) * s;
+    let b = f32(h10 >> 8u) * s;
+    let c = f32(h01 >> 8u) * s;
+    let d = f32(h11 >> 8u) * s;
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 /// The wind a blade takes, from its material's (`[bend, flutter]`): a stiff reed bends less than lodged straw.
+/// With the variation on, a gust field about 7 m across scales it by place (0.45x to 1.55x, mean 1): the travelling
+/// gust front of `wind.wgsl` then sweeps patches of the sward, not the whole of it in one band. Timeless, so the
+/// velocity pass (which takes the same function) stays exact.
 fn grass_wind(g: GrassBlade, base_bend: f32, base_flutter: f32) -> vec2<f32> {
-    return vec2<f32>(base_bend * mix(1.6, 0.35, g.stiffness), base_flutter * mix(1.0, 0.3, g.stiffness));
+    var w = vec2<f32>(base_bend * mix(1.6, 0.35, g.stiffness), base_flutter * mix(1.0, 0.3, g.stiffness));
+    if g.real {
+        w *= mix(0.45, 1.55, grass_noise(g.root.xz / 7.0, 0x6a09e667u));
+    }
+    return w;
+}
+
+/// Where a seed stem's pairs lie: a thin shaft to 0.62 and the head widest at 0.80 (a spindle over the top third);
+/// a flower's shaft runs to 0.93 and its head is widest at 0.965 (a dot on the tip). The tip is a point.
+fn grass_head_t(j: u32, flower: bool) -> f32 {
+    if j == 0u {
+        return 0.0;
+    }
+    if flower {
+        return select(0.965, 0.93, j == 1u);
+    }
+    return select(0.80, 0.62, j == 1u);
 }
 
 /// Point `j` of the blade's strip (0 .. 2 * segments): world position with the wind at `clock`, its normal rounded
@@ -118,7 +170,12 @@ fn grass_strip_vertex(g: GrassBlade, j: u32, clock: f32, wind: vec4<f32>, eye: v
     // Straight (bend 0) to arched (1): rising steeply from the root and curling over to the tip.
     let ctrl = mix(0.5 * (g.root + tip), g.root + up * (0.75 * g.height), g.bend);
     let at_tip = j >= 2u * g.segments;
-    let t = select(grass_seg_t(g.segments, j >> 1u), 1.0, at_tip);
+    // A head is drawn only on a three-segment stem (gen sets it so): pairs at 0, 0.72 and 0.86.
+    let head = g.head && g.segments == 3u;
+    var t = select(grass_seg_t(g.segments, j >> 1u), 1.0, at_tip);
+    if head && !at_tip {
+        t = grass_head_t(j >> 1u, (g.seed & 128u) != 0u);
+    }
     let omt = 1.0 - t;
     var p = omt * omt * g.root + 2.0 * t * omt * ctrl + t * t * tip;
     let tangent = normalize(2.0 * omt * (ctrl - g.root) + 2.0 * t * (tip - ctrl) + vec3<f32>(0.0, 1e-6, 0.0));
@@ -130,7 +187,18 @@ fn grass_strip_vertex(g: GrassBlade, j: u32, clock: f32, wind: vec4<f32>, eye: v
         // without this the sward thinned by a fifth where blades turn to one triangle at 24 m (the lead, 21:42: a
         // darker band near 20 m).
         let area = select(select(1.0, 1.035, g.segments == 2u), 1.29, g.segments == 1u);
-        p += side * (s * 0.5 * g.width * area * (1.0 - t * t));
+        var half = 0.5 * g.width * area * (1.0 - t * t);
+        if g.real {
+            // Each blade its own taper: from nearly straight-sided (t^3) to a spear (t^1.4), by its seed.
+            let k = mix(1.4, 3.0, f32(g.seed & 15u) / 15.0);
+            half = 0.5 * g.width * area * (1.0 - pow(max(t, 1e-4), k));
+        }
+        if head {
+            // A thin shaft, then a seed head under twice its width (four times read as confetti, fr_grass1) or a
+            // flower eight times it (a stalk is about 2 mm: a 16 mm flower).
+            half = select(0.5 * g.width, select(0.9, 4.0, (g.seed & 128u) != 0u) * g.width, (j >> 1u) == 2u);
+        }
+        p += side * (s * half);
         n = normalize(n + side * (0.45 * s));
         u = 0.5 + 0.5 * s;
     }

@@ -18,6 +18,9 @@
 //! Opt-in with `SOMNIUM_FOLIAGE_BATCHES=1`. A terrain with an LOD falloff curve keeps the per-instance path (the
 //! curve scales every copy every frame). What batches do not have is listed in `instance_batch.rs`: no ray-traced
 //! foliage, no virtual shadow pages, two-sided raster.
+//!
+//! A kind the tree renderer draws (`FoliageBatches::hier`, `SOMNIUM_TREE_HIER=1`, 3 Dec 2026) is one tree cell per
+//! ground cell instead, whatever the camera; its batches are kept only for shadows and tracing.
 
 use glam::{Mat4, Vec2};
 use somnium_renderer::instance_batch::{BatchPart, InstanceBatch};
@@ -232,6 +235,11 @@ impl Cells {
 pub(crate) struct Changes {
     pub set: Vec<(u64, InstanceBatch)>,
     pub remove: Vec<u64>,
+    /// A tree renderer kind's batches: shadows and tracing only (`SomniumRenderer::set_shadow_batch`).
+    pub shadow_set: Vec<(u64, InstanceBatch)>,
+    /// Tree cells (`SomniumRenderer::set_tree_cell`): id, kind, every member's placement.
+    pub trees: Vec<(u64, u16, Vec<Mat4>)>,
+    pub remove_trees: Vec<u64>,
 }
 
 /// The foliage batches set on the renderer, by terrain.
@@ -245,7 +253,13 @@ pub(crate) struct FoliageBatches {
     /// Terrains whose frame changed nothing ([`Cells::steady`]): their batches are kept as they are.
     steady: Vec<u32>,
     pub changes: Changes,
+    /// By kind: drawn by the tree renderer (`tree_hier.rs`), whose model is set. Such a kind's cells are tree cells
+    /// (band [`TREE_BAND`]), and its batches go to `shadow_set`.
+    pub hier: Vec<bool>,
 }
+
+/// The band a tree cell's id carries: kinds' own bands stop below it.
+const TREE_BAND: usize = 7;
 
 /// The namespace byte, 16 bits of terrain, 24 of cell (a 131 km square of 32 m cells) and 16 of kind, so every
 /// kind a palette can hold has its own batch in a cell. The kind field carries the band in its top three bits
@@ -307,6 +321,11 @@ impl FoliageBatches {
         let mut reach = vec![f32::NAN; parts.len()];
         let mut signature = vec![0u64; parts.len()];
         let mut farthest = 0.0f32;
+        let hier = |kind: usize| self.hier.get(kind).copied().unwrap_or(false);
+        let mut base = 0xcbf2_9ce4_8422_2325u64 ^ revision.rotate_left(13) ^ instances.len() as u64;
+        for value in model.to_cols_array() {
+            mix(&mut base, value.to_bits());
+        }
         for (kind, list) in parts.iter().enumerate() {
             let Some(list) = list else { continue };
             let r = if list.iter().any(|p| p.far == 0.0) {
@@ -316,9 +335,10 @@ impl FoliageBatches {
             };
             reach[kind] = r;
             farthest = farthest.max(r);
-            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ revision.rotate_left(13) ^ instances.len() as u64;
-            for value in model.to_cols_array() {
-                mix(&mut h, value.to_bits());
+            let mut h = base;
+            // A kind turning to the tree renderer has its batches rebuilt as shadow batches.
+            if hier(kind) {
+                mix(&mut h, 1);
             }
             for p in list {
                 for word in [p.vertex_offset, p.index_offset, p.index_count, p.material_id, u32::from(p.casts_shadow)] {
@@ -341,10 +361,43 @@ impl FoliageBatches {
             mix(&mut all, (*h >> 32) as u32);
             mix(&mut all, r.to_bits());
         }
+        for kind in (0..self.hier.len()).filter(|&kind| hier(kind)) {
+            mix(&mut all, kind as u32);
+        }
         if let Some((c, a, held)) = cells.steady {
             if c == centre && a == all {
                 self.steady.push(terrain);
                 return held;
+            }
+        }
+        let place = |inst: &PaintedFoliage| {
+            model
+                * Mat4::from_scale_rotation_translation(
+                    glam::Vec3::splat(inst.scale),
+                    glam::Quat::from_rotation_y(inst.yaw) * glam::Quat::from_rotation_x(inst.tilt),
+                    inst.position,
+                )
+        };
+        // A tree renderer kind: every occupied cell is one tree cell holding all its members, whatever the camera,
+        // set when its members (or the terrain's foliage or place) change.
+        // ponytail: walks every cell of the terrain on each frame that is not steady (a cell list, no copies); keep
+        // the tree cells' own steady flag if a large terrain shows it.
+        for (cell, list) in cells.cells.iter().enumerate() {
+            for &(kind, start, end, members) in list.iter().filter(|e| hier(usize::from(e.0))) {
+                let key = (terrain, cell as u32, band_kind(kind, TREE_BAND));
+                let mut sig = base;
+                mix(&mut sig, members as u32);
+                mix(&mut sig, (members >> 32) as u32);
+                if self.live.get(&key).is_none_or(|&(old, _, _)| old != sig) {
+                    let placements = cells.order[start as usize..end as usize]
+                        .iter()
+                        .map(|&i| &instances[i as usize])
+                        .filter(|inst| inst.scale > 0.0)
+                        .map(place)
+                        .collect();
+                    self.changes.trees.push((batch_id(terrain, cell as u32, key.2), kind, placements));
+                }
+                self.live.insert(key, (sig, self.frame, 0));
             }
         }
         let span = farthest + KEEP;
@@ -385,7 +438,7 @@ impl FoliageBatches {
         for (gap, far_corner, cell, kind, start, end, member_hash) in wanted {
             let Some(Some(groups)) = grouped.get(usize::from(kind)) else { continue };
             let members = &cells.order[start as usize..end as usize];
-            for (band, (near, far, band_parts)) in groups.iter().enumerate().take(8) {
+            for (band, (near, far, band_parts)) in groups.iter().enumerate().take(TREE_BAND) {
                 // An edge with another band beyond it is a hand-over: the copies near it go in both bands, this one
                 // fading them out past its far edge, or in past its near edge (never both: a middle band fades in).
                 let fade_out = *far > 0.0 && groups.iter().any(|(n, _, _)| n == far);
@@ -442,20 +495,11 @@ impl FoliageBatches {
                             .filter(|i| whole || inside(i))
                             .map(|&i| &instances[i as usize])
                             .filter(|inst| inst.scale > 0.0)
-                            .map(|inst| {
-                                model
-                                    * Mat4::from_scale_rotation_translation(
-                                        glam::Vec3::splat(inst.scale),
-                                        glam::Quat::from_rotation_y(inst.yaw) * glam::Quat::from_rotation_x(inst.tilt),
-                                        inst.position,
-                                    )
-                            })
+                            .map(place)
                             .collect();
                         let n = placements.len() as u32;
-                        self.changes.set.push((
-                            batch_id(terrain, cell, key.2),
-                            InstanceBatch { parts: band_parts.clone(), placements, fade },
-                        ));
+                        let to = if hier(usize::from(kind)) { &mut self.changes.shadow_set } else { &mut self.changes.set };
+                        to.push((batch_id(terrain, cell, key.2), InstanceBatch { parts: band_parts.clone(), placements, fade }));
                         n
                     }
                 };
@@ -473,12 +517,13 @@ impl FoliageBatches {
     /// per-instance path) is removed.
     pub(crate) fn end_frame(&mut self) {
         let frame = self.frame;
-        let remove = &mut self.changes.remove;
+        let (remove, remove_trees) = (&mut self.changes.remove, &mut self.changes.remove_trees);
         let steady = &self.steady;
         self.live.retain(|&(terrain, cell, kind), &mut (_, last, _)| {
             let keep = last == frame || steady.contains(&terrain);
             if !keep {
-                remove.push(batch_id(terrain, cell, kind));
+                let to = if usize::from(kind >> 13) == TREE_BAND { &mut *remove_trees } else { &mut *remove };
+                to.push(batch_id(terrain, cell, kind));
             }
             keep
         });
@@ -677,6 +722,95 @@ mod tests {
         batches.terrain(1, 1, &instances, Mat4::IDENTITY, glam::Vec3::new(40.0, 0.0, 0.0), &parts);
         assert!(batches.steady.is_empty());
         batches.end_frame();
+    }
+
+    /// What a frame asked, comparable: sorted (id, placements) of `set` and `shadow_set`, and the removals.
+    type Asked = (Vec<(u64, usize)>, Vec<(u64, usize)>, Vec<u64>, Vec<(u64, u16, usize)>, Vec<u64>);
+    fn asked(c: &Changes) -> Asked {
+        let sorted = |mut v: Vec<(u64, usize)>| {
+            v.sort_unstable();
+            v
+        };
+        let mut remove = c.remove.clone();
+        remove.sort_unstable();
+        let mut trees: Vec<_> = c.trees.iter().map(|(id, kind, p)| (*id, *kind, p.len())).collect();
+        trees.sort_unstable();
+        (
+            sorted(c.set.iter().map(|(id, b)| (*id, b.placements.len())).collect()),
+            sorted(c.shadow_set.iter().map(|(id, b)| (*id, b.placements.len())).collect()),
+            remove,
+            trees,
+            c.remove_trees.clone(),
+        )
+    }
+
+    fn walk(b: &mut FoliageBatches, instances: &[PaintedFoliage], parts: &[Option<Vec<BatchPart>>], at: f32) -> Asked {
+        let batches = b;
+        batches.begin_frame();
+        batches.terrain(1, 1, instances, Mat4::IDENTITY, glam::Vec3::new(at, 0.0, 0.0), parts);
+        batches.end_frame();
+        asked(&batches.changes)
+    }
+
+    #[test]
+    fn no_hier_kind_asks_what_it_always_did() {
+        let instances = field();
+        let parts = parts_for(50.0, 150.0);
+        let (mut off, mut on) = (FoliageBatches::default(), FoliageBatches { hier: vec![false; 256], ..Default::default() });
+        for at in [0.0, 40.0, 200.0, 5000.0] {
+            let a = walk(&mut off, &instances, &parts, at);
+            assert_eq!(a, walk(&mut on, &instances, &parts, at));
+            assert!(a.1.is_empty() && a.3.is_empty() && a.4.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hier_kind_is_one_tree_cell_per_occupied_cell_whatever_the_camera() {
+        let instances = field();
+        // Kind 131 drawn by the tree renderer: its batches cut to a 30 m shadow distance (as the app does).
+        let mut parts = parts_for(50.0, 150.0);
+        parts[131] = Some(kind_parts(131, &[piece(60, false)], None, None, distances(30.0, 30.0)));
+        let mut hier = vec![false; 256];
+        hier[131] = true;
+        let mut batches = FoliageBatches { hier, ..Default::default() };
+        let (set, shadow, _, trees, _) = walk(&mut batches, &instances, &parts, 0.0);
+        let mut occupied = std::collections::HashMap::<(i32, i32), usize>::new();
+        for i in instances.iter().filter(|i| i.kind == 131) {
+            *occupied.entry(((i.position.x / CELL) as i32, (i.position.z / CELL) as i32)).or_default() += 1;
+        }
+        assert_eq!(trees.len(), occupied.len(), "one tree cell per occupied cell");
+        assert_eq!(trees.iter().map(|t| t.2).sum::<usize>(), 100, "every member, near or far");
+        assert!(trees.iter().all(|t| t.1 == 131 && (t.0 & 0xFFFF) >> 13 == TREE_BAND as u64));
+        assert!(set.iter().all(|(id, _)| id & 0x1FFF == 130), "nothing of the hier kind in `set`");
+        assert!(!shadow.is_empty() && shadow.iter().all(|(id, _)| id & 0x1FFF == 131));
+        // A camera move (past the snap, so the cells are walked again) sets no tree cell; one far off removes none.
+        for at in [40.0, 200.0, 5000.0] {
+            let (_, _, _, trees, remove_trees) = walk(&mut batches, &instances, &parts, at);
+            assert!(trees.is_empty() && remove_trees.is_empty(), "at {at}");
+        }
+        // The terrain gone: its tree cells go.
+        batches.begin_frame();
+        batches.end_frame();
+        assert_eq!(batches.changes.remove_trees.len(), occupied.len());
+    }
+
+    #[test]
+    fn a_kind_turning_hier_loses_its_ordinary_batches() {
+        let instances = field();
+        let parts = parts_for(50.0, 150.0);
+        let mut batches = FoliageBatches::default();
+        let (before, ..) = walk(&mut batches, &instances, &parts, 0.0);
+        let ordinary: Vec<u64> = before.iter().map(|b| b.0).filter(|id| id & 0x1FFF == 131).collect();
+        assert!(!ordinary.is_empty());
+        // Its model loaded: kind 131 turns hier, with no shadow distance (no batches at all).
+        let mut parts = parts;
+        parts[131] = Some(Vec::new());
+        batches.hier = vec![false; 256];
+        batches.hier[131] = true;
+        let (set, shadow, mut remove, trees, _) = walk(&mut batches, &instances, &parts, 0.0);
+        remove.retain(|id| id & 0x1FFF == 131);
+        assert_eq!(remove, { let mut o = ordinary; o.sort_unstable(); o });
+        assert!(set.is_empty() && shadow.is_empty() && !trees.is_empty());
     }
 
     #[test]

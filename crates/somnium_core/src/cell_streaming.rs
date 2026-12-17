@@ -362,6 +362,23 @@ const FAR_REACH: f32 = 4000.0;
 /// Far land loads as if it stood at this share of its distance: 8 km away, it goes with the cells 160 m away.
 const FAR_AHEAD: f32 = 0.02;
 
+/// The near field around `view`: (how many of its cells are done, how many it has). A near cell is no stand-in and
+/// no far land ([`FAR_REACH`]) and lies within `radius` (or its own reach, if shorter). `is_done`: in, or failed for
+/// good (never read again, so nothing to wait for). Far land and stand-ins load whatever the radius, so a still of
+/// something near the eye, waiting for every cell, waited on 268 far cells (Sunscar, the Dial, 4 Dec 2026).
+#[must_use]
+pub fn near_counts(cells: &[CellEntry], view: [f32; 2], radius: f32, is_done: impl Fn(usize) -> bool) -> (u32, u32) {
+    let (mut done, mut near) = (0u32, 0u32);
+    for (index, cell) in cells.iter().enumerate() {
+        let reach = cell.reach.unwrap_or(radius);
+        if cell.partner.is_none() && reach < FAR_REACH && distance_to(cell, view) <= reach.min(radius) {
+            near += 1;
+            done += u32::from(is_done(index));
+        }
+    }
+    (done, near)
+}
+
 /// The most places held at once (DUAL_PROTAGONISTS needs two: a joint mission's two men). Each adds a disc of cells,
 /// and a region's first fills already reach the GPU's memory.
 pub const MAX_HOLDS: usize = 2;
@@ -634,6 +651,8 @@ pub struct CellStreamer {
     pub(crate) queued: usize,
     /// The counts last written to the log (loaded, reading, queued), and when.
     pub(crate) logged: Option<((u32, u32, u32), std::time::Instant)>,
+    /// The near field's counts last written to the log (done, near: [`near_counts`]), and when.
+    pub(crate) near_logged: Option<((u32, u32), std::time::Instant)>,
 }
 
 /// The readers' turnstile: a cell's sources are read side by side, and this bounds how many are being read at once
@@ -889,6 +908,25 @@ mod tests {
 
     fn cell(min: [f32; 2], max: [f32; 2], reach: Option<f32>) -> CellEntry {
         CellEntry { file: PathBuf::from("c.json"), min, max, reach, stands_for: None, partner: None, stand_in: None }
+    }
+
+    #[test]
+    fn the_near_field_counts_only_near_cells_within_the_radius() {
+        // From (0, 0), radius 150: a cell 10 m off (in), a terrain tile underfoot with an 800 m reach (not yet in),
+        // a cell 300 m off, a backdrop 5 km off, a tile 100 m off whose own reach is 50 m, and a stand-in underfoot.
+        let mut cells = vec![
+            cell([10.0, -5.0], [20.0, 5.0], None),
+            cell([-500.0, -500.0], [500.0, 500.0], Some(800.0)),
+            cell([300.0, -5.0], [310.0, 5.0], None),
+            cell([5000.0, 0.0], [6000.0, 1000.0], Some(1.0e6)),
+            cell([100.0, -5.0], [110.0, 5.0], Some(50.0)),
+            cell([-500.0, -500.0], [500.0, 500.0], Some(6000.0)),
+        ];
+        cells[5].partner = Some(1);
+        assert_eq!(near_counts(&cells, [0.0, 0.0], 150.0, |i| i == 0), (1, 2), "the two near cells; one in");
+        assert_eq!(near_counts(&cells, [0.0, 0.0], 150.0, |i| i < 2), (2, 2), "near settled");
+        assert_eq!(near_counts(&cells, [0.0, 0.0], 400.0, |i| i < 2), (2, 3), "a wider radius takes the 300 m cell");
+        assert_eq!(near_counts(&[], [0.0, 0.0], 150.0, |_| false), (0, 0), "no cells: nothing to wait for");
     }
 
     #[test]

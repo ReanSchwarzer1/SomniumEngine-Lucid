@@ -10,6 +10,11 @@
 //   1 five shards: the Heart, 0.55 degrees wide with 53% of the light, and four lesser pieces in a 2 degree circle.
 //   2 the true-size sun: a 32 arcminute disc crossed by two bars 4 and 5 arcminutes wide that take 30% of its light
 //     (the light itself is cut to match: 56,000 of 80,000 lux).
+//   3 the broken sun photographed (sunscar-weather, 4 Dec 2026; the developer: form 1 "looks cartoonish"): a Heart
+//     0.62 degrees wide and five lesser pieces of unequal size strewn unevenly within 2.5 degrees, each a sun's
+//     surface, so each sits at the HDR ceiling and a camera shows it white (postprocess SUN_CLIP); their edges are torn,
+//     not cut, and every piece throws the glare a lens throws round a sun (`piece_glare`), so the light runs between
+//     them and fades into the sky instead of pieces of paper lying on it.
 // The directional light stays one light from the disc's centre, its size the form's disc (so the shadows' penumbra
 // follows it). The lanes drift; they never flicker.
 //
@@ -108,6 +113,113 @@ fn five_shards(p: vec2<f32>, t: f32, px: f32) -> f32 {
     return lit;
 }
 
+/// One piece of form 3 at `q` degrees from its centre: (coverage 0..1, degrees outside its edge, 0 inside). A disc of
+/// `radius` torn by three slow ripples of its rim and broken once along a straight line; `seed` makes each its own.
+/// The rim is soft over at least 0.012 degrees, about a pixel at 55 degrees, so the edge never shimmers.
+fn broken_piece(q: vec2<f32>, radius: f32, seed: f32, px: f32) -> vec3<f32> {
+    // A shard: an irregular convex polygon of five to seven sides, uneven in angle and reach, its corners
+    // rounded by a smooth max, stretched one way (no four-fold sparkle, no point; the lead 20:25).
+    let ca = cos(seed * 2.9);
+    let sa = sin(seed * 2.9);
+    let qr = vec2<f32>(q.x * ca + q.y * sa, (q.y * ca - q.x * sa) * 1.35);
+    let th = atan2(qr.y, qr.x);
+    let n = 5 + i32(floor(fract(seed * 0.618) * 3.0));
+    let sector = 6.2831853 / f32(n);
+    let k = 0.1 * radius;
+    var acc = 0.0;
+    for (var i = 0; i < n; i = i + 1) {
+        let fi = f32(i);
+        let h1 = fract(sin(seed * 12.9898 + fi * 78.233) * 43758.5453);
+        let h2 = fract(sin(seed * 39.3468 + fi * 11.135) * 24634.6345);
+        let phi = seed * 3.0 + (fi + 0.36 * (h1 - 0.5)) * sector;
+        let apo = radius * cos(0.5 * sector) * (0.86 + 0.28 * h2);
+        acc += exp(min((dot(qr, vec2<f32>(cos(phi), sin(phi))) - apo) / k, 80.0));
+    }
+    let ragged = radius * (0.035 * sin(7.0 * th + seed) + 0.018 * sin(17.0 * th + seed * 2.0));
+    let w = max(px, 0.012);
+    let d = min(k * log(acc) - ragged, length(qr) - px);
+    // A soft rim, some 0.12 degrees (a lens never draws a cut-out; the lead 19:22).
+    let edge = max(w * 1.2, 0.025 + 0.06 * radius);
+    let hotc = smoothstep(0.0, 0.5 * radius, -d);
+    let core = 0.74 + 0.26 * hotc;
+    return vec3<f32>((1.0 - smoothstep(-edge, edge, d)) * core, max(d - edge, 0.0), hotc);
+}
+
+/// A lens's glare round a piece of sun, as a share of its surface's radiance, `d` degrees outside its edge: soft over
+/// some 0.15 degrees, then falling about as 1/theta^2, so neighbours' glares merge and the far sky stays the sky's.
+fn piece_glare(d: f32) -> f32 {
+    return 0.55 * exp(-d / 0.05) + 0.4 / (1.0 + (d / 0.12) * (d / 0.12));
+}
+
+/// The broken sun photographed (form 3). `p` degrees from the light's direction, `t` minutes, `s` the span's scale
+/// (1 at 12). (white share 0..1 of the surface, glare share). One round body 1.5 degrees across: its limb clean on
+/// one side, three bites out of the other (the wreck in front); what came off it lies on one trail to the bitten side,
+/// sizes falling off. All in the sun's tangent frame, turning slowly and rigidly.
+fn broken_sun(p: vec2<f32>, t: f32, s: f32, px: f32, low: f32) -> vec4<f32> {
+    let turn = 0.6 + t / 40.0;
+    let u = vec2<f32>(cos(turn), sin(turn));
+    let v = vec2<f32>(-u.y, u.x);
+    let w = max(px, 0.012);
+    // The body: a disc less three bites on the trail's side.
+    let big = 0.75 * s;
+    var d = length(p) - big;
+    var hot = 0.0;
+    var notch = 0.0;
+    var bite_at = array<vec3<f32>, 3>(vec3<f32>(-0.42, 1.15, 0.5), vec3<f32>(0.38, 1.12, 0.4), vec3<f32>(1.05, 1.2, 0.34));
+    for (var k = 0; k < 3; k++) {
+        let b = bite_at[k];
+        let ang = turn + b.x;
+        let q = p - vec2<f32>(cos(ang), sin(ang)) * big * b.y;
+        let phi = atan2(q.y, q.x);
+        let rb = big * b.z * (1.0 + 0.16 * sin(3.0 * phi + f32(k) * 2.1) + 0.08 * sin(7.0 * phi + f32(k) * 3.7)
+            + 0.04 * sin(17.0 * phi + f32(k) * 1.3));
+        d = max(d, rb - length(q));
+        // (c) inside the notch, where the disc was: dark orange, hotter toward the bite's rim, patchy round it.
+        let e = rb - length(q);
+        let aa = max(1.2 * px, 0.02 * s);
+        let inn = smoothstep(-aa, aa, e);
+        notch = max(notch, inn);
+        hot = max(hot, inn * (0.3 + 0.7 * exp(-max(e, 0.0) / (0.06 * s))) * (0.7 + 0.3 * sin(13.0 * phi + f32(k) * 2.3)));
+    }
+    // Only where the disc was: the clean limb keeps no orange.
+    let was_disc = 1.0 - smoothstep(big - 0.02 * s, big + 0.04 * s, length(p));
+    hot *= was_disc;
+    notch *= was_disc;
+    let edge = max(w * 1.5, 0.08);
+    let inside = 1.0 - smoothstep(-edge, edge, d);
+    let lu = clamp(length(p) / big, 0.0, 1.0);
+    // (a) Limb darkening under the clip at the rim, a bloom that starts where it ends.
+    var white = inside * (0.8 + 0.2 * sqrt(1.0 - lu * lu));
+    let dd0 = max(d, 0.0);
+    // A low sun's near glare clips at its warm hue: held back there, or it rings red.
+    var glare = (0.95 * (1.0 - 0.65 * low) * exp(-dd0 / (0.3 * s)) * (1.0 - 0.6 * notch)
+        + 0.7 * piece_glare(2.0 * dd0 / s) * (1.0 - 0.85 * notch)) * (1.0 - inside);
+    // Warmth 0 white .. 1 the limb's colour: glare a little, the limb most.
+    var warmth = mix(mix(0.3, 0.15, low), 0.15 + 0.85 * smoothstep(0.45, 1.0, lu), inside);
+    // The trail: along u, a little off it either way, sizes by a power law.
+    var along = array<f32, 9>(1.95, 2.3, 2.95, 3.05, 3.8, 4.35, 5.15, 5.4, 6.2);
+    var aside = array<f32, 9>(0.3, -0.38, 0.06, -0.72, 0.55, -0.12, 0.82, -0.52, 0.16);
+    var size = array<f32, 9>(0.3, 0.085, 0.2, 0.05, 0.14, 0.07, 0.11, 0.045, 0.15);
+    for (var i = 0; i < 9; i++) {
+        let centre = (u * along[i] + v * (aside[i] + 0.025 * along[i] * along[i])) * s;
+        let r = size[i] * s;
+        let piece = broken_piece(p - centre, r, f32(i) * 1.37 + 0.4, px);
+        // Each piece under the disc, no two alike: some lit faces, some in their own shade.
+        // A low sun's bright sky would swallow them: lifted toward the disc as it sinks, still under it.
+        let h1 = fract(sin(f32(i) * 91.7 + 3.1) * 43758.5453);
+        let h2 = fract(sin(f32(i) * 27.3 + 1.7) * 24634.6345);
+        let bri = mix(0.64 + 0.28 * h1, 0.9, 0.5 * low);
+        white = max(white, piece.x * bri);
+        warmth = mix(warmth, mix(0.3 + 0.4 * h2, 1.0, 1.0 - piece.z), smoothstep(0.0, 0.5, piece.x));
+        // (a) each piece its own tight bloom, by its size and light, at half s6b's reach.
+        let dd = piece.y / s;
+        let amp = bri * (0.45 + 0.4 * sqrt(size[i] / 0.36));
+        let hr = 0.5 * size[i] + 0.04;
+        glare += amp * (0.6 * exp(-dd / (0.15 * size[i] + 0.015)) + 0.08 / (1.0 + (dd / hr) * (dd / hr))) * (1.0 - piece.x);
+    }
+    return vec4<f32>(white, glare, hot, warmth);
+}
+
 /// How far the disc is lifted so it stays at least `floor_lum` (cd/m2): sky_detail's disc is drawn thousands of
 /// times under the sun's true radiance, which is fine against a noon sky but sinks into a sunset sky that is drawn
 /// true, where the real disc still outshines it a hundredfold and the pieces read best. Shading passes a floor only
@@ -124,8 +236,8 @@ fn low_sun_lift(disc: vec3<f32>, floor_lum: f32) -> f32 {
 fn fragmented_sun(dir: vec3<f32>, sun_dir: vec3<f32>, radius: f32, lux: vec3<f32>, beside: vec3<f32>, pole: vec3<f32>,
                   time: f32, variant: i32, floor_lum: f32, span_deg: f32) -> vec3<f32> {
     let c = dot(dir, sun_dir);
-    // Nothing reaches past seven degrees.
-    if c < 0.99254 {
+    // Nothing reaches past seven degrees (form 3's trail and glare: nine).
+    if c < select(0.99254, 0.98769, variant == 3) {
         return vec3<f32>(0.0);
     }
     let east = normalize(cross(pole, sun_dir) + vec3<f32>(1e-5, 0.0, 0.0));
@@ -139,7 +251,33 @@ fn fragmented_sun(dir: vec3<f32>, sun_dir: vec3<f32>, radius: f32, lux: vec3<f32
 
     var light = vec3<f32>(0.0);
     var lanes = vec2<f32>(0.0);
-    if variant == 1 {
+    if variant == 3 {
+        // Each piece is the sun's surface, some 10^9 cd/m2: far over what the HDR target holds, so it is written at
+        // the ceiling (60,000) in the colour the air leaves the sun, and postprocess's SUN_CLIP shows that white. The
+        // glare is a share of the ceiling. Behind the horizon or a cloud the composite dims it under the clip.
+        let s = select(1.0, span_deg / 12.0, span_deg > 0.0);
+        let sun_lum = dot(lux, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let tint = lux / max(sun_lum, 1e-3) * smoothstep(0.0, 200.0, sun_lum);
+        // The surface at the ceiling while the sun is high; as the air takes its light (a low sun) it falls under the
+        // ceiling and takes the air's colour, so its limb and bites show; still at least half the floor over the sky.
+        let share = clamp(sun_lum / 50000.0, 0.0, 1.0);
+        let level_hi = min(max(60000.0 * share * share, 0.4 * floor_lum), 60000.0);
+        // A low sun warms and dims: as the air takes its light the surface falls under the clip, where the sky round
+        // it allows, and takes a deeper air colour.
+        // By the sun's height (3 to 24 degrees): s7 keyed this on the light's share, which a 16:51 sun still passes.
+        let warm = 1.0 - smoothstep(0.05, 0.4, sun_dir.y);
+        let level = mix(level_hi, max(level_hi, 58000.0), warm);
+        let tint_w = tint * mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.68, 0.38), warm);
+        // No step anywhere: all of it fades out between 6.8 and 8.5 degrees.
+        let fade = 1.0 - smoothstep(6.8 * s, 8.5 * s, r);
+        if r < 8.6 * s {
+            let b = broken_sun(p, t, s, px, warm);
+            let c = tint_w * mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.84, 0.62), b.w);
+            light += c / max(max(c.r, c.g), max(c.b, 1e-4)) * level * min(b.x + b.y, 1.0) * fade;
+            light += vec3<f32>(1.0, 0.33, 0.07) * smoothstep(0.0, 200.0, sun_lum) * level * 0.5 * b.z * fade;
+        }
+        light += beside * 0.0006 * exp(-r / 1.5) * sun_hg(c, 0.95) * fade;
+    } else if variant == 1 {
         // The shards keep sky_detail's sun (0.6 cd/m2 per lux for a 0.2667 degree disc) spread over their area, about
         // 1.9 times the Heart's, so the glare they throw is the whole sun's.
         // At a larger span (`s` times the design's) the pieces cover s * s the sky, each dimmed by as much: the glare

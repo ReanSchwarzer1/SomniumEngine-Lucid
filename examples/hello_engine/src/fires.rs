@@ -23,6 +23,15 @@ const OWN_LIGHT: f32 = 1.2;
 /// Two flames this near are one (the same flame in two levels of detail), metres.
 const SAME_SPOT: f32 = 0.05;
 
+/// `SOMNIUM_FLAME_GLARE=1`: a lamp's or a candle's glow is the eye's tight glare round the flame, twice the flame's
+/// height across and gone within that, not a ball of lit air. Unset, the glow is the 0.1-0.34 m discs of 27 Nov, which
+/// at 8 m are a flat 60 px disc round a 3 px flame (the Rocca hall at night, 4 Dec: "here, in real life, lights dont
+/// glow like this", the developer). Open fires never had the glow, so braziers and torches do not change.
+fn flame_glare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOMNIUM_FLAME_GLARE").as_deref() == Ok("1"))
+}
+
 struct Burning {
     carrier: Entity,
     spot: (i32, i32, i32),
@@ -38,6 +47,27 @@ struct Burning {
     lit: Option<bool>,
     /// A fire's (brazier, torch) rather than a lamp's: its light flickers hard.
     open: bool,
+    /// Under a roof (see [`roofed`]): no wind moves its smoke or embers.
+    roofed: bool,
+}
+
+/// A fire under a roof: its place is a building's inside (the city's hero interiors, `<place>_interior`) or names it a
+/// hearth. Its smoke went with the wind and was lit by the open sky's fill, so in the Rocca hall it blew sideways out of
+/// the hearth as a white smear across the room (4 Dec, city-b's rocca_hall2 still).
+fn roofed(world: &World, mut entity: Entity) -> bool {
+    for _ in 0..16 {
+        if world.get::<Name>(entity).is_some_and(|name| {
+            let name = name.as_str();
+            name.ends_with("_interior") || name.to_ascii_lowercase().contains("hearth")
+        }) {
+            return true;
+        }
+        match world.get::<Parent>(entity) {
+            Some(parent) => entity = parent.entity,
+            None => return false,
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -104,6 +134,7 @@ impl Fires {
             for (carrier, flames) in arrived {
                 self.carriers.insert(carrier);
                 let Some(model) = world.get::<WorldTransform>(carrier).map(|w| w.0) else { continue };
+                let roofed = roofed(world, carrier);
                 for flame in flames.iter() {
                     let at = model.transform_point3(flame.base);
                     let spot = spot_of(at);
@@ -119,7 +150,7 @@ impl Fires {
                     // ponytail: a place's own smoke (the Kept's rose brazier) did not show in any still, so every
                     // open fire makes its own column; take `smoke` into account again if the two ever show doubled.
                     let smoked = smoke.iter().any(|p| p.distance(at) <= 1.0) && false;
-                    let fire = burn(world, carrier, model, flame, spot, own, smoked);
+                    let fire = burn(world, carrier, model, flame, spot, own, smoked, roofed);
                     self.burning.push(fire);
                 }
             }
@@ -154,6 +185,10 @@ impl Fires {
                 }
                 fire.lit = Some(lit);
             }
+            if fire.roofed {
+                // Under a roof the draught takes it straight up the hood and the flue; set once, at its making.
+                continue;
+            }
             if let Some(smoke) = fire.smoke
                 && let Some(emitter) = world.get_mut::<ParticleEmitter>(smoke)
             {
@@ -180,6 +215,7 @@ fn burn(
     spot: (i32, i32, i32),
     own: Option<Entity>,
     smoked: bool,
+    roofed: bool,
 ) -> Burning {
     // The model's scale up its height: sizes are in world metres, offsets in the flame's own space.
     let scale = model.y_axis.truncate().length().max(1e-3);
@@ -210,36 +246,51 @@ fn burn(
         // the top (the shader), white-yellow low down, orange, then deep red as they die; a bed of glowing coals
         // under them; sparks; smoke soot-dark close over the flame and lit from below at night.
         let lick = (radius * 0.75).clamp(0.07, 0.22);
-        let fire = ParticleEmitter {
-            additive: true,
-            world_up: true,
-            flame: true,
-            max_particles: 110,
-            spawn_rate: 170.0,
-            lifetime: 0.55,
-            // Thrown wider and fluttering harder, so the licks lean, cross and tear instead of standing in an even
-            // combed crown (the 13 Nov fault, still in p24).
-            initial_speed: 0.4,
-            spread_angle: 0.55,
-            gravity: -1.6,
-            size_start: lick,
-            size_end: lick * 0.2,
-            aspect: 1.7,
-            flutter: 0.38,
-            flutter_hz: 5.0,
-            tip_tint: Vec3::new(1.0, 0.3, 0.06),
-            spawn_extents: [radius * 0.7, 0.0, radius * 0.7],
-            color_over_life: ramp(&[
-                (0.0, [2.2, 1.9, 1.2, 0.0]),
-                (0.08, [2.2, 1.8, 1.0, 0.9]),
-                (0.35, [2.0, 1.1, 0.35, 0.8]),
-                (0.7, [1.3, 0.35, 0.06, 0.55]),
-                (1.0, [0.5, 0.08, 0.01, 0.0]),
-            ]),
-            spawn_accum: seed,
-            ..Default::default()
-        };
-        emitters.push(child(world, "fire: body", lick * 1.7 * 0.4, Some(fire), None));
+        // Three layers, not one: every lick of a single emitter is born the same size and lives the same time, so at
+        // 6 m they stood as a row of like tongues, a comb (p31, 3 Dec, still the 13 Nov fault). A few tall licks
+        // from the middle of the bed, the body round them, short small ones at the rim: the flame peaks in the middle
+        // and its edge is ragged. Unlike in width too (the lead, 3 Dec 19:05): the core's tongues tall and narrow, the
+        // rim's short and broad. (scale of the lick, its height over its width, life s, licks a second, cap, share of
+        // the bed, throw, flutter)
+        let layers = [
+            ("fire: core", 1.45, 2.3, 0.8, 45.0, 40, 0.3, 0.35, 0.3),
+            ("fire: body", 1.0, 1.7, 0.55, 85.0, 50, 0.6, 0.55, 0.38),
+            ("fire: rim", 0.6, 1.1, 0.33, 75.0, 28, 0.8, 0.8, 0.5),
+        ];
+        for (k, (name, scale, aspect, life, rate, cap, bed, throw, flutter)) in layers.into_iter().enumerate() {
+            let size = lick * scale;
+            let fire = ParticleEmitter {
+                additive: true,
+                world_up: true,
+                flame: true,
+                max_particles: cap,
+                spawn_rate: rate,
+                lifetime: life,
+                // Thrown wide and fluttering hard, so the licks lean, cross and tear (the 13 Nov fault, p24).
+                initial_speed: 0.4,
+                spread_angle: throw,
+                gravity: -1.6,
+                size_start: size,
+                size_end: size * 0.2,
+                aspect,
+                flutter,
+                flutter_hz: 5.0 - k as f32,
+                tip_tint: Vec3::new(1.0, 0.3, 0.06),
+                spawn_extents: [radius * bed, 0.0, radius * bed],
+                // A brighter foot (the lead, 3 Dec 19:05): white-yellow where the licks are born, over the coals.
+                color_over_life: ramp(&[
+                    (0.0, [3.4, 2.8, 1.7, 0.0]),
+                    (0.08, [3.2, 2.5, 1.4, 0.95]),
+                    (0.2, [2.5, 1.6, 0.6, 0.85]),
+                    (0.35, [2.0, 1.1, 0.35, 0.8]),
+                    (0.7, [1.3, 0.35, 0.06, 0.55]),
+                    (1.0, [0.5, 0.08, 0.01, 0.0]),
+                ]),
+                spawn_accum: seed + k as f32 * 0.31,
+                ..Default::default()
+            };
+            emitters.push(child(world, name, size * aspect * 0.4, Some(fire), None));
+        }
         let coals = ParticleEmitter {
             additive: true,
             max_particles: 16,
@@ -306,6 +357,29 @@ fn burn(
             spawn_accum: seed,
             ..Default::default()
         };
+        // Under a roof: soot, not lit by a sky it cannot see, thinner and narrower, rising straight into the hood and
+        // gone within its flue (the Rocca hall's white smear, 4 Dec).
+        let smoke = if roofed {
+            ParticleEmitter {
+                lit: false,
+                max_particles: 16,
+                spawn_rate: 4.0,
+                lifetime: 3.0,
+                initial_speed: 0.5,
+                spread_angle: 0.08,
+                size_end: (radius * 3.0).clamp(0.4, 0.8),
+                velocity_bias: [0.0; 3],
+                color_over_life: ramp(&[
+                    (0.0, [0.012, 0.011, 0.01, 0.0]),
+                    (0.15, [0.014, 0.012, 0.011, 0.3]),
+                    (0.6, [0.02, 0.018, 0.016, 0.18]),
+                    (1.0, [0.025, 0.023, 0.02, 0.0]),
+                ]),
+                ..smoke
+            }
+        } else {
+            smoke
+        };
         if smoked {
             None
         } else {
@@ -347,24 +421,48 @@ fn burn(
         // and dim orange points at night" from 20 m, where a 5 cm flame is two pixels). A real lamp at night is seen as
         // its lit glass, not its wick: a few soft warm discs about the flame, growing and fading out of step, so the
         // head of the lamp glows and wavers with the flame. Not on open fires: over a brazier it read as an orb.
-        let glow = ParticleEmitter {
-            additive: true,
-            max_particles: 4,
-            spawn_rate: 5.0,
-            lifetime: 0.7,
-            initial_speed: 0.0,
-            spread_angle: 0.0,
-            gravity: 0.0,
-            size_start: 0.1,
-            size_end: 0.34,
-            // As bright as the flame's own body near it (1.5 x 0.3 was not seen at all, p20 23:13).
-            color_over_life: ramp(&[
-                (0.0, [5.0, 2.6, 0.9, 0.0]),
-                (0.15, [5.0, 2.6, 0.9, 0.4]),
-                (1.0, [3.0, 1.2, 0.3, 0.0]),
-            ]),
-            spawn_accum: seed,
-            ..Default::default()
+        let glow = if flame_glare() {
+            // The glare: twice the flame's height across, a little wider as it fades, warm white at its heart. Two
+            // discs out of step keep it alive with the flame; the light, not the air, lights the wax and the room.
+            let across = (height * 2.0).max(0.03);
+            ParticleEmitter {
+                additive: true,
+                max_particles: 2,
+                spawn_rate: 4.0,
+                lifetime: 0.45,
+                initial_speed: 0.0,
+                spread_angle: 0.0,
+                gravity: 0.0,
+                size_start: across,
+                size_end: across * 1.15,
+                color_over_life: ramp(&[
+                    (0.0, [4.0, 2.8, 1.2, 0.0]),
+                    (0.2, [4.0, 2.8, 1.2, 0.3]),
+                    (1.0, [2.4, 1.2, 0.35, 0.0]),
+                ]),
+                spawn_accum: seed,
+                ..Default::default()
+            }
+        } else {
+            ParticleEmitter {
+                additive: true,
+                max_particles: 4,
+                spawn_rate: 5.0,
+                lifetime: 0.7,
+                initial_speed: 0.0,
+                spread_angle: 0.0,
+                gravity: 0.0,
+                size_start: 0.1,
+                size_end: 0.34,
+                // As bright as the flame's own body near it (1.5 x 0.3 was not seen at all, p20 23:13).
+                color_over_life: ramp(&[
+                    (0.0, [5.0, 2.6, 0.9, 0.0]),
+                    (0.15, [5.0, 2.6, 0.9, 0.4]),
+                    (1.0, [3.0, 1.2, 0.3, 0.0]),
+                ]),
+                spawn_accum: seed,
+                ..Default::default()
+            }
         };
         emitters.push(child(world, "fire: glow", height * 0.6, Some(glow), None));
         None
@@ -378,5 +476,27 @@ fn burn(
         let lamp = LampComponent { switched: true, flicker: if open { 0.45 } else { 0.15 } };
         Some(child(world, "fire: light", height * 0.6, None, Some((light, lamp))))
     });
-    Burning { carrier, spot, made, emitters, smoke, embers, light, lit: None, open }
+    Burning { carrier, spot, made, emitters, smoke, embers, light, lit: None, open, roofed }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fire_in_an_interior_or_a_hearth_is_roofed_and_a_brazier_is_not() {
+        let mut world = World::new();
+        let hall = world.spawn((Name::new("rocca_hall_interior"),));
+        let lod = world.spawn((Name::new("LOD0"), Parent { entity: hall }));
+        let flame = world.spawn((Name::new("kp_flame"), Parent { entity: lod }));
+        assert!(roofed(&world, flame));
+        let hearth = world.spawn((Name::new("kitchen_Hearth_2"),));
+        assert!(roofed(&world, hearth));
+        let piazza = world.spawn((Name::new("monargent_piazza"),));
+        let brazier = world.spawn((Name::new("kp_flame"), Parent { entity: piazza }));
+        assert!(!roofed(&world, brazier));
+        // A place whose name only holds the word inside another is not an interior.
+        let shop = world.spawn((Name::new("interior_paint_shop"),));
+        assert!(!roofed(&world, shop));
+    }
 }

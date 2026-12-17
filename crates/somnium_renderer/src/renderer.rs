@@ -660,6 +660,8 @@ pub struct SomniumRenderer {
     /// GPU grass (`pass/grass.rs`), built once from the project's habitat table (`ensure_grass`).
     pub grass: Option<crate::pass::grass::GrassPass>,
     grass_tried: bool,
+    /// The tree renderer (`pass/tree.rs`), made in the first frame when `SOMNIUM_TREE_HIER=1`.
+    tree_pass: Option<crate::pass::tree::TreePass>,
     /// `SOMNIUM_CULL_STATS=1` reads the indirect args back after each cull
     /// phase and logs how many draws survived. Off by default: the readback
     /// stalls the pipeline waiting on the GPU.
@@ -1472,7 +1474,15 @@ impl SomniumRenderer {
             &vis_pass.depth_view,
         );
         let volumetric_pass =
-            crate::pass::volumetric::VolumetricPass::new(&ctx.device, &shaders, grain_masks.view());
+            crate::pass::volumetric::VolumetricPass::new(
+                &ctx.device,
+                &shaders,
+                grain_masks.view(),
+                raytrace_pass.tlas().filter(|_| {
+                    let s = crate::light_switches::get();
+                    s.fog_traced || s.fog_sky_traced
+                }),
+            );
 
         // Phase CONTROL-M. Built before the shading pass because shading binds
         // its cloud-shadow field, and the field must exist before the bind
@@ -1828,6 +1838,7 @@ impl SomniumRenderer {
             hiz_ready: false,
             grass: None,
             grass_tried: false,
+            tree_pass: None,
             cull_stats: std::env::var("SOMNIUM_CULL_STATS").is_ok_and(|v| v == "1"),
             cull_stats_buffers: None,
             occlusion_off: std::env::var("SOMNIUM_NO_OCCLUSION").is_ok_and(|v| v == "1"),
@@ -2261,6 +2272,21 @@ impl SomniumRenderer {
             use rayon::prelude::*;
             scene.meshes.par_iter().map(|mesh| crate::geometry::prepare_mesh(&mesh.vertices, &mesh.indices)).collect()
         };
+        PreparedScene { textures, meshes }
+    }
+
+    /// [`Self::prepare_scene_for`] for a scene whose meshes keep the file's triangle order
+    /// (`geometry::prepare_mesh_ordered`): a cooked tree hierarchy, drawn by index ranges (`pass/tree.rs`).
+    #[must_use]
+    pub fn prepare_scene_ordered_for(
+        scene: &somnium_asset::LoadedScene,
+        textured: Option<&std::collections::HashSet<usize>>,
+        compressing: bool,
+    ) -> PreparedScene {
+        let (used_textures, is_colour, _) = Self::texture_usage(scene, textured);
+        let used: Vec<usize> = (0..scene.textures.len()).filter(|&index| used_textures[index]).collect();
+        let textures = Self::prepare_textures(scene, &used, &is_colour, compressing);
+        let meshes = scene.meshes.iter().map(|_| crate::geometry::prepare_mesh_ordered()).collect();
         PreparedScene { textures, meshes }
     }
 
@@ -2717,19 +2743,23 @@ impl SomniumRenderer {
             .iter()
             .zip(prepared)
             .map(|(mesh, prepared)| {
+                let ordered = prepared.ordered();
                 let alloc = self
                     .geometry
                     .upload_prepared(&ctx.queue, &mesh.vertices, &mesh.indices, 0, prepared);
                 // Phase 24J: a BLAS describes geometry in object space, so it
                 // is built once here and then referenced by however many
-                // instances place it in the world.
-                self.raytrace_pass.register_mesh(
-                    &ctx.device,
-                    alloc.vertex_offset,
-                    mesh.vertices.len() as u32,
-                    alloc.index_offset,
-                    alloc.index_count,
-                );
+                // instances place it in the world. Not for an ordered mesh (a tree hierarchy holds every level of
+                // the tree at once: `geometry::prepare_mesh_ordered`).
+                if !ordered {
+                    self.raytrace_pass.register_mesh(
+                        &ctx.device,
+                        alloc.vertex_offset,
+                        mesh.vertices.len() as u32,
+                        alloc.index_offset,
+                        alloc.index_count,
+                    );
+                }
                 alloc
             })
             .collect();
@@ -2827,7 +2857,13 @@ impl SomniumRenderer {
         view_data.extend_from_slice(bytemuck::bytes_of(&debug_flag));
         view_data.extend_from_slice(bytemuck::bytes_of(&self.time));
         let tie_slope = crate::pass::visibility::depth_tie_slope(&self.proj_matrix, self.render_height);
-        view_data.extend_from_slice(bytemuck::bytes_of(&[self.fsr_pass.lod_scale(), tie_slope, 0.0]));
+        // The third float: the panes' screen-space reflection, 0 = off (the default), else the frame + 1 (1..64)
+        // for its noise, which has to turn so TAA can average it (transparent.wgsl's glass_ssr reads it as `frame`;
+        // every other shader still names it padding). SOMNIUM_GLASS_SSR=1 turns it on.
+        static GLASS_SSR: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("SOMNIUM_GLASS_SSR").as_deref() == Ok("1"));
+        let frame = if *GLASS_SSR { (self.profiler.frame_index() % 64 + 1) as f32 } else { 0.0 };
+        view_data.extend_from_slice(bytemuck::bytes_of(&[self.fsr_pass.lod_scale(), tie_slope, frame]));
         let mut wind = self.foliage_wind;
         let budget = self.graphics_budget();
         if !budget.foliage_wind {
@@ -2850,12 +2886,20 @@ impl SomniumRenderer {
         self.foliage_wind.strength = strength.max(0.0);
     }
 
-    /// Advance the wind clock by wall time, once per frame.
+    /// Advance the wind clock by wall time, once per frame. Under `SOMNIUM_MOVIE_DIR` each frame is one fixed
+    /// 1/`SOMNIUM_MOVIE_FPS` step instead (the rule of `somnium_core::time::movie_step`, read here because the
+    /// renderer cannot see the core): a movie's plants sway at the film's speed however long a frame took to draw.
     fn tick_wind_clock(&mut self) {
+        static MOVIE_STEP: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
+            std::env::var_os("SOMNIUM_MOVIE_DIR")?;
+            let fps = std::env::var("SOMNIUM_MOVIE_FPS").ok().and_then(|v| v.parse::<f32>().ok()).filter(|f| (1.0..=240.0).contains(f));
+            Some(1.0 / fps.unwrap_or(30.0))
+        });
         let now = std::time::Instant::now();
-        let dt = self
-            .wind_clock_at
-            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        let dt = match *MOVIE_STEP {
+            Some(step) if self.wind_clock_at.is_some() => step,
+            _ => self.wind_clock_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1)),
+        };
         self.wind_clock_at = Some(now);
         // Wrapped well before f32 loses the sub-millisecond steps the phase needs.
         self.wind_clock = ((self.wind_clock.0 + dt) % 3600.0, self.wind_clock.0);
@@ -3800,6 +3844,16 @@ impl SomniumRenderer {
     /// copies of a traced mesh join the top level near the eye as a batch's do; a mesh kept out of tracing this frame
     /// ([`Self::exclude_from_tracing`], ground cover) adds none.
     pub fn set_instanced_batch(&mut self, id: u64, batch: &crate::instance_batch::InstanceBatch) {
+        self.instanced_batch(id, batch, false);
+    }
+
+    /// [`Self::set_instanced_batch`] for a batch that only casts shadows and is traced: the view never draws it.
+    /// The tree renderer's kinds keep their shadows and reflections this way (`pass/tree.rs`).
+    pub fn set_shadow_batch(&mut self, id: u64, batch: &crate::instance_batch::InstanceBatch) {
+        self.instanced_batch(id, batch, true);
+    }
+
+    fn instanced_batch(&mut self, id: u64, batch: &crate::instance_batch::InstanceBatch, shadow_only: bool) {
         let fade = crate::instance::foliage_fade(batch.fade);
         let mut slots = Vec::with_capacity(batch.parts.len() * batch.placements.len());
         let mut traced = Vec::new();
@@ -3852,6 +3906,13 @@ impl SomniumRenderer {
                 }
             }
             crate::instance_batch::make_run(&mut slots[start..]);
+            if shadow_only {
+                // A near band past any eye: the view's cull never draws it. The cascades and the top level do not
+                // read the bands.
+                for slot in &mut slots[start..] {
+                    slot.aabb_max[3] = 1e18;
+                }
+            }
         }
         self.instance_batches.set(id, slots, traced);
     }
@@ -3864,6 +3925,41 @@ impl SomniumRenderer {
     /// Remove every instance batch.
     pub fn clear_instance_batches(&mut self) {
         self.instance_batches.clear();
+    }
+
+    /// Whether the tree renderer is on (`pass/tree.rs`: `SOMNIUM_TREE_HIER=1`, from the first frame drawn).
+    #[must_use]
+    pub fn trees_on(&self) -> bool {
+        self.tree_pass.is_some()
+    }
+
+    /// Set or replace tree model `id`. False while the tree renderer is off.
+    pub fn set_tree_variant(&mut self, id: u32, variant: &crate::pass::tree::TreeVariant) -> bool {
+        self.tree_pass.as_mut().map(|trees| trees.set_variant(id, variant)).is_some()
+    }
+
+    /// Set or replace tree cell `id`: a tree of model `variant` at every placement. False when that model is not
+    /// set, or the tree renderer is off.
+    pub fn set_tree_cell(&mut self, id: u64, variant: u32, placements: &[glam::Mat4]) -> bool {
+        self.tree_pass.as_mut().is_some_and(|trees| trees.set_cell(id, variant, placements))
+    }
+
+    /// Remove tree cell `id`. Returns whether there was one.
+    pub fn remove_tree_cell(&mut self, id: u64) -> bool {
+        self.tree_pass.as_mut().is_some_and(|trees| trees.remove_cell(id))
+    }
+
+    /// Remove every tree cell.
+    pub fn clear_tree_cells(&mut self) {
+        if let Some(trees) = self.tree_pass.as_mut() {
+            trees.clear_cells();
+        }
+    }
+
+    /// Tree models, cells and trees set.
+    #[must_use]
+    pub fn tree_stats(&self) -> (usize, usize, usize) {
+        self.tree_pass.as_ref().map_or((0, 0, 0), crate::pass::tree::TreePass::stats)
     }
 
     /// Instance batches set, and the slots (copies of parts) they span, free ones between them included.
@@ -5642,7 +5738,7 @@ impl SomniumRenderer {
             ],
             sun_above: self.sun_above_air.extend(self.sun_wreck.map_or(0.0, |(_, latitude, _)| latitude)).to_array(),
             sun_form: [
-                self.sun_wreck.map_or(0.0, |(form, ..)| form.min(2) as f32),
+                self.sun_wreck.map_or(0.0, |(form, ..)| form.min(3) as f32),
                 f32::from(u8::from(self.sun_wreck.is_some())),
                 self.sun_wreck.map_or(0.0, |(_, _, north)| north.to_radians()),
                 self.sun_wreck_span_deg,
@@ -6007,11 +6103,29 @@ impl SomniumRenderer {
         } else {
             0
         };
-        let instances_grown = self.instances.reserve_extent(&ctx.device, batch_extent);
+        // The tree renderer's instances go past those, written anew every frame (`pass/tree.rs`).
+        if self.tree_pass.is_none() && self.gpu_driven && crate::pass::tree::enabled() {
+            self.tree_pass = Some(crate::pass::tree::TreePass::new(&ctx.device, &self.shaders));
+        }
+        let mut trees_live = self.gpu_driven && self.tree_pass.as_ref().is_some_and(|trees| trees.active());
+        let tree_instance_base = batch_extent.max(self.instances.instances().len());
+        let tree_extent = if trees_live {
+            tree_instance_base + (crate::pass::tree::WALK_CAPACITY + crate::pass::tree::DIRECT_CAPACITY) as usize
+        } else {
+            0
+        };
+        let instances_grown = self.instances.reserve_extent(&ctx.device, batch_extent.max(tree_extent));
         if instances_grown {
             self.global_pool.set_instance_buffer(&ctx.device, &self.instances.buffer);
         }
         let instance_stride = std::mem::size_of::<crate::instance::GpuInstanceData>() as u64;
+        if trees_live && tree_extent as u64 * instance_stride > self.instances.buffer.size() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(tree_extent, "the tree renderer's instances do not fit the instance buffer; not drawn");
+            });
+            trees_live = false;
+        }
         if batches_live && batch_extent as u64 * instance_stride > self.instances.buffer.size() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
@@ -6168,12 +6282,16 @@ impl SomniumRenderer {
             } else {
                 0
             };
-            self.indirect.reserve_extent(&ctx.device, batch_args);
+            // The tree renderer's walk writes its draws past those, anew every frame.
+            let walk_arg_base = batch_args.max(self.cluster_args.len());
+            let args_extent =
+                if trees_live { walk_arg_base + crate::pass::tree::WALK_CAPACITY as usize } else { batch_args };
+            self.indirect.reserve_extent(&ctx.device, args_extent);
             self.indirect
                 .upload(&ctx.device, &ctx.queue, &self.cluster_args);
-            self.indirect.set_extent(batch_args);
-            let bounds_grown = self.cull_pass.reserve_extent(&ctx.device, &ctx.queue, batch_args);
-            self.cull_pass.set_extent(batch_args);
+            self.indirect.set_extent(args_extent);
+            let bounds_grown = self.cull_pass.reserve_extent(&ctx.device, &ctx.queue, args_extent);
+            self.cull_pass.set_extent(args_extent);
             let counted_draws = self.counted_draws_active();
             self.cull_pass.update(
                 &ctx.device,
@@ -6218,6 +6336,41 @@ impl SomniumRenderer {
                     self.cull_pass.aabb_buffer(),
                     instances_grown || bounds_grown,
                 );
+            }
+            if trees_live && let Some(trees) = self.tree_pass.as_mut() {
+                use crate::pass::tree::WALK_CAPACITY;
+                trees.prepare(
+                    &ctx.device,
+                    &ctx.queue,
+                    &crate::pass::tree::TreeFrame {
+                        planes: crate::culling::frustum_planes(self.view_proj_forward),
+                        view_proj: self.view_proj_unjittered,
+                        eye: self.camera_pos,
+                        k: self.proj_matrix.y_axis.y.abs() * 0.5 * self.render_height as f32,
+                        hiz_size: self.hiz_pass.size(),
+                        hiz_mips: self.hiz_pass.mip_count(),
+                        // The late passes read the pyramid this frame builds.
+                        hiz_valid: !self.occlusion_off,
+                        walk_instance_base: tree_instance_base as u32,
+                        walk_arg_base: walk_arg_base as u32,
+                        direct_base: tree_instance_base as u32 + WALK_CAPACITY,
+                    },
+                );
+                // Last frame's walk is still in its region: none of it draws.
+                encoder.clear_buffer(
+                    &self.indirect.buffer,
+                    walk_arg_base as u64 * crate::indirect::ARGS_SIZE,
+                    Some(u64::from(WALK_CAPACITY) * crate::indirect::ARGS_SIZE),
+                );
+                self.profiler.begin(&mut encoder, "Tree walk");
+                trees.record_walk(
+                    &ctx.device,
+                    &mut encoder,
+                    &self.instances.buffer,
+                    &self.indirect.buffer,
+                    self.cull_pass.aabb_buffer(),
+                );
+                self.profiler.end(&mut encoder);
             }
             if reuse && !self.cluster_posed.is_empty() {
                 let patches: Vec<_> = self
@@ -6453,6 +6606,25 @@ impl SomniumRenderer {
             self.profiler.end(&mut encoder);
         }
 
+        // ── 6.96 Trees (`pass/tree.rs`) ──────────────────────────────────────
+        // As the grass: cells and trees culled against the final pyramid, every tree's level picked by its size on
+        // screen, drawn into the same visibility buffer and depth. Near trees went through the cull above, a draw
+        // a piece (the walk).
+        if trees_live && let Some(trees) = self.tree_pass.as_ref() {
+            self.profiler.begin(&mut encoder, "Trees");
+            trees.record_late(
+                &ctx.device,
+                &mut encoder,
+                &self.instances.buffer,
+                &self.hiz_pass.view,
+                &self.vis_pass.pipeline_two_sided,
+                &[&self.global_pool.bind_group, &self.vis_pass.cutout_bind_group],
+                &self.vis_pass.view,
+                &self.vis_pass.depth_view,
+            );
+            self.profiler.end(&mut encoder);
+        }
+
         // The Phase 25A-1 terrain depth prepass stood here. It is gone with
         // 25A-2: terrain is drawn by the visibility pass above, which fills the
         // same depth buffer before the acceleration-structure build, ReSTIR and
@@ -6595,6 +6767,21 @@ impl SomniumRenderer {
             // built above and the depth the visibility pass filled, and because
             // shading below consumes its result.
             if let Some(tlas) = self.raytrace_pass.tlas() {
+                // `SOMNIUM_NIGHT_TRACED=1` (light_switches.rs): with the sun more than 6 degrees under, the one traced ray
+                // goes to the night's light (the planet, else the moon) and shading.wgsl's NIGHT_TRACED shadows that light
+                // with it, by the same test. The sun gives nothing then, so no ray is added.
+                let (traced_dir, traced_radius) = if !crate::light_switches::get().night_traced
+                    || self.light_direction.y >= -0.1045
+                {
+                    (self.light_direction, self.sun_angular_radius)
+                } else if self.planet.radius > 0.0 {
+                    (self.planet.direction, self.planet.radius)
+                } else {
+                    (
+                        crate::shadow::moon_direction(self.light_direction, (self.time as f64) / 86400.0),
+                        self.sun_angular_radius,
+                    )
+                };
                 self.profiler.begin(&mut encoder, "ReSTIR DI");
                 self.restir_pass.record(
                     &ctx.device,
@@ -6606,8 +6793,8 @@ impl SomniumRenderer {
                     &self.vis_pass.view,
                     self.view_proj_rel,
                     self.camera_pos,
-                    self.light_direction,
-                    self.sun_angular_radius,
+                    traced_dir,
+                    traced_radius,
                     // Debug views 38 and 39 are the lit picture with the traced sun another way: 38 opaque rays, as
                     // before the ground rule; 39 the ground rule alone, which is also what a game gets unless it
                     // sets `SOMNIUM_SUN_CUTOUTS=1`.
@@ -7693,6 +7880,9 @@ impl SomniumRenderer {
                 &self.cloud_pass.shadow_view,
                 &self.cloud_pass.shadow_params,
                 &self.vis_pass.depth_view,
+                &self.volumetric_pass.view,
+                &self.volumetric_pass.sampler,
+                self.shading_pass.volumetric_range_buffer(),
             );
             // The way the eye looks: the middle of the picture, unprojected (reversed depth: 1 near, 0 infinity).
             let inverse = self.view_proj_unjittered_rel.inverse();

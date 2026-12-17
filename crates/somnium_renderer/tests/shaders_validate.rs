@@ -115,6 +115,8 @@ fn every_composed_root_validates() {
         "grass_gen.wgsl",
         "grass_vis.wgsl",
         "cover_census.wgsl",
+        // 3 Dec 2026: the tree renderer (walk, cells, select, layout, scatter).
+        "tree_select.wgsl",
     ] {
         check(root, &shaders.source_or_panic(root));
     }
@@ -227,6 +229,17 @@ fn practical_shadows_compile_only_for_the_ray_query_variant() {
     check("shading+local-shadows", &shaders.source("shading.wgsl", flags).unwrap());
     let portable = shaders.source_or_panic("shading.wgsl");
     assert!(!portable.contains("var local_shadow_accel"));
+    assert!(!portable.contains("enable wgpu_ray_query"));
+}
+
+/// `SOMNIUM_FOG_TRACED=1` builds the fog with the TLAS (pass/volumetric.rs); without it the fog is as it was.
+#[test]
+fn the_traced_fog_compiles_only_for_the_ray_query_variant() {
+    let shaders = Shaders::new();
+    let traced = shaders.source("volumetric.wgsl", somnium_renderer::shaders::define::LOCAL_SHADOWS).unwrap();
+    check("volumetric+fog-traced", &traced);
+    let portable = shaders.source_or_panic("volumetric.wgsl");
+    assert!(!portable.contains("var fog_accel"));
     assert!(!portable.contains("enable wgpu_ray_query"));
 }
 
@@ -376,6 +389,10 @@ fn glass_reads_the_light_grid_its_normal_map_and_the_scene_behind_it() {
     assert!(glass.contains("let bent = refract(-v, g.normal, 1.0 / 1.5);"));
     // Flat glass keeps plain blending, so a pane behind a pane still shows.
     assert!(glass.contains("if g.bend <= 0.0 {"));
+    // The sorted path mirrors the opaque scene by the depth it tests with (read-only), the sky cube elsewhere.
+    assert!(glass.contains("@group(1) @binding(4) var scene_depth: texture_depth_2d;"));
+    assert!(pass.contains("binding: 4,") && pass.contains("TextureSampleType::Depth"));
+    assert!(glass.contains("g.surface = glass_reflect(in, g);"));
     // The weighted path cannot refract: it must not read the scene copy.
     let oit = &glass[glass.find("fn fs_oit(").unwrap()..];
     assert!(!oit.contains("scene_color"));

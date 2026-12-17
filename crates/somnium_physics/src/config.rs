@@ -20,7 +20,9 @@ impl Default for PhysicsConfig {
             // A dressed town is ~1,200 static solids before any dynamic body.
             // At 1,024 every body past the cap was silently refused, so doors
             // and walls late in the scene had no collision at all.
-            max_bodies: 16384,
+            // Sunscar's Celestine loads ~2,900 buildings with ~18,100 collider boxes (3 Dec film): at 16,384
+            // the terrain tiles' own ground was refused. 65,536 costs Jolt about 12 MB of CPU memory.
+            max_bodies: 65536,
             max_body_pairs: 16384,
             max_contact_constraints: 8192,
         }

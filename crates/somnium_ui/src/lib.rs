@@ -1741,6 +1741,12 @@ impl UiManager {
         self.palette_places = places;
     }
 
+    /// The Command Palette is open. Its rows were built when it opened and hold indices into the lists as they were then.
+    #[must_use]
+    pub fn palette_is_open(&self) -> bool {
+        self.palette_open
+    }
+
     /// What the selected terrain's ground set calls each slot (slot by slot, "" where nothing names one; empty with
     /// no terrain selected): the Terrain Tools palette shows these in place of the engine's built-in names.
     pub fn set_terrain_layer_names(&mut self, names: Vec<String>) {
@@ -4718,9 +4724,14 @@ impl UiManager {
         use crate::widgets::command_palette::PaletteCategory as Cat;
 
         let ctx = self.command_context();
+        // A game with its own weather (Sunscar) drives the sky and the weather itself: the engine's four
+        // "Weather: Clear/Drizzle/Storm/Snow" rows show nothing there and share labels with the game's rows (3 Dec:
+        // "when i ctrl + p and select a weather it doesnt happen"), so they leave the palette.
+        let game_weather = self.palette_presets.iter().any(|(_, _, category)| category.eq_ignore_ascii_case("weather"));
         let mut items: Vec<PaletteItem> = crate::commands::registry()
             .commands()
             .iter()
+            .filter(|command| !(game_weather && command.id.starts_with("editor.weather.")))
             .map(|command| {
                 let enablement = command.enabled(&ctx);
                 PaletteItem::command(
@@ -4770,7 +4781,7 @@ impl UiManager {
         // the Authoring panel's Create list.
         for (id, label, category) in &self.palette_presets {
             let key = format!("preset:{id}");
-            let title = if category.is_empty() { label.clone() } else { format!("{category}: {label}") };
+            let title = crate::widgets::command_palette::preset_title(category, label);
             let icon = if category.eq_ignore_ascii_case("weather") {
                 crate::icons::IconId::Weather
             } else {
@@ -10943,6 +10954,48 @@ impl CollapseRules {
 #[cfg(test)]
 mod elysium_tests {
     use super::*;
+
+    /// The corner axis widget hides under the Help page, and a click there is the page's.
+    ///
+    /// Drawn after the widget tree, it showed through the Help page's backdrop and card, and a click on that corner
+    /// of the page switched the view instead (EDITOR_LOOP item 18, seen in every Help capture). In the open, it is
+    /// drawn and clicked as before.
+    #[test]
+    fn the_axis_widget_gives_way_to_the_help_page() {
+        let mut ui = UserInterface::new(1280.0, 720.0);
+        let layout = build_editor_layout(&mut ui, 0, crate::layout_persist::ChromeLayout::default());
+        ui.set_viewport_handle(layout.viewport_handle);
+        ui.perform_layout();
+        // Drawing settles what is shown, as each frame does: a page closed since the last frame is not picked.
+        ui.draw();
+        let viewport = ui.screen_bounds(layout.viewport_handle);
+        ui.set_axis_widget(viewport, [glam::Vec2::X, glam::Vec2::new(0.0, -1.0), glam::Vec2::new(0.6, 0.6)]);
+        // The widget sits in the viewport's bottom-right corner: look for a clickable end there.
+        let corner = crate::types::Rect::new(viewport.x + viewport.w - 100.0, viewport.y + viewport.h - 100.0, 100.0, 100.0);
+        let clickable = |ui: &UserInterface| {
+            (0..50).flat_map(|i| (0..50).map(move |j| (i, j))).any(|(i, j)| {
+                ui.axis_widget_hit(glam::Vec2::new(corner.x + i as f32 * 2.0, corner.y + j as f32 * 2.0)).is_some()
+            })
+        };
+        assert!(clickable(&ui), "with nothing in front of the view, the axis widget is there to click");
+
+        ui.send(UiMessage::new(layout.help_overlay, MessageDirection::ToWidget, PopupMessage::Open));
+        ui.update();
+        ui.perform_layout();
+        ui.draw();
+        let centre = glam::Vec2::new(corner.x + 50.0, corner.y + 50.0);
+        assert!(
+            ui.is_under(ui.hit_test(centre), layout.help_overlay),
+            "the Help page covers the corner, or this test proves nothing"
+        );
+        assert!(!clickable(&ui), "under the Help page the corner's clicks are the page's");
+
+        ui.send(UiMessage::new(layout.help_overlay, MessageDirection::ToWidget, PopupMessage::Close));
+        ui.update();
+        ui.perform_layout();
+        ui.draw();
+        assert!(clickable(&ui), "closed again, the widget is back");
+    }
 
     #[test]
     fn shipped_animation_workspace_contains_both_retained_editors() {

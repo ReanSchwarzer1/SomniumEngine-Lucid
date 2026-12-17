@@ -19,6 +19,7 @@ pub mod grain;
 pub mod grid;
 pub mod cover_census;
 pub mod grass;
+pub mod tree;
 pub mod gtao;
 pub mod hiz;
 pub mod ibl;

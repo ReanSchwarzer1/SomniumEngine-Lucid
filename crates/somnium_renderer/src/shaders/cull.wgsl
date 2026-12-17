@@ -181,6 +181,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    // An argument with no vertices is an empty slot (the tree walk's region is cleared every frame and filled from its
+    // start, `pass/tree.rs`): never drawn, never revived, whatever bounds an earlier frame left beside it.
+    if draws[i].vertex_count == 0u {
+        draws[i].instance_count = 0u;
+        occluded_flags[i] = 0u;
+        return;
+    }
+
     // Phase two revives a draw with the copies phase one had (its flag): an instance batch's run (`make_run`) is
     // one argument for many copies, and reviving it as one would draw only its first.
     var revive = 1u;

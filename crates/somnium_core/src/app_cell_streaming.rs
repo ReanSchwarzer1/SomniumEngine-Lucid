@@ -217,18 +217,50 @@ impl<G: GameApp> Engine<G> {
             component.streamed_entities = entities;
         }
         self.set_cell_status(owner, status);
-        self.log_cell_counts(loaded, pending);
+        self.log_cell_counts(loaded, pending, focus, settings.load_radius);
     }
 
     /// The settled signal (sunscar-engine, 26 Nov 2026): a log line of the cells loaded, being read and waiting for a
     /// reader whenever those change (at most two a second, and always when the last one comes in or the first one
     /// starts), and the frame capture told how many are still coming (`SOMNIUM_CAPTURE_SETTLED`).
-    fn log_cell_counts(&mut self, loaded: u32, reading: u32) {
+    ///
+    /// Beside it, the near field (sunscar-engine, 4 Dec 2026): `cells near: X of Y within R m`, ` (near settled)` once
+    /// every near cell is in ([`cells::near_counts`]), by the same rule. Far land and stand-ins load whatever the
+    /// radius, so a still of something near the eye could wait minutes on them. With `SOMNIUM_CAPTURE_SETTLED_NEAR=1`
+    /// the frame capture waits on the near field only (the far land may still be coming in that still).
+    fn log_cell_counts(&mut self, loaded: u32, reading: u32, focus: Option<glam::Vec3>, radius: f32) {
+        static CAPTURE_NEAR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("SOMNIUM_CAPTURE_SETTLED_NEAR").is_ok_and(|v| v.trim() == "1")
+        });
         let queued = u32::try_from(self.cell_streamer.queued).unwrap_or(u32::MAX);
-        somnium_renderer::capture::set_cells_waiting(reading as usize + queued as usize);
+        let streamer = &self.cell_streamer;
+        let near = focus.filter(|_| !streamer.cells.is_empty()).map(|f| {
+            cells::near_counts(&streamer.cells, [f.x, f.z], radius, |i| {
+                streamer.loaded.contains_key(&i) || streamer.failed.contains_key(&i)
+            })
+        });
+        let waiting = match near {
+            Some((done, near)) if *CAPTURE_NEAR => (near - done) as usize,
+            _ => reading as usize + queued as usize,
+        };
+        somnium_renderer::capture::set_cells_waiting(waiting);
+        let now = std::time::Instant::now();
+        if let Some((done, near)) = near {
+            let due = match self.cell_streamer.near_logged {
+                None => true,
+                Some((last, at)) => {
+                    last != (done, near)
+                        && ((last.0 == last.1) != (done == near) || now.duration_since(at).as_millis() >= 500)
+                }
+            };
+            if due {
+                let tail = if done == near { " (near settled)" } else { "" };
+                tracing::info!(done, near, radius, "cells near: {done} of {near} within {radius:.0} m{tail}");
+                self.cell_streamer.near_logged = Some(((done, near), now));
+            }
+        }
         let counts = (loaded, reading, queued);
         let settled = |c: (u32, u32, u32)| c.1 == 0 && c.2 == 0;
-        let now = std::time::Instant::now();
         let due = match self.cell_streamer.logged {
             None => true,
             Some((last, at)) => {

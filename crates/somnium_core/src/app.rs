@@ -1293,6 +1293,9 @@ pub struct Engine<G: GameApp> {
         )>,
     >,
     import_spawn_at: [f32; 3],
+    /// The cursor's ray when a model was dropped from the Content Drawer: the import lands on the nearest surface
+    /// along it.
+    import_spawn_ray: Option<(glam::Vec3, glam::Vec3)>,
     external_import_job: Option<JobHandle<Vec<(std::path::PathBuf, std::path::PathBuf)>>>,
     /// CONTROL-F: an ordered selection with a primary. Single-selection
     /// call sites read and write `selection.primary`; everything that means
@@ -1398,6 +1401,8 @@ pub struct Engine<G: GameApp> {
     foliage_visit: Vec<usize>,
     /// `SOMNIUM_FOLIAGE_BATCHES=1`: the instance batches painted foliage is drawn with (`foliage_batches.rs`).
     foliage_batches: crate::foliage_batches::FoliageBatches,
+    /// `SOMNIUM_TREE_HIER=1`: the kinds with a cooked tree hierarchy (`tree_hier.rs`), read on first use.
+    tree_hier: Option<std::collections::BTreeMap<u16, crate::tree_hier::HierKind>>,
     /// `somnium.PropSet` entities' batches and colliders (`prop_set.rs`, `app_prop_sets.rs`).
     prop_sets: crate::prop_set::PropSets,
     /// Advances per dab so a held brush keeps generating fresh candidates
@@ -2058,6 +2063,7 @@ impl<G: GameApp + 'static> Engine<G> {
             material_sessions: std::collections::HashMap::new(),
             import_job: None,
             import_spawn_at: [0.0; 3],
+            import_spawn_ray: None,
             external_import_job: None,
             selection: crate::selection::Selection::default(),
             outliner_order: Vec::new(),
@@ -2102,6 +2108,7 @@ impl<G: GameApp + 'static> Engine<G> {
             foliage_grids: std::collections::HashMap::new(),
             foliage_visit: Vec::new(),
             foliage_batches: Default::default(),
+            tree_hier: None,
             prop_sets: Default::default(),
             foliage_stroke_seed: 0,
             foliage_painting: false,
@@ -8427,10 +8434,20 @@ impl<G: GameApp> Engine<G> {
         else {
             return; // cancelled
         };
-        self.queue_import_model(path, [0.0; 3]);
+        self.queue_import_model(path, [0.0; 3], None);
     }
 
-    fn queue_import_model(&mut self, path: std::path::PathBuf, at: [f32; 3]) {
+    /// A model dropped at the cursor (from the Content Drawer, or the editor script's `drop=`): it lands on the
+    /// nearest surface under the cursor; pointing at no surface at all, ten metres out along the cursor.
+    pub(crate) fn drop_model(&mut self, path: std::path::PathBuf, terrain: Option<[f32; 3]>) {
+        let ray = self.cursor_ray();
+        let at = terrain
+            .or_else(|| ray.map(|(origin, direction)| (origin + direction * 10.0).to_array()))
+            .unwrap_or([0.0; 3]);
+        self.queue_import_model(path, at, ray);
+    }
+
+    fn queue_import_model(&mut self, path: std::path::PathBuf, at: [f32; 3], ray: Option<(glam::Vec3, glam::Vec3)>) {
         if self.import_job.is_some() {
             if let Some(ui) = self.ui_manager.as_mut() {
                 ui.push_toast("An import is already running");
@@ -8438,6 +8455,7 @@ impl<G: GameApp> Engine<G> {
             return;
         }
         self.import_spawn_at = at;
+        self.import_spawn_ray = ray;
         let path_str = path.to_string_lossy().to_string();
         let worker_path = path_str.clone();
         let content_root = self.config.content_root.clone();
@@ -8538,6 +8556,13 @@ impl<G: GameApp> Engine<G> {
         material_assets: Vec<somnium_asset::database::AssetId>,
         stamp: Option<import_cache::SourceStamp>,
     ) {
+        // A drop lands on the nearest surface along the cursor's ray at the drop (terrain, a rock, a roof); dropped on a
+        // wall, at its foot.
+        let offset = self
+            .import_spawn_ray
+            .take()
+            .and_then(|(origin, direction)| self.drop_point(origin, direction, &scene))
+            .unwrap_or(glam::Vec3::from_array(self.import_spawn_at));
         let Some((renderer, render_ctx)) = self.renderer.as_mut().zip(self.render_ctx.as_ref())
         else {
             warn!("Cannot import before the renderer is ready");
@@ -8572,9 +8597,10 @@ impl<G: GameApp> Engine<G> {
         }
 
         let count = uploaded.len();
-        let offset = glam::Vec3::from_array(self.import_spawn_at);
-        let mut commands: Vec<Box<dyn crate::editor_commands::EditorCommand>> =
-            Vec::with_capacity(count);
+        // More than one part: one object, its parts under a root at the drop point, so it is picked, moved and
+        // deleted whole.
+        let grouped = count > 1;
+        let mut parts: Vec<EntitySnapshot> = Vec::with_capacity(count);
         let source_path = std::path::Path::new(&path_str);
         let source = self
             .config
@@ -8611,7 +8637,7 @@ impl<G: GameApp> Engine<G> {
                     ]),
                 )],
                 transform: Some(Transform {
-                    translation: translation + offset,
+                    translation: if grouped { translation } else { translation + offset },
                     rotation,
                     scale,
                 }),
@@ -8644,16 +8670,32 @@ impl<G: GameApp> Engine<G> {
                 parent: None,
                 children: None,
             };
-            commands.push(Box::new(CreateEntityCmd::new(snapshot)));
+            parts.push(snapshot);
         }
-        self.undo_stack.push(
+        let command: Box<dyn crate::editor_commands::EditorCommand> = if grouped {
+            let mut root = parts[0].clone();
+            root.reflected = Vec::new();
+            root.mesh = None;
+            root.mat = None;
+            root.name = Some(Name::new(
+                &source_path.file_stem().map_or("Model".into(), |stem| stem.to_string_lossy()),
+            ));
+            root.transform = Some(Transform {
+                translation: offset,
+                rotation: glam::Quat::IDENTITY,
+                scale: glam::Vec3::ONE,
+            });
+            Box::new(crate::editor_commands::CreateModelCmd::new(root, parts))
+        } else {
             Box::new(crate::editor_commands::CommandGroup::new(
                 "Import Model",
-                commands,
-            )),
-            &mut self.world,
-            &mut self.selection.primary,
-        );
+                parts
+                    .into_iter()
+                    .map(|snapshot| Box::new(CreateEntityCmd::new(snapshot)) as Box<dyn crate::editor_commands::EditorCommand>)
+                    .collect(),
+            ))
+        };
+        self.undo_stack.push(command, &mut self.world, &mut self.selection.primary);
 
         info!("Imported {} ({} mesh nodes)", path_str, count);
         self.scene_dirty = true;
@@ -8716,13 +8758,13 @@ impl<G: GameApp> Engine<G> {
         let mut state = tod.evaluate();
         // A sun on the solar clock: the snow turns from the climate's sun (the fixed-sun fields), not the hour's, and
         // while the clock runs the sky light and the clouds' capture follow the sun in small steps (renderer.rs).
-        // The sun seen through the Lid's wreck: its form from the clock, or `SOMNIUM_SUN_FORM` (0..2, -1 whole).
+        // The sun seen through the Lid's wreck: its form from the clock, or `SOMNIUM_SUN_FORM` (0..3, -1 whole).
         static FORM: std::sync::LazyLock<Option<i32>> =
             std::sync::LazyLock::new(|| std::env::var("SOMNIUM_SUN_FORM").ok().and_then(|v| v.trim().parse().ok()));
         let form = FORM.unwrap_or(tod.sun_wreck);
         if let Some(r) = self.renderer.as_mut() {
             #[allow(clippy::cast_sign_loss)]
-            let wreck = (form >= 0).then(|| (form.min(2) as u32, tod.latitude, tod.north_offset));
+            let wreck = (form >= 0).then(|| (form.min(3) as u32, tod.latitude, tod.north_offset));
             r.sun_wreck = wreck;
             r.sun_wreck_span_deg = tod.sun_wreck_span_deg;
             // The light is the form's disc, so the shadows' penumbra follows it: the cut sun a degree wide (1.75 cm a
@@ -8730,6 +8772,8 @@ impl<G: GameApp> Engine<G> {
             r.sun_angular_radius = match wreck {
                 Some((0, ..)) => 0.5_f32.to_radians(),
                 Some((1, ..)) => 0.275_f32.to_radians(),
+                // Form 3's Heart (sky_sun.wgsl `broken_sun`): 0.62 degrees wide at the scene's span of 12.
+                Some((3, ..)) => 0.31_f32.to_radians(),
                 _ => 0.004_654,
             };
         }
@@ -9788,6 +9832,9 @@ impl<G: GameApp> Engine<G> {
         self.pump_palette_reads(Some(std::time::Duration::from_millis(6)));
         let batched = crate::foliage_batches::enabled();
         if batched {
+            self.pump_tree_hier();
+        }
+        if batched {
             self.foliage_batches.begin_frame();
             self.cover_batches.begin_frame();
         }
@@ -9900,16 +9947,23 @@ impl<G: GameApp> Engine<G> {
                     let lod: Option<Vec<_>> = self.foliage_lod_meshes[k].as_ref().map(|m| m.iter().map(piece).collect());
                     let impostor: Option<Vec<_>> =
                         self.foliage_impostor_meshes[k].as_ref().map(|m| m.iter().map(piece).collect());
+                    // The tree renderer draws the kind (`tree_hier.rs`): its batches only cast shadows and are traced,
+                    // so they reach as far as its shadows did (within its old draw distance), with no impostor.
+                    let hier = self.foliage_batches.hier.get(k).copied().unwrap_or(false);
+                    if hier && kind_shadow[k] <= 0.0 {
+                        parts[k] = Some(Vec::new());
+                        continue;
+                    }
                     parts[k] = Some(crate::foliage_batches::kind_parts(
                         kind,
                         &near,
                         lod.as_deref(),
                         impostor.as_deref(),
                         crate::foliage_batches::KindDistances {
-                            cull_sq: kind_cull[k],
+                            cull_sq: if hier { kind_cull[k].min(kind_shadow[k]) } else { kind_cull[k] },
                             shadow_sq: kind_shadow[k],
                             lod_sq: kind_lod[k],
-                            impostor_sq: kind_impostor[k],
+                            impostor_sq: if hier { f32::INFINITY } else { kind_impostor[k] },
                             legacy_lod: lod_distance,
                             legacy_impostor: impostor_distance,
                         },
@@ -10200,6 +10254,16 @@ impl<G: GameApp> Engine<G> {
                 }
                 for (id, batch) in &self.cover_batches.set {
                     r.set_instanced_batch(*id, batch);
+                }
+                // The tree renderer's kinds (`tree_hier.rs`): shadow batches and whole cells of trees.
+                for (id, batch) in &changes.shadow_set {
+                    r.set_shadow_batch(*id, batch);
+                }
+                for id in &changes.remove_trees {
+                    r.remove_tree_cell(*id);
+                }
+                for (id, kind, placements) in &changes.trees {
+                    r.set_tree_cell(*id, u32::from(*kind), placements);
                 }
             }
             slow_foliage_step(u32::MAX, "batch sets", since);
@@ -11674,7 +11738,7 @@ impl<G: GameApp> Engine<G> {
                             .and_then(|id| self.asset_gate.published().and_then(|db| db.get(*id)))
                             .map(|r| r.absolute_path.clone())
                         {
-                            self.queue_import_model(path, at);
+                            self.drop_model(path, at);
                         }
                     }
                     DropRequest::ImportExternal { files, folder } => {

@@ -42,6 +42,7 @@ pub mod snow_map;
 pub mod terrain;
 pub mod texture_pool;
 pub mod timing;
+pub mod tree_lod;
 /// MORROWIND-J step 3: one view of the scene, and how a frame's views tile.
 pub mod vertex_paint;
 pub mod view;

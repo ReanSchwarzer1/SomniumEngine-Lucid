@@ -149,14 +149,14 @@ impl GpuSlot {
 
 /// Slot ranges: first fit, merged with their neighbours when freed, the end given back when the last range goes.
 #[derive(Default, Debug)]
-struct SlotRanges {
+pub(crate) struct SlotRanges {
     /// `(start, len)`, by start.
     free: Vec<(u32, u32)>,
-    end: u32,
+    pub(crate) end: u32,
 }
 
 impl SlotRanges {
-    fn alloc(&mut self, len: u32) -> u32 {
+    pub(crate) fn alloc(&mut self, len: u32) -> u32 {
         if let Some(k) = self.free.iter().position(|&(_, free)| free >= len) {
             let (start, free) = self.free[k];
             if free == len {
@@ -171,7 +171,7 @@ impl SlotRanges {
         start
     }
 
-    fn release(&mut self, start: u32, len: u32) {
+    pub(crate) fn release(&mut self, start: u32, len: u32) {
         if len == 0 {
             return;
         }

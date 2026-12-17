@@ -198,6 +198,7 @@ impl Shaders {
             "grass_gen.wgsl",
             "grass_vis.wgsl",
             "cover_census.wgsl",
+            "tree_select.wgsl",
         );
         // SAFETY: this is a checked-in Somnium-authored artifact produced by
         // the pinned Slang compiler. `tools/slangcook/run.py --check` recooks
@@ -496,6 +497,19 @@ mod tests {
             gtao_rgba16f: true,
             env_cube: 1024,
             planet_air: 0.5,
+            gi_sky_traced: true,
+            gi_contact: true,
+            night_traced: true,
+            fog_traced: true,
+            fog_sky_traced: true,
+            gi_sky_cap: 2.0,
+            gi_bounce_frames: Some(64.0),
+            gi_speck_step: 3,
+            gi_firefly_ratio: 4.0,
+            gi_plane_test: true,
+            terrain_morph_fix: true,
+            fog_traced_far: true,
+            sun_clip: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {
