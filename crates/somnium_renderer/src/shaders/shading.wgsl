@@ -2027,7 +2027,9 @@ const CASCADE_PENUMBRA_FILTER_SAMPLES: i32 = 12;
 /// The tallest gap between a caster and its receiver that the search allows for, in metres.
 const CASCADE_PENUMBRA_MAX_GAP: f32 = 30.0;
 /// The widest search and the widest filter, in shadow texels; and the narrowest filter, which keeps a contact crisp.
-const CASCADE_PENUMBRA_MAX_TEXELS: f32 = 10.0;
+/// Three texels at most: at ten (the 22:42 pair of 17 Dec 2026) twelve taps left a stipple in every soft shadow of
+/// a still, which has no frames to average over, and a crown ten metres up lost its dapples to a grey smudge.
+const CASCADE_PENUMBRA_MAX_TEXELS: f32 = 3.0;
 const CASCADE_PENUMBRA_MIN_TEXELS: f32 = 0.5;
 
 /// Whether the surface being shaded is a thin two-sided card (material flag 1): its cascade sample goes to the sun's
