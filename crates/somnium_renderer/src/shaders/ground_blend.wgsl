@@ -54,7 +54,7 @@ var<private> ground_blend_normal: vec3<f32> = vec3<f32>(0.0, 1.0, 0.0);
 /// ambient 11% brighter and 4.5% bluer than the soil's just under the foot).
 var<private> ground_blend_bent: vec3<f32> = vec3<f32>(0.0, 1.0, 0.0);
 
-/// View 39 (shading.wgsl): what the band and the ground beside it were shaded with. Red the sheltered share of the
+/// View 59 (shading.wgsl): what the band and the ground beside it were shaded with. Red the sheltered share of the
 /// ground's tint, green the texture footprint's longer side as log2 of millimetres over 10, blue the terrain's index
 /// over 64: the band's where its weight passes a half, the terrain's on the ground.
 var<private> ground_blend_debug: vec3<f32> = vec3<f32>(0.0);

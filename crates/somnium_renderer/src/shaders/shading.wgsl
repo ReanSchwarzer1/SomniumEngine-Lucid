@@ -4195,15 +4195,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(material.transmission, select(0.0, 1.0, leaf), gi.through, 1.0);
     }
 
-    // 38: the blended band, as numbers for a linear capture (`.somcap`): red its weight w, green how far its sky and
+    // 58 (38 until e85, where 38 and 39 became the traced sun's ray modes): the blended band, as numbers for a linear capture (`.somcap`): red its weight w, green how far its sky and
     // occlusion opened toward the ground's (ground_blend.wgsl; 0 off the band, and 0 where the ground point is seen),
     // blue 1 where its ground point shows on screen and lends it its light.
-    if dbg > 37.5 && dbg < 38.5 {
+    if dbg > 57.5 && dbg < 58.5 {
         return vec4<f32>(ground_blend_w, ground_blend_open, ground_blend_seen, 1.0);
     }
-    // 39: the band against the ground beside it (ground_blend.wgsl `ground_blend_debug`): red the sheltered share of
+    // 59 (39 until e85): the band against the ground beside it (ground_blend.wgsl `ground_blend_debug`): red the sheltered share of
     // the ground's tint, green the texture footprint's longer side (log2 mm / 10), blue the terrain's index / 64.
-    if dbg > 38.5 && dbg < 39.5 {
+    if dbg > 58.5 && dbg < 59.5 {
         return vec4<f32>(ground_blend_debug, 1.0);
     }
     // 47: the tree renderer's levels (pass/tree.rs with SOMNIUM_TREE_DEBUG=1; the tag is bits 1..3 of the instance's

@@ -6071,7 +6071,12 @@ impl SomniumRenderer {
             2 => crate::capture::captures_written() % 2 == 0,
             _ => false,
         };
-        ground[0] = if ab_off || surfaces_off { 0.0 } else { count as f32 };
+        // SOMNIUM_GROUND_BLEND=1 turns the blend on. Unset, the list is empty and every mesh shades as it did without
+        // it, whatever its material or the scene asks: 668 of Sunscar's rock models carry a blend height already, so
+        // the blend stays out of a world until its pairs are won there.
+        static GROUND_ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("SOMNIUM_GROUND_BLEND").as_deref() == Ok("1"));
+        ground[0] = if ab_off || surfaces_off || !*GROUND_ON { 0.0 } else { count as f32 };
         ground[1] = self.ground_blend_default;
         // SOMNIUM_GROUND_BLEND_SCALE=0.5 (tuning stills): every blend height, the materials' own and the scene's, times
         // this, so a proof can show 0.3 m against 0.6 m without anyone's assets changing. 1 by default.
