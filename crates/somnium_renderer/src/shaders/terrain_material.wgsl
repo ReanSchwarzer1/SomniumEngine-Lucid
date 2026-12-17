@@ -741,6 +741,10 @@ struct TerrainSurface {
     /// Phase 25K: real per-material ambient occlusion, packed alongside the
     /// normal. Terrain has never had this — it hardcoded a fully-open 1.0.
     occlusion: f32,
+    /// The far detail's surface gradient (`terrain_far_detail_band`), already weighted; zero with the rail off.
+    /// Apart from `normal` because the relief normal replaces that one past `relief_takeover`, and this rides on
+    /// whichever won.
+    far_grad: vec3<f32>,
 }
 
 struct TerrainLayerSample {
@@ -1565,6 +1569,66 @@ fn terrain_generate_texel(
     return packed;
 }
 
+// ── Far detail: the scan survives distance (sunscar-render, 17 Dec 2026) ─────────────────────────────────────────
+//
+// By `TERRAIN_MACRO_FAR` the far colour has replaced the layers' albedo, and by `relief_takeover` the relief normal
+// has replaced their normals, so a slope past 200 m is one smooth colour: the "clay hills" a blind judge names
+// first. This reads the strongest layer again at a larger scale and keeps it as detail over whatever colour and
+// normal won: the albedo as a luminance ratio against the layer's own mean (the far colour, which the far stand-ins
+// also wear, stays the colour, and a pebbled soil cannot turn a grass far colour brown), the normal as a surface
+// gradient, the occlusion as a product.
+//
+// The idea is Terrain3D's dual scaling (MIT; `src/shaders/dual_scaling.glsl`: a second sample at 0.3 of the UV
+// scale, lerped in over 100-170 m, and 0.3 again outside its regions). No code is taken: that one lerps a far
+// sample over the near one for one chosen texture, this one multiplies a ratio into whatever the blend made.
+//
+// `TerrainMaterial::strata.w` is the rail (`SOMNIUM_TERRAIN_FAR_DETAIL`, `terrain::far_detail_rail`): 0 is off and
+// skips the reads; up to 1 scales the first band; 1 to 2 brings in the second.
+
+/// Each band's UV scale against the layer's own tiling: a scan that repeats every 4 m repeats every 15 m, then 55 m.
+const FAR_DETAIL_SCALE: vec2<f32> = vec2<f32>(0.27, 0.073);
+/// Metres from the eye where each band starts and where it is whole.
+const FAR_DETAIL_START: vec2<f32> = vec2<f32>(40.0, 350.0);
+const FAR_DETAIL_FULL: vec2<f32> = vec2<f32>(160.0, 900.0);
+/// The albedo ratio's limits, in the blend's sqrt space: a scan's darkest crevice and brightest pebble are not the
+/// far field's.
+const FAR_DETAIL_RATIO: vec2<f32> = vec2<f32>(0.6, 1.5);
+
+struct TerrainFarDetail {
+    /// Multiplies the albedo in the blend's sqrt space; 1 at no weight.
+    albedo_gain: f32,
+    /// Multiplies the occlusion; 1 at no weight.
+    occlusion: f32,
+    grad: vec3<f32>,
+}
+
+/// One band of far detail: `layer` read at `scale` of its tiling, weighed by `weight` (0..1).
+fn terrain_far_detail_band(
+    tm: TerrainMaterial,
+    terrain_index: u32,
+    layer: u32,
+    local_xz: vec2<f32>,
+    world_ddx: vec2<f32>,
+    world_ddy: vec2<f32>,
+    hex: bool,
+    tangent: vec3<f32>,
+    bitangent: vec3<f32>,
+    scale: f32,
+    weight: f32,
+) -> TerrainFarDetail {
+    let tiling = terrain_layer_tiling(tm, terrain_index, layer) * scale;
+    let s = terrain_sample_layer(
+        tm, terrain_index, layer, local_xz * tiling, world_ddx * tiling, world_ddy * tiling, hex);
+    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let mean = terrain_layer_fallback_albedo(tm, terrain_index, layer);
+    let ratio = sqrt(max(dot(s.albedo, lum), 1e-3) / max(dot(mean, lum), 1e-3));
+    var out: TerrainFarDetail;
+    out.albedo_gain = mix(1.0, clamp(ratio, FAR_DETAIL_RATIO.x, FAR_DETAIL_RATIO.y), weight);
+    out.occlusion = mix(1.0, s.occlusion, weight);
+    out.grad = ts_to_surfgrad(s.normal_ts, tangent, bitangent) * weight;
+    return out;
+}
+
 fn evaluate_terrain_material(
     terrain_index: u32,
     world_pos: vec3<f32>,
@@ -1737,6 +1801,29 @@ fn evaluate_terrain_material(
     // fighting the blend rather than composing with it, and the overlay and
     // linear-light modes are defined against a perceptual operand.
     albedo = albedo * terrain_macro_octaves(local_xz, tm.macro_octave_strength.xyz);
+    // Far detail, in the same space and after the far colour, so it is the far colour that keeps its grain. The rail
+    // is tested first and is uniform, as hex and POM are: off skips the reads.
+    var far_grad = vec3<f32>(0.0);
+    if tm.strata.w > 0.0 {
+        let near_band = terrain_far_detail_band(
+            tm, terrain_index, selected[0], local_xz, world_ddx, world_ddy, hex, tangent, bitangent,
+            FAR_DETAIL_SCALE.x,
+            smoothstep(FAR_DETAIL_START.x, FAR_DETAIL_FULL.x, view_distance) * min(tm.strata.w, 1.0));
+        taps += select(2u, 6u, hex);
+        albedo = albedo * near_band.albedo_gain;
+        occlusion = occlusion * near_band.occlusion;
+        far_grad = near_band.grad;
+        if tm.strata.w > 1.0 {
+            let far_band = terrain_far_detail_band(
+                tm, terrain_index, selected[0], local_xz, world_ddx, world_ddy, hex, tangent, bitangent,
+                FAR_DETAIL_SCALE.y,
+                smoothstep(FAR_DETAIL_START.y, FAR_DETAIL_FULL.y, view_distance) * min(tm.strata.w - 1.0, 1.0));
+            taps += select(2u, 6u, hex);
+            albedo = albedo * far_band.albedo_gain;
+            occlusion = occlusion * far_band.occlusion;
+            far_grad += far_band.grad;
+        }
+    }
     albedo = albedo * albedo;
 
     // The wall's two strongest beds by the splat's own weights (`terrain_wall_pbr`).
@@ -1811,6 +1898,8 @@ fn evaluate_terrain_material(
     out.roughness = max(roughness, 0.05);
     out.occlusion = occlusion;
     out.normal = resolve_surfgrad(geo_normal, surfgrad);
+    // A wall wears its own projected rock, which the far colour never replaced.
+    out.far_grad = far_grad * (1.0 - cliff_blend);
     return out;
 }
 
