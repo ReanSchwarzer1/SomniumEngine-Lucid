@@ -40,8 +40,8 @@ fn far_shadow() -> Option<f32> {
 }
 
 /// The far fit only for a perspective view. An orthographic one (the editor's top, front and side tiles) has near and
-/// far quads of one width, so it has no far depth to fit to: `span - CAMERA_NEAR` came out 0 and every cascade matrix
-/// NaN, into the one cascade cache the perspective views share (e84 review #5). It keeps the old constant fit.
+/// far quads of one width, so it has no far depth to fit to: the fit's depth range came out empty and every cascade
+/// matrix NaN, into the one cascade cache the perspective views share (e84 review #5). It keeps the old constant fit.
 fn fitted_far(widening: f32) -> Option<f32> {
     if widening > 1.0 + 1e-3 {
         far_shadow()
@@ -50,17 +50,35 @@ fn fitted_far(widening: f32) -> Option<f32> {
     }
 }
 
-/// The splits and the depth the corner lerp runs over: the camera's own far depth when the slices are fitted to their
-/// depths, [`SHADOW_DISTANCE`] (the old fit, which took the full frustum's far plane to be there) otherwise.
-fn splits_and_span(far_plane: f32, far: Option<f32>) -> ([f32; NUM_CASCADES], f32) {
+/// The camera's own near and far depths, read off its frustum, and how much wider the far quad is than the near one
+/// (far / near; 1 for an orthographic view). The far quad lies far - near beyond the near one, so near is that gap over
+/// the widening less one. In f64: the near quad is a few centimetres wide and may be kilometres from the origin. The
+/// fit used to take the near to be [`CAMERA_NEAR`] (0.1 m); the game's is 0.035 m, which ended every slice at about
+/// 0.35 of its split, the last at 140 m instead of 400 (e84 review #4).
+fn near_far(inv_view_proj: glam::DMat4) -> (f32, f32, f32) {
+    let at = |x: f64, z: f64| {
+        let v = inv_view_proj * glam::DVec4::new(x, 0.0, z, 1.0);
+        v.truncate() / v.w
+    };
+    let (n0, n1, f0, f1) = (at(-1.0, 0.0), at(1.0, 0.0), at(-1.0, 1.0), at(1.0, 1.0));
+    let widening = f0.distance(f1) / n0.distance(n1).max(1e-12);
+    let gap = ((f0 + f1) * 0.5).distance((n0 + n1) * 0.5);
+    let near = gap / (widening - 1.0).max(1e-9);
+    (near as f32, (near * widening) as f32, widening as f32)
+}
+
+/// The splits and the depths the corner lerp runs between: the camera's own near and far when the slices are fitted to
+/// their depths; [`CAMERA_NEAR`] and [`SHADOW_DISTANCE`] (the old fit, which took the full frustum to end there)
+/// otherwise.
+fn splits_and_range(near: f32, far_plane: f32, far: Option<f32>) -> ([f32; NUM_CASCADES], f32, f32) {
     let mut splits = compute_pss_splits(CAMERA_NEAR, SHADOW_DISTANCE);
     match far {
         Some(f) => {
             splits[2] = SHADOW_DISTANCE;
             splits[3] = f;
-            (splits, far_plane)
+            (splits, near, far_plane)
         }
-        None => (splits, SHADOW_DISTANCE),
+        None => (splits, CAMERA_NEAR, SHADOW_DISTANCE),
     }
 }
 
@@ -107,10 +125,8 @@ impl Default for CascadeData {
 pub fn compute_cascades(light_dir: Vec3, inv_view_proj: glam::DMat4) -> [CascadeData; NUM_CASCADES] {
     // Full frustum corners in world space (NDC z ∈ [0, 1] for wgpu).
     let full_corners = frustum_corners_world(inv_view_proj);
-    // The camera's far depth: a frustum's far quad is wider than its near quad by far / near.
-    let widening = full_corners[4].distance(full_corners[5]) / full_corners[0].distance(full_corners[1]).max(1e-12);
-    let far_plane = CAMERA_NEAR * widening;
-    let (splits, span) = splits_and_span(far_plane, fitted_far(widening));
+    let (near, far_plane, widening) = near_far(inv_view_proj);
+    let (splits, lo, hi) = splits_and_range(near, far_plane, fitted_far(widening));
 
     let up = if light_dir.dot(Vec3::Y).abs() > 0.99 {
         Vec3::Z
@@ -121,12 +137,12 @@ pub fn compute_cascades(light_dir: Vec3, inv_view_proj: glam::DMat4) -> [Cascade
     let mut cascades = [CascadeData::default(); NUM_CASCADES];
 
     for i in 0..NUM_CASCADES {
-        let near_depth = if i == 0 { CAMERA_NEAR } else { splits[i - 1] };
+        let near_depth = if i == 0 { lo } else { splits[i - 1] };
         let far_depth = splits[i];
 
-        // Lerp t values: fraction of the corners' [NEAR..span] depth range.
-        let near_t = (near_depth - CAMERA_NEAR) / (span - CAMERA_NEAR);
-        let far_t = (far_depth - CAMERA_NEAR) / (span - CAMERA_NEAR);
+        // Lerp t values: fraction of the corners' [lo..hi] depth range.
+        let near_t = (near_depth - lo) / (hi - lo);
+        let far_t = (far_depth - lo) / (hi - lo);
 
         let (view_proj, world_center, texel_size) = cascade_vp(
             light_dir,
@@ -276,21 +292,30 @@ fn ortho_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32
 mod far_shadow_tests {
     use super::*;
 
-    /// With the game's 120 km far plane, each cascade's slice now ends at its own split, and the old fit is kept
-    /// behind `SOMNIUM_SHADOW_FAR=0`.
+    /// With the game's 120 km far plane, each cascade's slice ends at its own split, at hello_engine's 0.1 m near and
+    /// at the game's 0.035 m (review #4: there they ended at about 0.35 of it), from an eye kilometres out; the old fit
+    /// is kept behind `SOMNIUM_SHADOW_FAR=0`.
     #[test]
     fn slices_end_at_their_splits() {
-        let proj = glam::DMat4::perspective_rh(55f64.to_radians(), 16.0 / 9.0, 0.1, 120_000.0);
-        let corners = frustum_corners_world(proj.inverse());
-        let far_plane = CAMERA_NEAR * corners[4].distance(corners[5]) / corners[0].distance(corners[1]);
-        assert!((far_plane - 120_000.0).abs() < 120.0, "{far_plane}");
-        let (splits, span) = splits_and_span(far_plane, Some(400.0));
-        assert_eq!((splits[2], splits[3]), (SHADOW_DISTANCE, 400.0));
-        let t = (splits[3] - CAMERA_NEAR) / (span - CAMERA_NEAR);
-        let depth = -corners[0].lerp(corners[4], t).z;
-        assert!((depth - 400.0).abs() < 1.0, "{depth}");
-        let (old, old_span) = splits_and_span(far_plane, None);
-        assert_eq!((old, old_span), (compute_pss_splits(CAMERA_NEAR, SHADOW_DISTANCE), SHADOW_DISTANCE));
+        let eye = glam::DVec3::new(-15_982.0, 240.0, -1_044.0);
+        let view = glam::DMat4::look_at_rh(eye, eye + glam::DVec3::new(0.6, -0.05, 0.8), glam::DVec3::Y);
+        for near in [0.1, 0.035] {
+            let proj = glam::DMat4::perspective_rh(55f64.to_radians(), 16.0 / 9.0, near, 120_000.0);
+            let inv = (proj * view).inverse();
+            let (n, f, widening) = near_far(inv);
+            assert!((f64::from(n) - near).abs() < near * 1e-3 && (f - 120_000.0).abs() < 120.0, "{n} {f}");
+            let (splits, lo, hi) = splits_and_range(n, f, fitted_far(widening).map(|_| 400.0));
+            assert_eq!((splits[2], splits[3]), (SHADOW_DISTANCE, 400.0));
+            let corners = frustum_corners_world(inv);
+            let forward = (view.inverse().transform_vector3(glam::DVec3::NEG_Z)).as_vec3();
+            for s in splits {
+                let point = corners[0].lerp(corners[4], (s - lo) / (hi - lo));
+                let depth = (point - eye.as_vec3()).dot(forward);
+                assert!((depth - s).abs() < s * 0.01 + 0.05, "near {near}: split {s} ends at {depth}");
+            }
+        }
+        let (old, lo, hi) = splits_and_range(0.035, 120_000.0, None);
+        assert_eq!((old, lo, hi), (compute_pss_splits(CAMERA_NEAR, SHADOW_DISTANCE), CAMERA_NEAR, SHADOW_DISTANCE));
     }
 
     /// An orthographic view (the editor's top, front and side tiles) gets finite cascades, the old fit's (review #5:
