@@ -3746,6 +3746,21 @@ impl<G: GameApp> Engine<G> {
                     }
                     info!(taken, text_focus = ui.has_text_focus(), "editor script: clicked the panels");
                 }
+                // The pointer over the editor's own panels at that fraction of the window, no button pressed: what a
+                // hover shows there (a row's highlight, its tooltip).
+                Some(("uihover", at)) => {
+                    let Some((x, y)) = script_point(at) else {
+                        warn!(action = %action, "editor script: uihover wants x,y fractions");
+                        continue;
+                    };
+                    let (width, height) = self.viewport_size();
+                    let Some(ui) = self.ui_manager.as_mut() else {
+                        continue;
+                    };
+                    let position = winit::dpi::PhysicalPosition::new(f64::from(x * width), f64::from(y * height));
+                    let device_id = winit::event::DeviceId::dummy();
+                    ui.process_os_event(&winit::event::WindowEvent::CursorMoved { device_id, position });
+                }
                 // The modifier keys held from here on: `mods=ctrl`, `mods=shift`, `mods=ctrl+shift`, `mods=none`.
                 Some(("mods", held)) => match script_modifiers(held) {
                     Some(modifiers) => self.shortcut_modifiers = modifiers,

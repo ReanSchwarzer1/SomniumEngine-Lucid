@@ -277,7 +277,9 @@ pub(crate) fn command_popup_items(
             let btn = ButtonBuilder::new(
                 WidgetBuilder::new()
                     .with_height(theme::active().density.row_tree)
-                    .with_background(theme::TRANSPARENT),
+                    .with_background(theme::TRANSPARENT)
+                    // What the row does, on hover; a row that cannot run says why instead (`refresh_menu_rows`).
+                    .with_tooltip(command.help),
             )
             .build();
             let bh = ui.add_node(btn, stack_h);

@@ -6342,6 +6342,23 @@ impl UiManager {
             PopupMessage::Open,
         ));
         self.native_ui.invalidate_ancestors(popup);
+        self.refresh_menu_rows();
+    }
+
+    /// The menus' rows as the editor stands when one opens: a command that cannot run now is greyed and not taken by a
+    /// click, and its tooltip says why ("Select an entity first"); every other row's tooltip is its one line of help.
+    fn refresh_menu_rows(&mut self) {
+        let ctx = self.command_context();
+        for &(row, id) in &self.menu_command_items {
+            let Some(command) = crate::commands::registry().get(id) else {
+                continue;
+            };
+            let enablement = command.enabled(&ctx);
+            if let Ok(node) = self.native_ui.nodes.try_borrow_mut(row.transmute()) {
+                node.widget.enabled = enablement.is_enabled();
+                node.widget.tooltip = enablement.reason().unwrap_or(command.help).to_owned();
+            }
+        }
     }
 
     fn reanchor_open_popups(&mut self) {

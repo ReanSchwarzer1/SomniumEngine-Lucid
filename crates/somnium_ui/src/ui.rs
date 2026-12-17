@@ -939,20 +939,26 @@ impl UserInterface {
     }
 
     fn pick_node(&self, handle: IH, pt: Vec2) -> IH {
+        self.pick_node_in(handle, pt, false)
+    }
+
+    /// The widget under `pt`. `disabled`: a disabled widget is taken too, for its tooltip, which says why it is
+    /// disabled. Input never takes one.
+    fn pick_node_in(&self, handle: IH, pt: Vec2, disabled: bool) -> IH {
         let node = match self.nodes.try_borrow(handle) {
             Ok(n) => n,
             Err(_) => return IH::NONE,
         };
         if !node.widget.global_visibility
             || !node.widget.hit_test_visibility
-            || !node.widget.enabled
+            || !(node.widget.enabled || disabled)
         {
             return IH::NONE;
         }
         let children = node.widget.children.clone();
         let _ = node;
         for ch_nh in children.iter().rev() {
-            let p = self.pick_node(to_ih(*ch_nh), pt);
+            let p = self.pick_node_in(to_ih(*ch_nh), pt, disabled);
             if p.is_some() {
                 return p;
             }
@@ -1211,7 +1217,7 @@ impl UserInterface {
 
     /// Tooltip string on the widget under `pos`, walking parents if empty.
     pub fn tooltip_at(&self, pos: Vec2) -> String {
-        let mut h = to_nh(self.pick_node(self.pointer_root_ih, pos));
+        let mut h = to_nh(self.pick_node_in(self.pointer_root_ih, pos, true));
         while h.is_some() {
             if let Ok(n) = self.nodes.try_borrow(to_ih(h)) {
                 if !n.widget.tooltip.is_empty() {
@@ -2784,6 +2790,33 @@ mod input_contract_tests {
             !ui.has_text_focus(),
             "starting the fly-cam must release the keyboard"
         );
+    }
+
+    /// A menu row that cannot run now is greyed (disabled): a click does not take it, but its tooltip still shows, and
+    /// says why.
+    #[test]
+    fn a_disabled_row_is_not_clicked_but_its_tooltip_says_why() {
+        use crate::widget::WidgetBuilder;
+        use crate::widgets::button::ButtonBuilder;
+
+        let mut ui = UserInterface::new(800.0, 600.0);
+        let root = ui.root();
+        let row = ui.add_node(
+            ButtonBuilder::new(
+                WidgetBuilder::new()
+                    .with_width(200.0)
+                    .with_height(22.0)
+                    .with_tooltip("Select an entity first")
+                    .with_enabled(false),
+            )
+            .build(),
+            root,
+        );
+        ui.perform_layout();
+        let bounds = ui.screen_bounds(row);
+        let at = glam::Vec2::new(bounds.x + bounds.w * 0.5, bounds.y + bounds.h * 0.5);
+        assert_eq!(ui.tooltip_at(at), "Select an entity first");
+        assert_ne!(to_nh(ui.pick_node(ui.pointer_root_ih, at)), row, "a click does not take a disabled row");
     }
 
     /// A search box clicked and typed into at once keeps its first letter.
