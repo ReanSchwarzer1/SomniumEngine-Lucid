@@ -262,7 +262,10 @@ pub(crate) fn load(
     let Some(root) = config.project_root.as_deref() else {
         return Ok(BTreeMap::new());
     };
-    let path = config.content_root.join("foliage.palette.json");
+    // `SOMNIUM_FOLIAGE_PALETTE=<file>` (a test dial, 4 Dec 2026): another palette file, to try staged assets without
+    // touching the live list. An absolute path stands as it is.
+    let path = config.content_root
+        .join(std::env::var("SOMNIUM_FOLIAGE_PALETTE").unwrap_or_else(|_| "foliage.palette.json".into()));
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
