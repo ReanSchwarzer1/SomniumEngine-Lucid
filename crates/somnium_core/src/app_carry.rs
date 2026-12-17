@@ -264,6 +264,12 @@ impl<G: GameApp> Engine<G> {
         use crate::editor_commands::EditorCommand as _;
         let originals: Vec<Entity> = self.selection.as_slice().to_vec();
         let primary = self.selection.primary;
+        // The handle is on a part of a selected model (a Ctrl+click): the copy would be the model's, and the part's
+        // drag would throw it (review of 17 Dec 15:15). Nothing is copied.
+        if primary.is_some_and(|entity| crate::clipboard::has_selected_ancestor(&self.world, entity, &originals)) {
+            self.toast("Copy by dragging takes the model's own handle: click the model, then Alt+drag");
+            return None;
+        }
         let mut command = self.duplicate_paste(glam::Vec3::ZERO, "Copy by Dragging");
         command.execute(&mut self.world, &mut self.selection.primary);
         let roots = command.roots().to_vec();

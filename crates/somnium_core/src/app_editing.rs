@@ -3642,11 +3642,17 @@ impl<G: GameApp> Engine<G> {
                         self.reveal_selection_in_outliner(true);
                         continue;
                     }
+                    // `+` before the name adds it to the selection as the primary, as a Ctrl+click does.
+                    let (add, part) = part.strip_prefix('+').map_or((false, part), |name| (true, name));
                     let found = self.world.iter_with::<Name>().find(|(_, name)| name.as_str().contains(part)).map(|(e, _)| e);
                     if found.is_none() {
                         warn!(part, "editor script: nothing by that name");
                     }
-                    self.selection.set_single(found);
+                    match found {
+                        Some(entity) if add && !self.selection.contains(entity) => self.selection.toggle(entity),
+                        _ if add => {}
+                        _ => self.selection.set_single(found),
+                    }
                     self.after_selection_change();
                     self.reveal_selection_in_outliner(true);
                 }
