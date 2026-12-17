@@ -881,6 +881,9 @@ const GI_CONTACT_BOUNCE: bool = false;
 /// ray goes to the planet or the moon and the night's light takes its shadow; without it that light came through
 /// every roof and wall. Off, nothing changes.
 const NIGHT_TRACED: bool = false;
+/// `SOMNIUM_IMPOSTOR_LEAF_FRESNEL=1` (sunscar-foliage-render, 17 Dec 2026): a cut-out the wind bends, a far tree's
+/// impostor, takes the leaf card's bounded Fresnel too (`brdf_leaf_card` in fs_main). Off, nothing changes.
+const IMPOSTOR_LEAF_FRESNEL: bool = false;
 
 // Pipeline overrides. The compact PSO (Island, hex/POM off, ReSTIR sun)
 // sets these false so DXC deletes PCSS/contact/clipmap/debug from the
@@ -3289,9 +3292,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let foliage_roughness_floor = mix(0.6, 0.35, foliage_ndv);
         surface.roughness = max(surface.roughness, foliage_roughness_floor);
     }
-    // A leaf card is any two-sided cut-out (as `thin_leaf` below; the foliage flag marks a sidecar mask only).
-    // Debug view 48 keeps the plain Fresnel on it, to compare in one exe.
-    brdf_leaf_card = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0 && dbg != 48.0;
+    // A leaf card is any two-sided cut-out (as `thin_leaf` below; the foliage flag marks a sidecar mask only), and
+    // with IMPOSTOR_LEAF_FRESNEL any cut-out the wind bends: a far tree's impostor, one-sided cards standing for a
+    // whole crown (every impostor material in the game's assets, and no other one-sided cut-out, carries
+    // `somnium_wind_bend`). With plain Schlick their up-tilted crown normals, seen towards the sun, took about 0.05
+    // of its light, colourless, against 0.005 for the leaves' own green: the white rim on top of every far crown
+    // that six of six judges named (render's 19:36 panel at the Play start, 17 Dec 2026). Debug view 48 keeps the
+    // plain Fresnel on it, to compare in one exe.
+    brdf_leaf_card = ((material.flags & 1u) != 0u || (IMPOSTOR_LEAF_FRESNEL && material.wind_bend > 0.0))
+        && material.alpha_cutoff > 0.0 && dbg != 48.0;
 
     // ── Terrain (Phase 25A-2) ────────────────────────────────────────────────
     //
