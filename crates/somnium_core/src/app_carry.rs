@@ -18,6 +18,46 @@ const CARRY_REACH: f32 = 5_000.0;
 /// A ray down that finds nothing from just above where an object would stand is tried again from this much higher (an
 /// object carried up a slope steeper than its own height).
 const CARRY_RETRY_LIFT: f32 = 200.0;
+/// A dropped model stands on a surface at least this upright (about 50 degrees); a steeper one is a wall or an overhang.
+const DROP_STANDABLE_NORMAL_Y: f32 = 0.64;
+/// How far a model dropped against a wall stays clear of its face.
+const DROP_WALL_GAP: f32 = 0.05;
+
+/// Where a model dropped on `point` of a surface stands. Ground, a floor, a roof, a gentle slope: right there. A wall or
+/// an overhang: on the ground at its foot, moved out from the face until the model's box (`bounds`, about its origin)
+/// is clear of it; with no ground under that spot, out from the face at the height it was hit. `ground(from)` is the
+/// height of the first surface straight down from `from`. The 4 Dec gym drop put bottles half inside a wall.
+fn drop_landing(
+    point: glam::Vec3,
+    normal: glam::Vec3,
+    (min, max): (glam::Vec3, glam::Vec3),
+    mut ground: impl FnMut(glam::Vec3) -> Option<f32>,
+) -> glam::Vec3 {
+    if normal.y >= DROP_STANDABLE_NORMAL_Y {
+        return point;
+    }
+    let out = glam::Vec3::new(normal.x, 0.0, normal.z).normalize_or_zero();
+    // How far the box reaches from its origin back towards the face.
+    let back = |dir: f32, lo: f32, hi: f32| -dir * if dir < 0.0 { hi } else { lo };
+    let reach = (back(out.x, min.x, max.x) + back(out.z, min.z, max.z)).max(0.0);
+    let clear = point + out * (reach + DROP_WALL_GAP);
+    match ground(clear + normal * 0.02) {
+        Some(y) => glam::Vec3::new(clear.x, y, clear.z),
+        None => clear,
+    }
+}
+
+/// A model's box about its own origin, every part placed as the glTF places it (no parts: a point).
+fn model_bounds(model: &somnium_asset::LoadedScene) -> (glam::Vec3, glam::Vec3) {
+    model
+        .nodes
+        .iter()
+        .filter_map(|node| Some((node.transform, model.meshes.get(node.mesh_index?)?)))
+        .flat_map(|(transform, mesh)| mesh.vertices.iter().map(move |v| transform.transform_point3(v.position.into())))
+        .fold(None, |bounds: Option<(glam::Vec3, glam::Vec3)>, p| Some(bounds.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p)))))
+        .unwrap_or((glam::Vec3::ZERO, glam::Vec3::ZERO))
+}
+
 /// Touchpad scrolling arrives in pixels: this many make one notch.
 const CARRY_PIXELS_PER_NOTCH: f64 = 50.0;
 /// The status line while carrying.
@@ -567,12 +607,21 @@ impl<G: GameApp> Engine<G> {
         Some(Surfaces { members, index, terrains, boxes })
     }
 
-    /// The point on the nearest surface along a ray (terrain, any mesh in the loaded world, a static box): where a
-    /// model dropped from the Content Drawer lands. Builds the world's mesh index once: for a drop, not per frame.
-    pub(crate) fn surface_point(&mut self, origin: glam::Vec3, direction: glam::Vec3) -> Option<glam::Vec3> {
+    /// Where a model dropped from the Content Drawer lands: on the nearest surface along a ray (terrain, any mesh in the
+    /// loaded world, a static box), or, when that surface is a wall or an overhang, on the ground at its foot, clear of
+    /// it (`drop_landing`). Builds the world's mesh index once: for a drop, not per frame.
+    pub(crate) fn drop_point(
+        &mut self,
+        origin: glam::Vec3,
+        direction: glam::Vec3,
+        model: &somnium_asset::LoadedScene,
+    ) -> Option<glam::Vec3> {
         let surfaces = self.gather_surfaces(HashSet::new(), &[])?;
         let hit = self.carry_ray(&surfaces, origin, direction, CARRY_REACH, false)?;
-        Some(origin + direction * hit.distance)
+        Some(drop_landing(origin + direction * hit.distance, hit.normal, model_bounds(model), |from| {
+            self.carry_ray(&surfaces, from, glam::Vec3::NEG_Y, editor_ground::SEARCH_DEPTH, true)
+                .map(|down| from.y - down.distance)
+        }))
     }
 
     /// The point on the nearest surface under the cursor, the carried things left out.
@@ -813,6 +862,44 @@ impl<G: GameApp> Engine<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model dropped on a floor stands where it was dropped; dropped on a wall or under an overhang, it stands on the
+    /// ground at the wall's foot with its whole box clear of the face (4 Dec: bottles half inside a wall).
+    #[test]
+    fn a_model_dropped_on_a_wall_stands_at_its_foot_clear_of_it() {
+        use glam::Vec3;
+        let bottle = (Vec3::new(-0.2, 0.0, -0.2), Vec3::new(0.2, 1.0, 0.2));
+        let floor_at_zero = |from: Vec3| (from.y >= 0.0).then_some(0.0);
+
+        let on_floor = Vec3::new(4.0, 0.0, 5.0);
+        assert_eq!(drop_landing(on_floor, Vec3::Y, bottle, floor_at_zero), on_floor, "a floor is stood on");
+        let slope = Vec3::new(0.5, 0.8, 0.0).normalize();
+        assert_eq!(drop_landing(on_floor, slope, bottle, floor_at_zero), on_floor, "so is a gentle slope");
+
+        // A wall in the plane x = 0, facing +x, hit 3 m up.
+        let mut asked = Vec::new();
+        let landed = drop_landing(Vec3::new(0.0, 3.0, 5.0), Vec3::X, bottle, |from| {
+            asked.push(from);
+            floor_at_zero(from)
+        });
+        assert!(landed.abs_diff_eq(Vec3::new(0.2 + DROP_WALL_GAP, 0.0, 5.0), 1e-5), "{landed}");
+        assert!(landed.x + bottle.0.x > 0.0, "its whole box is out of the wall");
+        assert!(asked.iter().all(|from| from.x > 0.0), "the ground is looked for in front of the face, not inside it");
+
+        // A wide crate whose origin is at its back, dropped on a wall facing -x: it is moved out by its full depth.
+        let crate_box = (Vec3::new(0.0, 0.0, -1.0), Vec3::new(2.0, 1.0, 1.0));
+        let landed = drop_landing(Vec3::new(10.0, 1.5, 0.0), -Vec3::X, crate_box, floor_at_zero);
+        assert!(landed.abs_diff_eq(Vec3::new(10.0 - 2.0 - DROP_WALL_GAP, 0.0, 0.0), 1e-5), "{landed}");
+        assert!(landed.x + crate_box.1.x < 10.0, "its whole box is out of the wall");
+
+        // No ground under it (a wall over a drop): out from the face, at the height it was hit.
+        let landed = drop_landing(Vec3::new(0.0, 3.0, 5.0), Vec3::X, bottle, |_| None);
+        assert!(landed.abs_diff_eq(Vec3::new(0.2 + DROP_WALL_GAP, 3.0, 5.0), 1e-5), "{landed}");
+
+        // An overhang's underside: straight down to the ground under it.
+        let landed = drop_landing(Vec3::new(2.0, 4.0, 2.0), -Vec3::Y, bottle, floor_at_zero);
+        assert!(landed.abs_diff_eq(Vec3::new(2.0, 0.0, 2.0), 1e-5), "{landed}");
+    }
 
     /// Nothing jumps: picked up with the cursor's point 3 m from the crate, the crate stays 3 m from it, and moves by
     /// exactly as much as that point moves.

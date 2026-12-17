@@ -8556,11 +8556,12 @@ impl<G: GameApp> Engine<G> {
         material_assets: Vec<somnium_asset::database::AssetId>,
         stamp: Option<import_cache::SourceStamp>,
     ) {
-        // A drop lands on the nearest surface along the cursor's ray at the drop (terrain, a rock, a roof).
+        // A drop lands on the nearest surface along the cursor's ray at the drop (terrain, a rock, a roof); dropped on a
+        // wall, at its foot.
         let offset = self
             .import_spawn_ray
             .take()
-            .and_then(|(origin, direction)| self.surface_point(origin, direction))
+            .and_then(|(origin, direction)| self.drop_point(origin, direction, &scene))
             .unwrap_or(glam::Vec3::from_array(self.import_spawn_at));
         let Some((renderer, render_ctx)) = self.renderer.as_mut().zip(self.render_ctx.as_ref())
         else {
