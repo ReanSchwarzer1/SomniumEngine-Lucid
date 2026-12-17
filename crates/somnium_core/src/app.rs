@@ -1339,10 +1339,10 @@ pub struct Engine<G: GameApp> {
         std::collections::HashSet<u32>,
         std::collections::HashSet<u32>,
     )>,
-    /// Every entity's children by `Parent`, for the glow of a model of more than sixteen parts, kept until an entity
-    /// with a `Parent` arrives, goes or is re-parented (the ticks): built per hover in the world, it cost a hitch
-    /// each time the pointer reached another big model.
-    glow_children: ((u64, u64), Option<std::collections::HashMap<Entity, Vec<Entity>>>),
+    /// Every entity's children by `Parent` ([`editing_host::kept_children`]), for the glow of a model of more than
+    /// sixteen parts, the click and the hover, kept until an entity with a `Parent` arrives, goes or is re-parented:
+    /// built per hover in the world, it cost a hitch each time the pointer moved.
+    children_cache: editing_host::ChildrenCache,
     /// When the next interval autosave is due.
     autosave: crate::autosave::AutosaveClock,
     /// A recoverable autosave found at launch, until the person answers.
@@ -2094,7 +2094,7 @@ impl<G: GameApp + 'static> Engine<G> {
             hover_pick_due: false,
             hover_picked_at: std::time::Instant::now(),
             glow_lit: None,
-            glow_children: ((0, 0), None),
+            children_cache: ((0, 0), None),
             autosave: crate::autosave::AutosaveClock::new(autosave_interval),
             pending_recovery: None,
             autosave_written: false,

@@ -294,9 +294,10 @@ impl<G: GameApp> Engine<G> {
     /// each with every entity under it, since selecting a house means its walls and windows. Nothing in Play.
     pub(super) fn update_editor_highlight(&mut self) {
         let editing = !self.play_session_active;
+        // A script's pointer (`mouse=`) is over the 3D view too, so a gym can show what the hover lights.
         let over = editing
             && self.ui_manager.as_ref().is_some_and(|ui| {
-                ui.pointer_over_viewport() && !ui.viewport_camera_active()
+                (ui.pointer_over_viewport() || self.editing.script_pointer) && !ui.viewport_camera_active()
             });
         let busy = self.marquee.is_some()
             || self.gizmo_drag.is_some()
@@ -310,7 +311,7 @@ impl<G: GameApp> Engine<G> {
         {
             self.hover_pick_due = false;
             self.hover_picked_at = std::time::Instant::now();
-            self.hovered_entity = self.entities_under_cursor().into_iter().next();
+            self.hovered_entity = self.hover_pick();
         }
         self.hovered_entity = self.hovered_entity.filter(|e| self.world.is_alive(*e));
         let (selected, hovered) = if editing {
@@ -324,12 +325,7 @@ impl<G: GameApp> Engine<G> {
                 self.world.change_tick(somnium_ecs::ComponentId::of::<crate::Children>()),
             );
             if self.glow_lit.as_ref().map_or(true, |(seen, _, _)| *seen != key) {
-                let parent = somnium_ecs::ComponentId::of::<crate::Parent>();
-                let ticks = (self.world.population_tick(parent), self.world.change_tick(parent));
-                if self.glow_children.0 != ticks {
-                    self.glow_children = (ticks, None);
-                }
-                let by_parent = &mut self.glow_children.1;
+                let by_parent = super::editing_host::kept_children(&mut self.children_cache, &self.world);
                 let selected = subtree(&self.world, self.selection.as_slice(), by_parent);
                 let hovered = self
                     .hovered_entity
@@ -523,7 +519,7 @@ impl<G: GameApp> Engine<G> {
 fn subtree(
     world: &World,
     roots: &[Entity],
-    by_parent: &mut Option<std::collections::HashMap<Entity, Vec<Entity>>>,
+    by_parent: &mut Option<std::sync::Arc<std::collections::HashMap<Entity, Vec<Entity>>>>,
 ) -> std::collections::HashSet<u32> {
     let mut out = std::collections::HashSet::new();
     let mut stack: Vec<Entity> = roots.to_vec();
@@ -538,7 +534,8 @@ fn subtree(
             if listed < children.entities.len() {
                 stack.extend_from_slice(&children.entities[..listed]);
             } else {
-                let by_parent = by_parent.get_or_insert_with(|| super::editing_host::children_map(world));
+                let by_parent =
+                    by_parent.get_or_insert_with(|| std::sync::Arc::new(super::editing_host::children_map(world)));
                 stack.extend(by_parent.get(&entity).into_iter().flatten().copied());
             }
         }
