@@ -5563,6 +5563,10 @@ impl SomniumRenderer {
         // already wrote the sun. `active()` is the CPU's "this frame's vis
         // target is live" flag.
         let mut shading_mode = self.shading_mode;
+        // `SOMNIUM_VERTEX_TANGENTS=1`: a normal map's frame from the corners' own tangents (geometry.rs).
+        if crate::geometry::vertex_tangents_on() {
+            shading_mode |= 2048;
+        }
         if self.restir_pass.active() && self.raytrace_pass.tlas().is_some() {
             shading_mode |= 16;
         }
@@ -6292,6 +6296,9 @@ impl SomniumRenderer {
         self.record_motion(ctx);
         self.profiler.cpu_end();
         self.upload_vertex_paint(ctx);
+        if self.geometry.sync_tangents(&ctx.device, &ctx.queue) {
+            self.shading_pass.set_vertex_tangents(&ctx.device, &self.geometry.tangent_buffer);
+        }
         self.profiler.cpu_end();
         let highlight_frame = self.game_highlight_style.map(|style| {
             let (members, transparent) = crate::pass::game_highlight::frame_members(

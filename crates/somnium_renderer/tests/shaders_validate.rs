@@ -1336,3 +1336,33 @@ fn cascade_shadows_take_a_metric_epsilon_and_the_suns_penumbra_behind_switches()
     // The shading side's name for the field the renderer writes (`GpuDirectionalLight::_pad0`, offset 12).
     assert!(shading.contains("shadow_bias_m:   f32,                     // offset  12"));
 }
+
+/// `SOMNIUM_VERTEX_TANGENTS=1` (`shading_mode` bit 2048): a normal map's frame comes from the three corners' own
+/// tangents (geometry.rs `vertex_tangents`, one word a vertex beside the pool), interpolated like the normal, where
+/// the triangle's own edge frame turned at every edge and a grazing sun drew the triangles on rock. The triangle's
+/// frame stays for a corner without a tangent, a vertex past the buffer, grass, and far ground, whose own frame
+/// still comes after.
+#[test]
+fn a_normal_map_takes_its_frame_from_the_corners_tangents_behind_a_switch() {
+    let shading = include_str!("../src/shaders/shading.wgsl");
+    assert!(shading.contains("@group(1) @binding(37) var<storage, read> vertex_tangents: array<u32>;"));
+    assert!(shading.contains("if (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {"));
+    let at = shading.find("if (cluster_params.shading_mode & 2048u) != 0u").unwrap();
+    let block = &shading[at..at + shading[at..].find("// Handedness, from the sign of the UV determinant.").unwrap()];
+    for line in [
+        "let held = arrayLength(&vertex_tangents);",
+        "if all(corner < vec3<u32>(held)) {",
+        "if (word0 & word1 & word2 & 0x80000000u) != 0u {",
+        "let in_world = (instance.model * vec4<f32>(own_space, 0.0)).xyz;",
+        "let on_surface = in_world - dot(in_world, geo_normal) * geo_normal;",
+    ] {
+        assert!(block.contains(line), "{line}");
+    }
+    // After the triangle's own frame and its arbitrary stand-in, before far ground's frame and the handedness.
+    assert!(shading.find("tangent = normalize(cross(up, geo_normal));").unwrap() < at);
+    assert!(at < shading.find("let far_x = vec3<f32>(1.0, 0.0, 0.0) - geo_normal.x * geo_normal;").unwrap());
+    assert!(at < shading.find("let handedness = select(-1.0, 1.0, tbn_det >= 0.0);").unwrap());
+    // The decode is the pool's packing: 15 bits an axis, folded back below the equator.
+    assert!(shading.contains("let e = vec2<f32>(f32(word & 0x7fffu), f32((word >> 15u) & 0x7fffu)) / 32767.0 * 2.0 - 1.0;"));
+    assert!(shading.contains("let fold = max(-z, 0.0);"));
+}
