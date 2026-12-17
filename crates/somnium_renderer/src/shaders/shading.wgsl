@@ -2859,6 +2859,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // (a raking sun lit stones from below; the DirectX-green copy of the same
     // scan looked right). The forward passes' screen-derivative frames
     // (`transparent.wgsl`, `preview_studio.wgsl`) already agree with this one.
+    // Far ground (flag 64: the stand-ins and backdrop, whose UV is their own plan x, z): one continuous frame, the
+    // tile's +x laid onto the shading normal's plane. The edge frame above changes at every triangle, 28-44 deg
+    // across a quad's diagonal on a cliff, so a baked far normal map (tools: far_nm, 17 Dec 2026) could only be
+    // right for one of each pair. Far ground has no mirrored UVs, so the handedness below still holds.
+    if (material.flags & 64u) != 0u {
+        let far_x = vec3<f32>(1.0, 0.0, 0.0) - geo_normal.x * geo_normal;
+        if dot(far_x, far_x) > 1.0e-6 {
+            tangent = normalize(far_x);
+        }
+    }
     let handedness = select(-1.0, 1.0, tbn_det >= 0.0);
     let bitangent = cross(geo_normal, tangent) * -handedness;
     let tbn       = mat3x3<f32>(tangent, bitangent, geo_normal);
