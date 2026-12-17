@@ -40,9 +40,10 @@ use winit::window::Window;
 /// per-cluster culling can ever recover.
 const MAX_INSTANCES_FOR_CLUSTERING: u32 = 8;
 
-/// Imported texture uploads since the counters were last read: BC7 chains read
-/// from the cache, encoded during the upload (slow: a level not warmed with
+/// Imported texture uploads this renderer has made: BC7 chains read from the
+/// cache, encoded during the upload (slow: a level not warmed with
 /// `examples/warm_texture_cache.rs`), kept RGBA8, and the time the upload took.
+/// They only grow; a log takes the difference over what it measures (`-`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextureUploadStats {
     pub cached: u32,
@@ -54,6 +55,30 @@ pub struct TextureUploadStats {
     pub key_ms: f64,
     /// Meshes uploaded by `upload_scene_for`: meshlets, geometry pool, BLAS.
     pub mesh_ms: f64,
+    /// Of `mesh_ms`, the BLAS each mesh is given for ray tracing (made here, built on the GPU later).
+    pub blas_ms: f64,
+    /// Chains read here, on the thread that draws, for textures whose reader left the chain unread as held and which
+    /// were let go before this upload (the held/evict race of the 17 Dec review).
+    pub late_chains: u32,
+}
+
+impl std::ops::Sub for TextureUploadStats {
+    type Output = Self;
+
+    /// What the uploads since `before` added.
+    fn sub(self, before: Self) -> Self {
+        Self {
+            cached: self.cached.saturating_sub(before.cached),
+            encoded: self.encoded.saturating_sub(before.encoded),
+            uncompressed: self.uncompressed.saturating_sub(before.uncompressed),
+            encode_ms: self.encode_ms - before.encode_ms,
+            upload_ms: self.upload_ms - before.upload_ms,
+            key_ms: self.key_ms - before.key_ms,
+            mesh_ms: self.mesh_ms - before.mesh_ms,
+            blas_ms: self.blas_ms - before.blas_ms,
+            late_chains: self.late_chains.saturating_sub(before.late_chains),
+        }
+    }
 }
 
 /// Everything the ECS layer needs to spawn one entity from an uploaded scene node.
@@ -2179,7 +2204,7 @@ impl SomniumRenderer {
             .filter(|&index| crate::imported_bc::compressible(scene.textures[index].width, scene.textures[index].height))
             .map(|index| {
                 let tex = &scene.textures[index];
-                (index, imported_texture_key(tex, colour[index]), crate::imported_bc::has_alpha(&tex.data))
+                (index, imported_texture_key(tex, colour[index]), crate::imported_bc::has_alpha(&texels(tex).0))
             })
             .collect();
         // One job per key: two threads storing the same key would share its temporary file.
@@ -2197,8 +2222,11 @@ impl SomniumRenderer {
         }
         jobs.par_iter().for_each(|&(index, key, alpha)| {
             let tex = &scene.textures[index];
-            let blocks = crate::imported_bc::encode(&build_mip_chain(&tex.data, tex.width, tex.height), alpha);
-            crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+            let (pixels, stand_in) = texels(tex);
+            if !stand_in {
+                let blocks = crate::imported_bc::encode(&build_mip_chain(&pixels, tex.width, tex.height), alpha);
+                crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+            }
         });
         (jobs.len(), cached)
     }
@@ -2230,20 +2258,45 @@ impl SomniumRenderer {
             .par_iter()
             .map(|&index| {
                 let tex = &scene.textures[index];
-                let key = imported_texture_key(tex, is_colour[index]);
-                let chain = (compressing && crate::imported_bc::compressible(tex.width, tex.height)).then(|| {
-                    let alpha = crate::imported_bc::has_alpha(&tex.data);
+                let colour = is_colour[index];
+                let compress = compressing && crate::imported_bc::compressible(tex.width, tex.height);
+                // An image file this run has keyed: its key and alpha are known, and its chain is read only if no
+                // texture holds it yet ([`crate::imported_bc::known`]). A streamed load did not even decode it.
+                if let Some(file) = tex.file.as_ref().filter(|_| compress)
+                    && let Some((key, alpha)) = crate::imported_bc::known(file, colour)
+                {
+                    if crate::imported_bc::held(&key) {
+                        crate::imported_bc::count_prepared(true, true);
+                        return (index, key, Some((alpha, None)));
+                    }
+                    if let Some(blocks) = crate::imported_bc::load(&key, tex.width, tex.height, alpha) {
+                        crate::imported_bc::count_prepared(true, false);
+                        return (index, key, Some((alpha, Some(blocks))));
+                    }
+                    // Gone from the cache: keyed and compressed again below.
+                }
+                crate::imported_bc::count_prepared(false, false);
+                let (texels, stand_in) = texels(tex);
+                let key = content_key(tex.width, tex.height, colour, &texels);
+                let chain = compress.then(|| {
+                    let alpha = crate::imported_bc::has_alpha(&texels);
                     // A texture the cache has never seen is compressed here, on the thread that prepares it, and
                     // kept. Left to the upload it stalled the thread that draws for most of a second a texture: a
                     // start after sessions had changed 74 of Monargent's spent 58 s of its fill on them, and each
                     // new texture met on a walk was a frozen frame (Sunscar, 12 Nov 2026).
                     let blocks = crate::imported_bc::load(&key, tex.width, tex.height, alpha).unwrap_or_else(|| {
-                        let blocks = crate::imported_bc::encode(&build_mip_chain(&tex.data, tex.width, tex.height), alpha);
-                        crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+                        let blocks = crate::imported_bc::encode(&build_mip_chain(&texels, tex.width, tex.height), alpha);
+                        if !stand_in {
+                            crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+                        }
                         blocks
                     });
                     (alpha, Some(blocks))
                 });
+                // A stand-in for a file that no longer decodes is never known as that file's pixels.
+                if !stand_in && let (Some(file), Some((alpha, _))) = (&tex.file, &chain) {
+                    crate::imported_bc::know(file, colour, key, *alpha, (tex.width, tex.height));
+                }
                 (index, key, chain)
             })
             .collect()
@@ -2492,7 +2545,13 @@ impl SomniumRenderer {
                     continue;
                 }
                 self.imported_texture_refs.remove(&slot);
-                self.imported_texture_slots.retain(|_, live| *live != slot);
+                self.imported_texture_slots.retain(|key, live| {
+                    let keep = *live != slot;
+                    if !keep {
+                        crate::imported_bc::let_go(key);
+                    }
+                    keep
+                });
                 if self.texture_pool.release(slot as u32) {
                     self.global_pool.clear_slot(slot as usize);
                     textures += 1;
@@ -2556,10 +2615,18 @@ impl SomniumRenderer {
             && crate::imported_bc::compressible(tex.width, tex.height);
         // (width, height, bytes) per level: BC7 blocks, or RGBA8 texels.
         let levels: Vec<(u32, u32, Vec<u8>)> = if compressed {
-            let (alpha, cached) = chain.unwrap_or_else(|| {
-                let alpha = crate::imported_bc::has_alpha(&tex.data);
-                (alpha, crate::imported_bc::load(&key, tex.width, tex.height, alpha))
-            });
+            let (alpha, cached) = match chain {
+                Some((alpha, Some(blocks))) => (alpha, Some(blocks)),
+                // Left unread by its reader as held: let go since, so read here.
+                Some((alpha, None)) => {
+                    self.texture_upload_stats.late_chains += 1;
+                    (alpha, crate::imported_bc::load(&key, tex.width, tex.height, alpha))
+                }
+                None => {
+                    let alpha = crate::imported_bc::has_alpha(&texels(tex).0);
+                    (alpha, crate::imported_bc::load(&key, tex.width, tex.height, alpha))
+                }
+            };
             let blocks = match cached {
                 Some(blocks) => {
                     self.texture_upload_stats.cached += 1;
@@ -2570,8 +2637,14 @@ impl SomniumRenderer {
                     // the sampler asks for trilinear filtering but a single level
                     // leaves nothing to filter between.
                     let encoding = std::time::Instant::now();
-                    let blocks = crate::imported_bc::encode(&build_mip_chain(&tex.data, tex.width, tex.height), alpha);
-                    crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+                    let (pixels, stand_in) = texels(tex);
+                    let blocks = crate::imported_bc::encode(&build_mip_chain(&pixels, tex.width, tex.height), alpha);
+                    // Kept only under the key of the pixels it was made from. A reader that left the chain unread took
+                    // the key from the file it named: changed since, or no longer decoding (magenta), it would put
+                    // another image under that key for every later run (the 17 Dec review, key-identity-2).
+                    if !stand_in && content_key(tex.width, tex.height, colour, &pixels) == key {
+                        crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+                    }
                     self.texture_upload_stats.encoded += 1;
                     self.texture_upload_stats.encode_ms += encoding.elapsed().as_secs_f64() * 1000.0;
                     blocks
@@ -2588,7 +2661,7 @@ impl SomniumRenderer {
                 .collect()
         } else {
             self.texture_upload_stats.uncompressed += 1;
-            build_mip_chain(&tex.data, tex.width, tex.height)
+            build_mip_chain(&texels(tex).0, tex.width, tex.height)
         };
         let format = match (compressed, colour) {
             (true, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
@@ -2649,6 +2722,7 @@ impl SomniumRenderer {
         let view = wgpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let slot = self.add_texture(ctx, view) as i32;
         self.imported_texture_slots.insert(key, slot);
+        crate::imported_bc::hold(key);
         self.texture_upload_stats.upload_ms += started.elapsed().as_secs_f64() * 1000.0;
         slot
     }
@@ -2752,6 +2826,7 @@ impl SomniumRenderer {
                 // instances place it in the world. Not for an ordered mesh (a tree hierarchy holds every level of
                 // the tree at once: `geometry::prepare_mesh_ordered`).
                 if !ordered {
+                    let registering = std::time::Instant::now();
                     self.raytrace_pass.register_mesh(
                         &ctx.device,
                         alloc.vertex_offset,
@@ -2759,6 +2834,7 @@ impl SomniumRenderer {
                         alloc.index_offset,
                         alloc.index_count,
                     );
+                    self.texture_upload_stats.blas_ms += registering.elapsed().as_secs_f64() * 1000.0;
                 }
                 alloc
             })
@@ -9279,13 +9355,37 @@ pub struct PreparedScene {
 }
 
 fn imported_texture_key(texture: &somnium_asset::LoadedTexture, colour: bool) -> [u8; 32] {
+    content_key(texture.width, texture.height, colour, &texels(texture).0)
+}
+
+fn content_key(width: u32, height: u32, colour: bool, texels: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(texture.width.to_le_bytes());
-    hash.update(texture.height.to_le_bytes());
+    hash.update(width.to_le_bytes());
+    hash.update(height.to_le_bytes());
     hash.update([u8::from(colour)]);
-    hash.update(&texture.data);
+    hash.update(texels);
     hash.finalize().into()
+}
+
+/// A texture's RGBA8 texels, and whether they are a stand-in: its own, or for one a streamed load left undecoded
+/// (`somnium_asset::load_gltf_streamed`) its file's, decoded now. One whose file no longer decodes to its size is
+/// magenta, with a warning: a stand-in, drawn but never kept as the file's pixels (not known for the file, not stored
+/// in the texture cache; the 17 Dec review, key-identity-2).
+fn texels(texture: &somnium_asset::LoadedTexture) -> (std::borrow::Cow<'_, [u8]>, bool) {
+    let Some(file) = texture.file.as_ref().filter(|_| texture.data.is_empty()) else {
+        return (std::borrow::Cow::Borrowed(texture.data.as_slice()), false);
+    };
+    match somnium_asset::decode_image_file(file) {
+        Ok(decoded) if (decoded.width, decoded.height) == (texture.width, texture.height) => {
+            (std::borrow::Cow::Owned(decoded.data), false)
+        }
+        other => {
+            let why = other.err().unwrap_or_else(|| "it is another size now".to_owned());
+            tracing::warn!("{}: a remembered image did not decode again ({why}); magenta", file.path.display());
+            (std::borrow::Cow::Owned([255, 0, 255, 255].repeat(texture.width as usize * texture.height as usize)), true)
+        }
+    }
 }
 
 /// Build a full mip chain by repeated 2×2 box filtering.
@@ -9627,9 +9727,21 @@ mod mip_tests {
             width: 2,
             height: 1,
             data: vec![128; 8],
+            file: None,
         };
         let original = super::imported_texture_key(&image, true);
         assert_eq!(original, super::imported_texture_key(&image, true));
+        // A texture a streamed load left undecoded keys as its file's pixels.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/foliage/fir_sapling/fir_sapling_2k.gltf");
+        let scene = somnium_asset::load_gltf(&path).unwrap();
+        let decoded = scene.textures.iter().find(|t| t.file.is_some()).unwrap();
+        let undecoded = somnium_asset::LoadedTexture {
+            data: Vec::new(),
+            width: decoded.width,
+            height: decoded.height,
+            file: decoded.file.clone(),
+        };
+        assert_eq!(super::imported_texture_key(&undecoded, true), super::imported_texture_key(decoded, true));
         assert_ne!(original, super::imported_texture_key(&image, false));
         image.width = 1;
         image.height = 2;

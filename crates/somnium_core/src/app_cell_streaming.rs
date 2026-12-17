@@ -13,8 +13,16 @@ use std::path::{Path, PathBuf};
 
 /// Main-thread time a frame gives streaming once it has done one piece.
 const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
-/// The longest a first fill may hold the frame before the rest streams in as usual.
-const FIRST_FILL_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+/// The longest a first fill may hold the frame before the rest streams in as usual: 90 seconds. Launches where settled
+/// counts and playable does not (looks, films) set `SOMNIUM_FIRST_FILL_SECONDS`, about 240-300: the fill reads with every
+/// reader and nothing drawn, and ends by itself once nothing is left to read.
+static FIRST_FILL_LIMIT: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+    let seconds = std::env::var("SOMNIUM_FIRST_FILL_SECONDS").ok().and_then(|text| text.trim().parse().ok());
+    std::time::Duration::from_secs(seconds.unwrap_or(90))
+});
+/// How long past [`FIRST_FILL_LIMIT`] the fill's readers may stay on for a near field not yet in: a near cell that
+/// keeps failing, or a view that keeps moving, would keep them on through play (the 17 Dec review, readers-3).
+const KEPT_READERS: std::time::Duration = std::time::Duration::from_secs(120);
 /// How often a first fill asks for the palette kinds its tiles draw. The ask walks every kind of every tile in: after
 /// each piece that arrived, it ran thousands of times in a fill.
 const PALETTE_ASK: std::time::Duration = std::time::Duration::from_millis(250);
@@ -98,7 +106,14 @@ impl<G: GameApp> Engine<G> {
         self.world.put_cache(pinned);
         let first_fill = !self.cell_streamer.filled;
         self.zone_begin("Cell schedule");
-        self.schedule_cells(&settings, focus, if first_fill { cells::fill_readers() } else { cells::READERS });
+        // What a fill leaves is read by as many readers as the fill had until the view's near field is all in once:
+        // four of them read the Great Stair's last dozen cells at a third of the pace (17 Dec 2026). At most
+        // KEPT_READERS past the fill's limit, and not at all with SOMNIUM_LOAD_MEMO=0.
+        let kept = somnium_renderer::imported_bc::memo()
+            && !self.cell_streamer.near_settled
+            && self.cell_streamer.fill_started.is_some_and(|started| started.elapsed() < *FIRST_FILL_LIMIT + KEPT_READERS);
+        let readers = if first_fill || kept { cells::fill_readers() } else { cells::READERS };
+        self.schedule_cells(&settings, focus, readers);
         self.zone_end();
         if first_fill && !self.cell_streamer.reading.is_empty() {
             self.cell_streamer.filled = true;
@@ -113,10 +128,13 @@ impl<G: GameApp> Engine<G> {
             let mut spent = [std::time::Duration::ZERO; 4];
             self.cell_streamer.spent = Default::default();
             let compressed = somnium_renderer::imported_bc::encoded();
+            let prepared = somnium_renderer::imported_bc::prepared();
+            let uploads = self.renderer.as_ref().map(|renderer| renderer.texture_upload_stats).unwrap_or_default();
+            (self.cell_streamer.fill_started, self.cell_streamer.fill_counts) = (Some(started), (uploads, prepared));
             let mut asked: Option<std::time::Instant> = None;
             let mut flushed = std::time::Instant::now();
             // Round the readers without a frame budget, so all of them keep decoding while this thread uploads.
-            while (!self.cell_streamer.reading.is_empty() || palette) && started.elapsed() < FIRST_FILL_LIMIT {
+            while (!self.cell_streamer.reading.is_empty() || palette) && started.elapsed() < *FIRST_FILL_LIMIT {
                 let round = std::time::Instant::now();
                 if self.pump_cell_reads(usize::MAX) {
                     spent[0] += round.elapsed();
@@ -165,6 +183,10 @@ impl<G: GameApp> Engine<G> {
                 ),
                 textures_encoded = somnium_renderer::imported_bc::encoded().0 - compressed.0,
                 encode_seconds = format!("{:.1}", somnium_renderer::imported_bc::encoded().1 - compressed.1),
+                textures_keyed = somnium_renderer::imported_bc::prepared()[0] - prepared[0],
+                textures_known = somnium_renderer::imported_bc::prepared()[1] - prepared[1],
+                chains_unread = somnium_renderer::imported_bc::prepared()[2] - prepared[2],
+                main_thread = self.main_thread_uploads(),
                 palette = format!("{:.1}", spent[3].as_secs_f64()),
                 gpu_wait = format!("{:.1}", spent[1].as_secs_f64()),
                 readers_wait = format!("{:.1}", spent[2].as_secs_f64()),
@@ -235,9 +257,9 @@ impl<G: GameApp> Engine<G> {
         let queued = u32::try_from(self.cell_streamer.queued).unwrap_or(u32::MAX);
         let streamer = &self.cell_streamer;
         let near = focus.filter(|_| !streamer.cells.is_empty()).map(|f| {
-            cells::near_counts(&streamer.cells, [f.x, f.z], radius, |i| {
-                streamer.loaded.contains_key(&i) || streamer.failed.contains_key(&i)
-            })
+            // In as a hold counts it (`CellStreamer::settled`): a near cell whose ground keeps failing is in after
+            // GROUND_TRIES reads, or it would hold the near field (and the fill's readers) open for good.
+            cells::near_counts(&streamer.cells, [f.x, f.z], radius, |i| streamer.settled(i))
         });
         let waiting = match near {
             Some((done, near)) if *CAPTURE_NEAR => (near - done) as usize,
@@ -253,6 +275,26 @@ impl<G: GameApp> Engine<G> {
                         && ((last.0 == last.1) != (done == near) || now.duration_since(at).as_millis() >= 500)
                 }
             };
+            // Not before the fill began, nor with no near cell (a first frame before the spawn camera is placed): that
+            // would end the fill's readers before the view is in (the 17 Dec review, readers-5).
+            if done == near && near > 0 && self.cell_streamer.fill_started.is_some() && !self.cell_streamer.near_settled {
+                self.cell_streamer.near_settled = true;
+                // Since the fill began: whether this thread's uploads or the readers held the near field back.
+                if let Some(started) = self.cell_streamer.fill_started {
+                    let prepared = somnium_renderer::imported_bc::prepared();
+                    let before = self.cell_streamer.fill_counts.1;
+                    tracing::info!(
+                        seconds = format!("{:.1}", started.elapsed().as_secs_f64()),
+                        sources = format!("{:.1}", self.cell_streamer.spent[0].as_secs_f64()),
+                        installs = format!("{:.1}", self.cell_streamer.spent[1].as_secs_f64()),
+                        main_thread = self.main_thread_uploads(),
+                        textures_keyed = prepared[0] - before[0],
+                        textures_known = prepared[1] - before[1],
+                        chains_unread = prepared[2] - before[2],
+                        "World cells: near field in since the fill began"
+                    );
+                }
+            }
             if due {
                 let tail = if done == near { " (near settled)" } else { "" };
                 tracing::info!(done, near, radius, "cells near: {done} of {near} within {radius:.0} m{tail}");
@@ -272,6 +314,20 @@ impl<G: GameApp> Engine<G> {
             tracing::info!(loaded, reading, queued, "cells: {loaded} loaded, {reading} reading, {queued} queued{tail}");
             self.cell_streamer.logged = Some((counts, now));
         }
+    }
+
+    /// This thread's imported uploads since the fill began, in seconds: textures, meshes, and of those the BLAS; and the
+    /// chains it read late, for textures let go after their reader left the chain unread (the held/evict race).
+    fn main_thread_uploads(&self) -> String {
+        let now = self.renderer.as_ref().map(|renderer| renderer.texture_upload_stats).unwrap_or_default();
+        let spent = now - self.cell_streamer.fill_counts.0;
+        format!(
+            "textures {:.1} meshes {:.1} blas {:.1} late_chains {}",
+            spent.upload_ms / 1000.0,
+            spent.mesh_ms / 1000.0,
+            spent.blas_ms / 1000.0,
+            spent.late_chains
+        )
     }
 
     /// Unload what the view has left and start readers (up to `readers`) for what it has reached, nearest first. The
@@ -367,7 +423,7 @@ impl<G: GameApp> Engine<G> {
                             if dropped.load(Relaxed) {
                                 return;
                             }
-                            let Ok(scene) = somnium_asset::load_gltf_for(resolved, Some(parts)) else {
+                            let Ok(scene) = somnium_asset::load_gltf_streamed(resolved, Some(parts)) else {
                                 continue; // the install retries it on the main thread and logs why
                             };
                             let prepared =
