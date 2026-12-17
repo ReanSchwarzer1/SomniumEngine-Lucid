@@ -1390,6 +1390,62 @@ fn far_ground_steep(geo_normal: vec3<f32>) -> f32 {
     return smoothstep(0.4, 0.7, 1.0 - abs(geo_normal.y));
 }
 
+/// `SOMNIUM_FAR_GROUND_DETAIL=1` (`shading_mode` bit 4096; 17 Dec 2026), with the terrain's far-detail rail at 2:
+/// far ground wears the tiles' second band of far detail (`terrain_far_detail_band`), so the grain the tiles carry
+/// to their edge at 800 m does not stop at a line there. A stand-in has no splat: of the first terrain material's
+/// layers it takes the scan whose own colour is nearest `base`, its colour before `apply_far_ground`. Read at the
+/// tiles' own origin, scale and frame (`far_xz`), the pattern runs on across the join where the two agree.
+/// It fades on a steep face as the tiles' does (`far_detail_level`), and where one repeat of the scan is under 16
+/// pixels wide, gone at 8 (3.4 to 6.9 km for a 4 m scan), so the backdrop's ranges keep their baked colour.
+// ponytail: slot 0 of `terrain_materials`, whichever tile holds it, and the nearest colour instead of a baked layer
+// index; a stand-in that names its ground set and carries its strongest layer is the real fix, if this wins its pair.
+fn apply_far_ground_detail(
+    surface: ptr<function, Surface>, base: vec3<f32>, far_xz: vec2<f32>, far_ddx: vec2<f32>, far_ddy: vec2<f32>,
+    distance: f32, geo_normal: vec3<f32>,
+) {
+    let rail = terrain_materials[0].strata.w;
+    if rail <= 1.0 {
+        return;
+    }
+    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let base_l = max(dot(base, lum), 1.0e-3);
+    var layer = 0u;
+    var nearest = 1.0e9;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+        if terrain_materials[0].albedo_maps[i / 4u][i % 4u] < 0 {
+            continue;
+        }
+        let own = max(terrain_materials[0].layer_albedo[i].rgb, vec3<f32>(0.02));
+        let own_l = dot(own, lum);
+        let hue = base / base_l - own / own_l;
+        let level = (base_l - own_l) / (base_l + own_l);
+        let apart = dot(hue, hue) + level * level;
+        if apart < nearest {
+            nearest = apart;
+            layer = i;
+        }
+    }
+    if nearest > 1.0e8 {
+        return;
+    }
+    let tiling = terrain_materials[0].layer_tiling[layer / 4u][layer % 4u] * FAR_DETAIL_SCALE.y;
+    let repeat_px = 1.0 / max(tiling * max(distance * 0.001, 0.01), 1.0e-6);
+    let weight = smoothstep(FAR_DETAIL_START.y, FAR_DETAIL_FULL.y, distance) * min(rail - 1.0, 1.0)
+        * far_detail_level(geo_normal) * saturate((repeat_px - 8.0) / 8.0);
+    if weight <= 0.0 {
+        return;
+    }
+    let tangent = terrain_stable_tangent(geo_normal);
+    let band = terrain_far_detail_band(
+        terrain_materials[0], 0u, layer, far_xz, far_ddx, far_ddy,
+        enable_hex && terrain_materials[0].hex_tiling != 0u, tangent, cross(geo_normal, tangent),
+        FAR_DETAIL_SCALE.y, weight);
+    // The tiles multiply the gain in before they square their blend; this colour is already linear.
+    (*surface).albedo = (*surface).albedo * (band.albedo_gain * band.albedo_gain);
+    (*surface).occlusion = (*surface).occlusion * band.occlusion;
+    (*surface).normal = resolve_surfgrad((*surface).normal, band.grad);
+}
+
 fn apply_weathering(
     surface: ptr<function, Surface>,
     amount: f32,
@@ -3225,9 +3281,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Far ground; see `apply_far_ground`.
     if (material.flags & 64u) != 0u {
+        let far_base = surface.albedo;
         // The same test as the normal map's own read above: a map that was not read gives no relief.
         apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal,
             material.normal_map >= 0 && tbn_valid && ((cluster_params.shading_mode >> 16u) & 255u) < 128u);
+        if (cluster_params.shading_mode & 4096u) != 0u {
+            // In the tiles' own coordinates (`terrain_xz`), so a scan lies where the tile beside it laid it.
+            let far_xz = hit_point.xz - terrain_materials[0].terrain_origin;
+            apply_far_ground_detail(&surface, far_base, far_xz, dpdx(far_xz), dpdy(far_xz),
+                length(hit_point - view.camera_pos), geo_normal);
+        }
     }
 
     // ── Foliage: curved card normals (Phase 17E, re-gated in TSUSHIMA-J) ─────

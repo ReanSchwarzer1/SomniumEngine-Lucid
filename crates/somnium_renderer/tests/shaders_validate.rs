@@ -1366,3 +1366,31 @@ fn a_normal_map_takes_its_frame_from_the_corners_tangents_behind_a_switch() {
     assert!(shading.contains("let e = vec2<f32>(f32(word & 0x7fffu), f32((word >> 15u) & 0x7fffu)) / 32767.0 * 2.0 - 1.0;"));
     assert!(shading.contains("let fold = max(-z, 0.0);"));
 }
+
+/// `SOMNIUM_FAR_GROUND_DETAIL=1` (`shading_mode` bit 4096): far ground wears the tiles' second band of far detail,
+/// from the first terrain material's layer nearest its own colour, at the tiles' origin; and both it and the tiles'
+/// bands fade on a steep face, where a scan read from above stands in stripes (the far-detail panel, 17 Dec 2026).
+#[test]
+fn far_ground_wears_the_tiles_far_detail_behind_a_switch_and_both_fade_on_steep_faces() {
+    let shading = include_str!("../src/shaders/shading.wgsl");
+    let terrain = include_str!("../src/shaders/terrain_material.wgsl");
+    // Behind the switch, after the far ground's own noise, from the colour it had before that noise.
+    let own = shading.find("apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal,").unwrap();
+    let switch = shading.find("if (cluster_params.shading_mode & 4096u) != 0u {").unwrap();
+    let call = shading.find("apply_far_ground_detail(&surface, far_base, far_xz, dpdx(far_xz), dpdy(far_xz),").unwrap();
+    assert!(shading.find("let far_base = surface.albedo;").unwrap() < own && own < switch && switch < call);
+    // The tiles' coordinates, so the scan lies where the tile beside it laid it.
+    assert!(shading.contains("let far_xz = hit_point.xz - terrain_materials[0].terrain_origin;"));
+    // Only with the terrain's own rail past its first band, and never on a slot with no layer.
+    let body = &shading[shading.find("fn apply_far_ground_detail(").unwrap()..shading.find("fn apply_weathering(").unwrap()];
+    assert!(body.contains("if rail <= 1.0 {"));
+    assert!(body.contains("if terrain_materials[0].albedo_maps[i / 4u][i % 4u] < 0 {"));
+    assert!(body.contains("if nearest > 1.0e8 {"));
+    assert!(body.contains("* far_detail_level(geo_normal) * saturate((repeat_px - 8.0) / 8.0);"));
+    assert!(body.contains("FAR_DETAIL_SCALE.y, weight);"));
+    assert!(body.contains("(*surface).albedo = (*surface).albedo * (band.albedo_gain * band.albedo_gain);"));
+    // The tiles' two bands take the same fade.
+    assert!(terrain.contains("return 1.0 - smoothstep(0.3, 0.55, 1.0 - abs(geo_normal.y));"));
+    assert!(terrain.contains("* min(tm.strata.w, 1.0) * far_level);"));
+    assert!(terrain.contains("* min(tm.strata.w - 1.0, 1.0)") && terrain.contains("                    * far_level);"));
+}
