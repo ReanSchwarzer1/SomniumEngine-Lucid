@@ -653,6 +653,8 @@ pub struct CellStreamer {
     pub(crate) logged: Option<((u32, u32, u32), std::time::Instant)>,
     /// The near field's counts last written to the log (done, near: [`near_counts`]), and when.
     pub(crate) near_logged: Option<((u32, u32), std::time::Instant)>,
+    /// The near field has been all in since the first fill: until then the fill's readers read on ([`fill_readers`]).
+    pub(crate) near_settled: bool,
 }
 
 /// The readers' turnstile: a cell's sources are read side by side, and this bounds how many are being read at once

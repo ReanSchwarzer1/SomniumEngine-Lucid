@@ -98,7 +98,10 @@ impl<G: GameApp> Engine<G> {
         self.world.put_cache(pinned);
         let first_fill = !self.cell_streamer.filled;
         self.zone_begin("Cell schedule");
-        self.schedule_cells(&settings, focus, if first_fill { cells::fill_readers() } else { cells::READERS });
+        // What a fill leaves is read by as many readers as the fill had until the view's near field is all in once:
+        // four of them read the Great Stair's last dozen cells at a third of the pace (17 Dec 2026).
+        let readers = if first_fill || !self.cell_streamer.near_settled { cells::fill_readers() } else { cells::READERS };
+        self.schedule_cells(&settings, focus, readers);
         self.zone_end();
         if first_fill && !self.cell_streamer.reading.is_empty() {
             self.cell_streamer.filled = true;
@@ -113,6 +116,7 @@ impl<G: GameApp> Engine<G> {
             let mut spent = [std::time::Duration::ZERO; 4];
             self.cell_streamer.spent = Default::default();
             let compressed = somnium_renderer::imported_bc::encoded();
+            let prepared = somnium_renderer::imported_bc::prepared();
             let mut asked: Option<std::time::Instant> = None;
             let mut flushed = std::time::Instant::now();
             // Round the readers without a frame budget, so all of them keep decoding while this thread uploads.
@@ -165,6 +169,9 @@ impl<G: GameApp> Engine<G> {
                 ),
                 textures_encoded = somnium_renderer::imported_bc::encoded().0 - compressed.0,
                 encode_seconds = format!("{:.1}", somnium_renderer::imported_bc::encoded().1 - compressed.1),
+                textures_keyed = somnium_renderer::imported_bc::prepared()[0] - prepared[0],
+                textures_known = somnium_renderer::imported_bc::prepared()[1] - prepared[1],
+                chains_unread = somnium_renderer::imported_bc::prepared()[2] - prepared[2],
                 palette = format!("{:.1}", spent[3].as_secs_f64()),
                 gpu_wait = format!("{:.1}", spent[1].as_secs_f64()),
                 readers_wait = format!("{:.1}", spent[2].as_secs_f64()),
@@ -253,6 +260,9 @@ impl<G: GameApp> Engine<G> {
                         && ((last.0 == last.1) != (done == near) || now.duration_since(at).as_millis() >= 500)
                 }
             };
+            if done == near {
+                self.cell_streamer.near_settled = true;
+            }
             if due {
                 let tail = if done == near { " (near settled)" } else { "" };
                 tracing::info!(done, near, radius, "cells near: {done} of {near} within {radius:.0} m{tail}");
@@ -367,7 +377,7 @@ impl<G: GameApp> Engine<G> {
                             if dropped.load(Relaxed) {
                                 return;
                             }
-                            let Ok(scene) = somnium_asset::load_gltf_for(resolved, Some(parts)) else {
+                            let Ok(scene) = somnium_asset::load_gltf_streamed(resolved, Some(parts)) else {
                                 continue; // the install retries it on the main thread and logs why
                             };
                             let prepared =

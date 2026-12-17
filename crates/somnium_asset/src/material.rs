@@ -584,6 +584,7 @@ pub fn load_material_texture(path: impl AsRef<Path>) -> Result<crate::LoadedText
         width: image.width(),
         height: image.height(),
         data: image.into_raw(),
+        file: None,
     })
 }
 
@@ -761,6 +762,7 @@ mod tests {
                 data: vec![255, 0, 0, 255],
                 width: 1,
                 height: 1,
+                file: None,
             }],
             materials: vec![crate::LoadedMaterial {
                 name: "Polished Steel".into(),

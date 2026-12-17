@@ -133,6 +133,76 @@ pub fn encoded() -> (u32, f64) {
     (ENCODED.load(Relaxed), ENCODE_MS.load(Relaxed) as f64 / 1000.0)
 }
 
+/// Content keys by the image file a texture came from and whether it is read as colour, with its alpha
+/// ([`somnium_asset::ImageFile`]): an image file keyed once this run is not decoded, hashed or scanned for alpha again
+/// (`prepare_textures`). The Great Stair's cells named 554 image files 38,860 times, and each time the image was
+/// decoded or copied, hashed and scanned, and its chain read, most often for a texture already on the GPU (Sunscar,
+/// 17 Dec 2026).
+type Known = std::collections::HashMap<(std::sync::Arc<somnium_asset::ImageFile>, bool), ([u8; 32], bool)>;
+static KNOWN: std::sync::LazyLock<std::sync::Mutex<Known>> = std::sync::LazyLock::new(Default::default);
+
+/// Keys some renderer holds a texture for, with how many renderers hold one: a reader need not read their chains.
+static HELD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<[u8; 32], usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Textures prepared by keying their pixels, by their file alone, and of those how many had their chain left unread
+/// as already held.
+static PREPARED: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+fn known_lock() -> std::sync::MutexGuard<'static, Known> {
+    KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn held_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<[u8; 32], usize>> {
+    HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The key and alpha of `file`'s pixels read as colour or not, if this run has keyed them.
+pub(crate) fn known(file: &std::sync::Arc<somnium_asset::ImageFile>, colour: bool) -> Option<([u8; 32], bool)> {
+    known_lock().get(&(file.clone(), colour)).copied()
+}
+
+/// Keep `file`'s key and alpha, and tell the loader its streamed loads need not decode it again.
+pub(crate) fn know(file: &std::sync::Arc<somnium_asset::ImageFile>, colour: bool, key: [u8; 32], alpha: bool, size: (u32, u32)) {
+    known_lock().insert((file.clone(), colour), (key, alpha));
+    somnium_asset::remember_image(file, size.0, size.1);
+}
+
+/// A renderer now holds a texture for `key` (`held` until as many `let_go`s).
+pub(crate) fn hold(key: [u8; 32]) {
+    *held_lock().entry(key).or_default() += 1;
+}
+
+pub(crate) fn let_go(key: &[u8; 32]) {
+    let mut held = held_lock();
+    if let Some(count) = held.get_mut(key) {
+        *count -= 1;
+        if *count == 0 {
+            held.remove(key);
+        }
+    }
+}
+
+pub(crate) fn held(key: &[u8; 32]) -> bool {
+    held_lock().contains_key(key)
+}
+
+pub(crate) fn count_prepared(by_file: bool, chain_unread: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PREPARED[usize::from(by_file)].fetch_add(1, Relaxed);
+    if chain_unread {
+        PREPARED[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// Textures this process has prepared so far by keying their pixels, by their file alone, and of those how many had
+/// their chain left unread as already held: a load's log takes the difference.
+#[must_use]
+pub fn prepared() -> [u32; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    PREPARED.each_ref().map(|count| count.load(Relaxed))
+}
+
 /// BC7 for every level of a mip chain (`(width, height, rgba8)` per level).
 pub fn encode(levels: &[(u32, u32, Vec<u8>)], alpha: bool) -> Vec<Vec<u8>> {
     use std::sync::atomic::Ordering::Relaxed;

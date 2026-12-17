@@ -22,7 +22,7 @@ pub mod virtual_texture;
 pub mod world_bake;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -44,9 +44,142 @@ pub struct Vertex {
 
 /// Raw RGBA8 image decoded from a glTF texture.
 pub struct LoadedTexture {
-    pub data: Vec<u8>, // row-major RGBA8 pixels
+    pub data: Vec<u8>, // row-major RGBA8 pixels; empty when a streamed load skipped a remembered image (`file`)
     pub width: u32,
     pub height: u32,
+    /// The image file the pixels were decoded from, when they come from one (not an image inside a buffer, and not
+    /// one made in code): what [`decode_image_file`] decodes again. A streamed load ([`load_gltf_streamed`]) leaves
+    /// `data` empty for a file the host remembers ([`remember_image`]).
+    pub file: Option<std::sync::Arc<ImageFile>>,
+}
+
+/// An image file a texture was decoded from, and how: enough to decode the same pixels again
+/// ([`decode_image_file`]). Two are the same image when their file, size and date are the same, and so are their alpha
+/// sidecars' (a mask saved again changes the pixels).
+#[derive(Debug)]
+pub struct ImageFile {
+    /// The file: a glTF image's URI joined to the glTF's folder (as the decoded-image cache knows it), or a height
+    /// sidecar's path.
+    pub path: PathBuf,
+    id: ImageId,
+    source: ImageSource,
+}
+
+/// A file, its size and its date, and the same for its alpha sidecar if it has one.
+type ImageId = (decoded::Key, Option<decoded::Key>);
+
+#[derive(Debug)]
+enum ImageSource {
+    /// A glTF image, decoded as `gltf::import` decodes it, then its `_alpha` sidecar written into its alpha.
+    Gltf { base_dir: PathBuf, uri: String, mime_type: Option<String> },
+    /// A `_disp` height sidecar: its grey in red, green and blue.
+    Height,
+}
+
+impl PartialEq for ImageFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for ImageFile {}
+
+impl std::hash::Hash for ImageFile {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+/// A file with its size and date, as the decoded-image cache keys it; `None` if it is not there.
+fn stamp(path: PathBuf) -> Option<decoded::Key> {
+    let meta = std::fs::metadata(&path).ok()?;
+    Some((path, meta.len(), meta.modified().ok()))
+}
+
+impl ImageFile {
+    /// The file a glTF image names. `None` for an image inside a buffer or a data URI, or named by a scheme or with
+    /// percent escapes (as the decoded-image cache leaves those), or one not there.
+    fn of_gltf(image: &gltf::Image, base_dir: &Path) -> Option<Self> {
+        let gltf::image::Source::Uri { uri, mime_type } = image.source() else {
+            return None;
+        };
+        if uri.contains(':') || uri.contains('%') {
+            return None;
+        }
+        let file = stamp(base_dir.join(uri))?;
+        let mask = sidecar_alpha_path(base_dir, uri).and_then(stamp);
+        Some(Self {
+            path: file.0.clone(),
+            id: (file, mask),
+            source: ImageSource::Gltf {
+                base_dir: base_dir.to_path_buf(),
+                uri: uri.to_owned(),
+                mime_type: mime_type.map(str::to_owned),
+            },
+        })
+    }
+
+    /// A height sidecar's file.
+    fn of_height(path: &Path) -> Option<Self> {
+        Some(Self { path: path.to_path_buf(), id: (stamp(path.to_path_buf())?, None), source: ImageSource::Height })
+    }
+}
+
+/// Images a streamed load need not decode, with their sizes: the host keeps what it needs of them (a content key, a
+/// compressed chain) and says so with [`remember_image`].
+///
+/// The Great Stair's cells read 2,424 glTF files naming 554 image files 38,860 times, and every time the image was
+/// decoded (or copied from the decoded-image cache), hashed and scanned for alpha, only for its compressed chain to
+/// be read from the texture cache, most often for a texture already on the GPU (Sunscar, 17 Dec 2026).
+static REMEMBERED: std::sync::LazyLock<std::sync::Mutex<HashMap<ImageId, (u32, u32)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn remembered() -> std::sync::MutexGuard<'static, HashMap<ImageId, (u32, u32)>> {
+    REMEMBERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Say that streamed loads from now on ([`load_gltf_streamed`]) need not decode `file`: they give it as a texture of
+/// `width` × `height` with no pixels and the file, and [`decode_image_file`] decodes it should the pixels be needed.
+pub fn remember_image(file: &ImageFile, width: u32, height: u32) {
+    remembered().insert(file.id.clone(), (width, height));
+}
+
+/// `file` as a texture with no pixels, if it is remembered ([`remember_image`]).
+fn undecoded(file: &std::sync::Arc<ImageFile>) -> Option<LoadedTexture> {
+    let (width, height) = remembered().get(&file.id).copied()?;
+    Some(LoadedTexture { data: Vec::new(), width, height, file: Some(file.clone()) })
+}
+
+/// Decode `file` again, as the load that found it did: a glTF image with its alpha sidecar written in, or a height
+/// sidecar's grey.
+pub fn decode_image_file(file: &std::sync::Arc<ImageFile>) -> Result<LoadedTexture, String> {
+    let mut texture = match &file.source {
+        ImageSource::Gltf { base_dir, uri, mime_type } => {
+            let decode = || {
+                let source = gltf::image::Source::Uri { uri, mime_type: mime_type.as_deref() };
+                gltf::image::Data::from_source(source, Some(base_dir.as_path()), &[])
+                    .map(|data| decode_to_rgba8(&data))
+                    .map_err(|e| format!("image {}: {e}", file.path.display()))
+            };
+            let mut texture = if decoded::sharing() { decoded::shared(file.id.0.clone(), decode)? } else { decode()? };
+            if let Some(mask) = sidecar_alpha_path(base_dir, uri) {
+                write_alpha_mask(&mut texture, &mask);
+            }
+            texture
+        }
+        ImageSource::Height => grey_texture(&file.path)
+            .map_err(|e| format!("Height sidecar {:?} failed to decode: {e}", file.path))?,
+    };
+    texture.file = Some(file.clone());
+    Ok(texture)
+}
+
+/// A height sidecar's grey as RGBA8 (grey in red, green and blue).
+fn grey_texture(path: &Path) -> Result<LoadedTexture, image::ImageError> {
+    let grey = image::open(path)?.into_luma8();
+    let (width, height) = grey.dimensions();
+    let data = grey.pixels().flat_map(|p| [p.0[0], p.0[0], p.0[0], 255]).collect();
+    Ok(LoadedTexture { data, width, height, file: None })
 }
 
 /// How a material's alpha is interpreted (glTF `alphaMode`).
@@ -399,9 +532,19 @@ fn check_accessors(document: &gltf::Document, buffers: &[gltf::buffer::Data]) ->
 /// its buffer, index bounds and corners ([`check_primitive`]), every image decoded. A panic in the importer is caught.
 /// A refused model is logged once a run (the file and the reason) and kept for the editor's toast ([`take_refused`]).
 pub fn load_gltf_for(path: impl AsRef<Path>, parts: Option<&HashSet<usize>>) -> Result<LoadedScene, String> {
-    let path = path.as_ref();
+    load_gltf_guarded(path.as_ref(), parts, false)
+}
+
+/// [`load_gltf_for`] for a streamed world's reader, whose textures go only to the renderer's prepared upload: an image
+/// the host remembers ([`remember_image`]) is not decoded, and comes with no pixels, its size and its file
+/// ([`LoadedTexture::file`]).
+pub fn load_gltf_streamed(path: impl AsRef<Path>, parts: Option<&HashSet<usize>>) -> Result<LoadedScene, String> {
+    load_gltf_guarded(path.as_ref(), parts, true)
+}
+
+fn load_gltf_guarded(path: &Path, parts: Option<&HashSet<usize>>, streamed: bool) -> Result<LoadedScene, String> {
     let outer = GUARDED.with(|g| g.replace(true));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_gltf_checked(path, parts)))
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_gltf_checked(path, parts, streamed)))
         .unwrap_or_else(|panic| {
             let text = panic
                 .downcast_ref::<&str>()
@@ -421,7 +564,7 @@ pub fn load_gltf_for(path: impl AsRef<Path>, parts: Option<&HashSet<usize>>) -> 
     result
 }
 
-fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>) -> Result<LoadedScene, String> {
+fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>, streamed: bool) -> Result<LoadedScene, String> {
     info!("Loading glTF: {:?}", path);
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("./"));
@@ -436,7 +579,7 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>) -> Result<Load
     let mut scene = LoadedScene::default();
 
     // 1. Textures → RGBA8 -----------------------------------------------
-    scene.textures = decode_images(&document, base_dir, &buffers, wanted.as_ref())?;
+    scene.textures = decode_images(&document, base_dir, &buffers, wanted.as_ref(), streamed)?;
 
     // 1b. Sidecar alpha masks -------------------------------------------
     let masked = attach_sidecar_alpha(&document, base_dir, &mut scene.textures, wanted.as_ref());
@@ -514,7 +657,7 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>) -> Result<Load
         }
     }
 
-    attach_sidecar_height(&document, base_dir, &mut scene, wanted.as_ref());
+    attach_sidecar_height(&document, base_dir, &mut scene, wanted.as_ref(), streamed);
 
     // A sidecar mask means the albedo is a cutout atlas, so the material has
     // to be alpha-tested even though the glTF called it opaque.
@@ -885,28 +1028,15 @@ fn attach_sidecar_alpha(
         let Some(tex) = textures.get_mut(image.index()) else {
             continue;
         };
-
-        let mask = match image::open(&mask_path) {
-            Ok(m) => m.into_luma8(),
-            Err(e) => {
-                warn!("Alpha sidecar {mask_path:?} failed to decode: {e}");
-                continue;
-            }
+        // A streamed load's remembered image has no pixels: they are masked when they are made
+        // ([`decode_image_file`]), and only whether the mask fits them is wanted here.
+        let fits = if tex.data.is_empty() && tex.file.is_some() {
+            image::image_dimensions(&mask_path).is_ok_and(|size| size == (tex.width, tex.height))
+        } else {
+            write_alpha_mask(tex, &mask_path)
         };
-        if mask.width() != tex.width || mask.height() != tex.height {
-            warn!(
-                "Alpha sidecar {:?} is {}x{} but its albedo is {}x{}; skipping",
-                mask_path,
-                mask.width(),
-                mask.height(),
-                tex.width,
-                tex.height,
-            );
+        if !fits {
             continue;
-        }
-
-        for (texel, m) in tex.data.chunks_exact_mut(4).zip(mask.pixels()) {
-            texel[3] = m.0[0];
         }
         masked.insert(image.index());
         info!(
@@ -918,10 +1048,37 @@ fn attach_sidecar_alpha(
     masked
 }
 
+/// Write a sidecar mask's grey into `tex`'s alpha. False, with a warning, when the mask does not decode or is not the
+/// albedo's size.
+fn write_alpha_mask(tex: &mut LoadedTexture, mask_path: &Path) -> bool {
+    let mask = match image::open(mask_path) {
+        Ok(m) => m.into_luma8(),
+        Err(e) => {
+            warn!("Alpha sidecar {mask_path:?} failed to decode: {e}");
+            return false;
+        }
+    };
+    if mask.width() != tex.width || mask.height() != tex.height {
+        warn!(
+            "Alpha sidecar {:?} is {}x{} but its albedo is {}x{}; skipping",
+            mask_path,
+            mask.width(),
+            mask.height(),
+            tex.width,
+            tex.height,
+        );
+        return false;
+    }
+    for (texel, m) in tex.data.chunks_exact_mut(4).zip(mask.pixels()) {
+        texel[3] = m.0[0];
+    }
+    true
+}
+
 /// Give each material whose colour map is `<stem>_diff_*` the height map
 /// `<stem>_disp_*` beside it, decoded as linear grey into the red channel.
 fn attach_sidecar_height(document: &gltf::Document, base_dir: &Path, scene: &mut LoadedScene,
-    wanted: Option<&HashSet<usize>>)
+    wanted: Option<&HashSet<usize>>, streamed: bool)
 {
     let mut loaded: HashMap<usize, (usize, f32)> = HashMap::new();
     for m in &mut scene.materials {
@@ -940,16 +1097,19 @@ fn attach_sidecar_height(document: &gltf::Document, base_dir: &Path, scene: &mut
         let Some(image) = document.images().nth(albedo) else { continue };
         let gltf::image::Source::Uri { uri, .. } = image.source() else { continue };
         let Some((path, depth)) = sidecar_height_path(base_dir, uri) else { continue };
-        let grey = match image::open(&path) {
-            Ok(img) => img.into_luma8(),
-            Err(e) => {
-                warn!("Height sidecar {path:?} failed to decode: {e}");
-                continue;
-            }
+        let file = ImageFile::of_height(&path).map(std::sync::Arc::new);
+        let remembered = file.as_ref().filter(|_| streamed).and_then(undecoded);
+        let texture = match remembered {
+            Some(texture) => texture,
+            None => match grey_texture(&path) {
+                Ok(texture) => LoadedTexture { file, ..texture },
+                Err(e) => {
+                    warn!("Height sidecar {path:?} failed to decode: {e}");
+                    continue;
+                }
+            },
         };
-        let (width, height) = grey.dimensions();
-        let data = grey.pixels().flat_map(|p| [p.0[0], p.0[0], p.0[0], 255]).collect();
-        scene.textures.push(LoadedTexture { data, width, height });
+        scene.textures.push(texture);
         let index = scene.textures.len() - 1;
         loaded.insert(albedo, (index, depth));
         m.height_map = Some(index);
@@ -1486,7 +1646,7 @@ pub fn describe_gltf_parts(path: &Path) -> Result<Vec<GltfPart>, String> {
 /// again. Each load still gets its own pixels: a sidecar alpha mask written into them touches no other load's.
 mod decoded {
     use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
@@ -1521,21 +1681,9 @@ mod decoded {
         }
     }
 
-    /// The file a glTF image names, with its stamp. `None` while nothing is shared, and for an image inside a
-    /// buffer or a data URI, or named by a scheme or with percent escapes: those are decoded as they always were.
-    pub(super) fn file_of(image: &gltf::Image, base_dir: &Path) -> Option<Key> {
-        if BUDGET.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
-        let gltf::image::Source::Uri { uri, .. } = image.source() else {
-            return None;
-        };
-        if uri.contains(':') || uri.contains('%') {
-            return None;
-        }
-        let path = base_dir.join(uri);
-        let meta = std::fs::metadata(&path).ok()?;
-        Some((path, meta.len(), meta.modified().ok()))
+    /// Whether decoded images are shared now ([`super::share_decoded_images`]).
+    pub(super) fn sharing() -> bool {
+        BUDGET.load(Ordering::Relaxed) != 0
     }
 
     /// The image `decode` makes for `key`: decoded once however many loads ask at the same time, then copied.
@@ -1599,7 +1747,7 @@ mod decoded {
                 cache.bytes -= counted;
             }
         }
-        Ok(LoadedTexture { data: image.data.clone(), width: image.width, height: image.height })
+        Ok(LoadedTexture { data: image.data.clone(), width: image.width, height: image.height, file: None })
     }
 }
 
@@ -1619,6 +1767,7 @@ fn decode_images(
     base_dir: &Path,
     buffers: &[gltf::buffer::Data],
     wanted: Option<&HashSet<usize>>,
+    streamed: bool,
 ) -> Result<Vec<LoadedTexture>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let images: Vec<gltf::Image> = document.images().collect();
@@ -1631,16 +1780,21 @@ fn decode_images(
                 scope.spawn(|| {
                     let mut done = Vec::new();
                     while let Some(&index) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let file = ImageFile::of_gltf(&images[index], base_dir).map(std::sync::Arc::new);
+                        if let Some(texture) = file.as_ref().filter(|_| streamed).and_then(undecoded) {
+                            done.push((index, Ok(texture)));
+                            continue;
+                        }
                         let decode = || {
                             gltf::image::Data::from_source(images[index].source(), Some(base_dir), buffers)
                                 .map(|data| decode_to_rgba8(&data))
                                 .map_err(|e| format!("glTF import failed: image {index}: {e}"))
                         };
-                        let texture = match decoded::file_of(&images[index], base_dir) {
-                            Some(file) => decoded::shared(file, decode),
-                            None => decode(),
+                        let texture = match &file {
+                            Some(file) if decoded::sharing() => decoded::shared(file.id.0.clone(), decode),
+                            _ => decode(),
                         };
-                        done.push((index, texture));
+                        done.push((index, texture.map(|texture| LoadedTexture { file, ..texture })));
                     }
                     done
                 })
@@ -1658,7 +1812,7 @@ fn decode_images(
     let mut decoded = decoded?;
     decoded.sort_by_key(|(index, _)| *index); // the same first error every time
     let mut textures: Vec<LoadedTexture> = (0..images.len())
-        .map(|_| LoadedTexture { data: vec![255, 0, 255, 255], width: 1, height: 1 })
+        .map(|_| LoadedTexture { data: vec![255, 0, 255, 255], width: 1, height: 1, file: None })
         .collect();
     for (index, texture) in decoded {
         textures[index] = texture?;
@@ -1699,6 +1853,7 @@ fn decode_to_rgba8(data: &gltf::image::Data) -> LoadedTexture {
         data: rgba,
         width: data.width,
         height: data.height,
+        file: None,
     }
 }
 
@@ -2105,6 +2260,35 @@ mod normal_scale_tests {
     }
 
     #[test]
+    fn a_streamed_load_leaves_remembered_images_undecoded_and_they_decode_again_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/foliage/fir_sapling/fir_sapling_2k.gltf");
+        let full = super::load_gltf(&path).unwrap();
+        assert!(full.textures.iter().all(|t| t.file.is_some()), "every image of the fixture is a file");
+        // Before anything is remembered a streamed load decodes as a load does.
+        let first = super::load_gltf_streamed(&path, None).unwrap();
+        for (a, b) in full.textures.iter().zip(&first.textures) {
+            assert_eq!((a.width, a.height, &a.data), (b.width, b.height, &b.data));
+        }
+        for texture in &full.textures {
+            super::remember_image(texture.file.as_ref().unwrap(), texture.width, texture.height);
+        }
+        let streamed = super::load_gltf_streamed(&path, None).unwrap();
+        assert_eq!(full.textures.len(), streamed.textures.len());
+        for (a, b) in full.textures.iter().zip(&streamed.textures) {
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            assert!(b.data.is_empty(), "a remembered image is not decoded");
+            let again = super::decode_image_file(b.file.as_ref().unwrap()).unwrap();
+            assert_eq!((again.width, again.height, &again.data), (a.width, a.height, &a.data), "decoded again, the same pixels");
+        }
+        // The cutout a sidecar mask makes holds without the pixels, and a plain load still decodes.
+        for (a, b) in full.materials.iter().zip(&streamed.materials) {
+            assert_eq!((a.alpha_mode, a.foliage), (b.alpha_mode, b.foliage), "material {}", a.name);
+        }
+        assert!(full.materials.iter().any(|m| m.foliage), "the fixture has a masked cutout");
+        assert!(super::load_gltf(&path).unwrap().textures.iter().all(|t| !t.data.is_empty()));
+    }
+
+    #[test]
     fn loads_share_a_decoded_image_and_each_keeps_its_own_pixels() {
         use super::decoded::shared;
         // Keys no file has, so the other tests' loads (which share too while this runs) never ask for them.
@@ -2112,7 +2296,7 @@ mod normal_scale_tests {
         let calls = std::cell::Cell::new(0);
         let decode = || {
             calls.set(calls.get() + 1);
-            Ok(super::LoadedTexture { data: vec![1, 2, 3, 4], width: 1, height: 1 })
+            Ok(super::LoadedTexture { data: vec![1, 2, 3, 4], width: 1, height: 1, file: None })
         };
         super::share_decoded_images(usize::MAX);
         let first = shared(key("shared decode a"), decode).unwrap();
