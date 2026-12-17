@@ -341,6 +341,11 @@ pub(crate) struct EditingState {
     shapes: HashMap<(u32, u32, u32), Option<MeshShape>>,
     /// Move on the Ground: the selection in hand, following the mouse.
     carry: Option<carry::CarryState>,
+    /// The copy Alt took as a gizmo handle was taken, until the drag ends (`finish_drag_copy`).
+    drag_copy: Option<carry::CarriedCopy>,
+    /// The camera went back where the editor left this scene (`restore_editor_session`): it does not open at its first
+    /// place.
+    session_restored: bool,
 }
 
 /// What a ground material set calls its slots: `layers[]` with `slot` and `layer` in the set's `SOURCE.json` (Sunscar's
@@ -718,6 +723,7 @@ impl<G: GameApp> Engine<G> {
     pub(super) fn edits_before_scene_spawn(&mut self, path: &str, document: &Value) -> Option<Value> {
         let scene = PathBuf::from(path);
         self.reset_editing(Some(scene.clone()));
+        self.restore_editor_session();
         if !self.config.player_mode {
             self.editing.places = match self.editing.places_watch.read(&scene, std::time::Instant::now()) {
                 Ok((places, left_out)) => {
@@ -809,9 +815,100 @@ impl<G: GameApp> Engine<G> {
 
     /// Forget the old scene's edit state (a new scene, a map, a different file).
     pub(super) fn reset_editing(&mut self, scene: Option<PathBuf>) {
+        // The scene being left, opened again or saved keeps where the camera was.
+        if self.editing.scene.is_some() {
+            self.save_editor_session();
+        }
         let parts = std::mem::take(&mut self.editing.parts);
         let prefix_tools = std::mem::take(&mut self.editing.prefix_tools);
         self.editing = EditingState { scene, parts, prefix_tools, ..EditingState::default() };
+    }
+
+    /// The editor camera's pose, as a bookmark keeps it: position, yaw and pitch in degrees.
+    fn current_camera_pose(&self) -> Option<(glam::Vec3, f32, f32)> {
+        let renderer = self.renderer.as_ref()?;
+        let (width, height) = self.viewport_size();
+        let ahead = ndc_to_world(width * 0.5, height * 0.5, width, height, &renderer.picking_view_proj().inverse());
+        let forward = (ahead - renderer.camera_pos).normalize_or_zero();
+        let yaw = forward.z.atan2(forward.x).to_degrees();
+        let pitch = forward.y.clamp(-1.0, 1.0).asin().to_degrees();
+        Some((renderer.camera_pos, yaw, pitch))
+    }
+
+    /// Whether the editor keeps and restores where its camera was: in the editor and not in Play, and not when a
+    /// script, a capture or `SOMNIUM_CAMERA_POS` asks for a fixed start, unless `SOMNIUM_EDITOR_SESSION=1` asks for it.
+    fn editor_session_allowed(&self) -> bool {
+        let asked = std::env::var("SOMNIUM_EDITOR_SESSION").is_ok_and(|value| value == "1");
+        let fixed = ["SOMNIUM_CAMERA_POS", "SOMNIUM_EDITOR_SCRIPT", "SOMNIUM_CAPTURE_UI_PNG"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some());
+        !cfg!(test)
+            && !self.config.player_mode
+            && !self.play_session_active
+            && self.simulation_clock.state == SimulationState::Editing
+            && (asked || !fixed)
+    }
+
+    /// The open scene's camera, camera speed and bookmarks go to `editor_sessions.json` (beside `editor.toml`).
+    pub(super) fn save_editor_session(&self) {
+        use crate::editor_sessions::{Pose, SceneSession};
+        if !self.editor_session_allowed() {
+            return;
+        }
+        let (Some(scene), Some(camera)) = (self.editing.scene.as_ref(), self.current_camera_pose()) else {
+            return;
+        };
+        if !(camera.0.is_finite() && camera.1.is_finite() && camera.2.is_finite()) {
+            return;
+        }
+        let pose = |(position, yaw, pitch): (glam::Vec3, f32, f32)| Pose { position: position.to_array(), yaw, pitch };
+        let session = SceneSession {
+            scene: crate::editor_sessions::scene_key(scene),
+            camera: pose(camera),
+            speed: self.camera_speed_norm,
+            bookmarks: self.camera_bookmarks.iter().map(|slot| slot.map(pose)).collect(),
+        };
+        match crate::editor_sessions::record(&crate::editor_sessions::store_path(), session) {
+            Ok(()) => info!(scene = %scene.display(), at = ?camera.0, "editor session: where the camera was is kept"),
+            Err(error) => warn!(%error, "Could not keep where the editor left the scene"),
+        }
+    }
+
+    /// A scene is opening in the editor: its bookmarks and camera speed come back, and the camera goes where it was
+    /// left, by the pose request a bookmark uses. The game takes that request on the next update, after its own start,
+    /// so the remembered pose wins over the scene's first place, and a script's later pose wins over it.
+    fn restore_editor_session(&mut self) {
+        if !self.editor_session_allowed() {
+            return;
+        }
+        // Bookmarks are the scene's own: another scene's do not come along.
+        self.camera_bookmarks = [None; 9];
+        let Some(scene) = self.editing.scene.as_ref() else {
+            return;
+        };
+        let store = crate::editor_sessions::store_path();
+        let Some(session) = crate::editor_sessions::find(&store, &crate::editor_sessions::scene_key(scene)) else {
+            return;
+        };
+        for (slot, saved) in self.camera_bookmarks.iter_mut().zip(session.bookmark_slots()) {
+            *slot = saved
+                .map(|saved| (glam::Vec3::from_array(saved.position), saved.yaw, saved.pitch))
+                .filter(|(position, yaw, pitch)| position.is_finite() && yaw.is_finite() && pitch.is_finite());
+        }
+        if session.speed.is_finite() {
+            self.camera_speed_norm = session.speed.clamp(0.0, 1.0);
+            let speed = crate::camera_speed_from_normalized(self.camera_speed_norm);
+            if let Some(ui) = self.ui_manager.as_mut() {
+                ui.update_camera_speed(self.camera_speed_norm, speed);
+            }
+        }
+        let (position, yaw, pitch) = (glam::Vec3::from_array(session.camera.position), session.camera.yaw, session.camera.pitch);
+        if position.is_finite() && yaw.is_finite() && pitch.is_finite() {
+            self.camera_pose_request = Some((position, yaw, pitch.clamp(-89.0, 89.0)));
+            self.editing.session_restored = true;
+            info!(at = ?position, yaw, pitch, "editor session: the camera goes back where it was left");
+            self.toast("Back where you left off");
+        }
     }
 
     fn note_applied(&mut self, applied: &scene_edits::Applied) {
@@ -949,6 +1046,7 @@ impl<G: GameApp> Engine<G> {
             first_view = !self.config.player_mode
                 && !self.play_session_active
                 && self.camera_pose_request.is_none()
+                && !self.editing.session_restored
                 && !self.editing.places.is_empty();
             ui.set_palette_places(
                 self.editing.places.iter().map(|p| (p.name.clone(), p.group.clone(), p.built)).collect(),

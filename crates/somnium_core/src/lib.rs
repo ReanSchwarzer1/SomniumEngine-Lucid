@@ -65,6 +65,7 @@ pub mod decal;
 pub mod editor_commands;
 mod editor_gizmo;
 pub mod editor_ground;
+mod editor_sessions;
 pub mod error;
 pub mod event;
 mod foliage_batches;

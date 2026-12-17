@@ -6541,6 +6541,8 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // The open scene keeps where the editor camera was, for the next start.
+        self.save_editor_session();
         if self.state != LifecycleState::ShuttingDown {
             warn!("Engine exiting without explicit shutdown — calling on_shutdown");
             self.game.on_shutdown();
