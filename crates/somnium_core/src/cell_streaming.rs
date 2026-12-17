@@ -655,6 +655,10 @@ pub struct CellStreamer {
     pub(crate) near_logged: Option<((u32, u32), std::time::Instant)>,
     /// The near field has been all in since the first fill: until then the fill's readers read on ([`fill_readers`]).
     pub(crate) near_settled: bool,
+    /// When the first fill began, and the renderer's upload counters and the prepared-texture counts then: the log
+    /// line once the near field is in says where the time went.
+    pub(crate) fill_started: Option<std::time::Instant>,
+    pub(crate) fill_counts: (somnium_renderer::renderer::TextureUploadStats, [u32; 3]),
 }
 
 /// The readers' turnstile: a cell's sources are read side by side, and this bounds how many are being read at once

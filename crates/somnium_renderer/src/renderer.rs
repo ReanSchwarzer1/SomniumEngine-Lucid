@@ -54,6 +54,8 @@ pub struct TextureUploadStats {
     pub key_ms: f64,
     /// Meshes uploaded by `upload_scene_for`: meshlets, geometry pool, BLAS.
     pub mesh_ms: f64,
+    /// Of `mesh_ms`, the BLAS each mesh is given for ray tracing (made here, built on the GPU later).
+    pub blas_ms: f64,
 }
 
 /// Everything the ECS layer needs to spawn one entity from an uploaded scene node.
@@ -2786,6 +2788,7 @@ impl SomniumRenderer {
                 // instances place it in the world. Not for an ordered mesh (a tree hierarchy holds every level of
                 // the tree at once: `geometry::prepare_mesh_ordered`).
                 if !ordered {
+                    let registering = std::time::Instant::now();
                     self.raytrace_pass.register_mesh(
                         &ctx.device,
                         alloc.vertex_offset,
@@ -2793,6 +2796,7 @@ impl SomniumRenderer {
                         alloc.index_offset,
                         alloc.index_count,
                     );
+                    self.texture_upload_stats.blas_ms += registering.elapsed().as_secs_f64() * 1000.0;
                 }
                 alloc
             })

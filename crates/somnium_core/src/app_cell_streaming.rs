@@ -117,6 +117,8 @@ impl<G: GameApp> Engine<G> {
             self.cell_streamer.spent = Default::default();
             let compressed = somnium_renderer::imported_bc::encoded();
             let prepared = somnium_renderer::imported_bc::prepared();
+            let uploads = self.renderer.as_ref().map(|renderer| renderer.texture_upload_stats).unwrap_or_default();
+            (self.cell_streamer.fill_started, self.cell_streamer.fill_counts) = (Some(started), (uploads, prepared));
             let mut asked: Option<std::time::Instant> = None;
             let mut flushed = std::time::Instant::now();
             // Round the readers without a frame budget, so all of them keep decoding while this thread uploads.
@@ -172,6 +174,7 @@ impl<G: GameApp> Engine<G> {
                 textures_keyed = somnium_renderer::imported_bc::prepared()[0] - prepared[0],
                 textures_known = somnium_renderer::imported_bc::prepared()[1] - prepared[1],
                 chains_unread = somnium_renderer::imported_bc::prepared()[2] - prepared[2],
+                main_thread = self.main_thread_uploads(),
                 palette = format!("{:.1}", spent[3].as_secs_f64()),
                 gpu_wait = format!("{:.1}", spent[1].as_secs_f64()),
                 readers_wait = format!("{:.1}", spent[2].as_secs_f64()),
@@ -260,8 +263,23 @@ impl<G: GameApp> Engine<G> {
                         && ((last.0 == last.1) != (done == near) || now.duration_since(at).as_millis() >= 500)
                 }
             };
-            if done == near {
+            if done == near && !self.cell_streamer.near_settled {
                 self.cell_streamer.near_settled = true;
+                // Since the fill began: whether this thread's uploads or the readers held the near field back.
+                if let Some(started) = self.cell_streamer.fill_started {
+                    let prepared = somnium_renderer::imported_bc::prepared();
+                    let before = self.cell_streamer.fill_counts.1;
+                    tracing::info!(
+                        seconds = format!("{:.1}", started.elapsed().as_secs_f64()),
+                        sources = format!("{:.1}", self.cell_streamer.spent[0].as_secs_f64()),
+                        installs = format!("{:.1}", self.cell_streamer.spent[1].as_secs_f64()),
+                        main_thread = self.main_thread_uploads(),
+                        textures_keyed = prepared[0] - before[0],
+                        textures_known = prepared[1] - before[1],
+                        chains_unread = prepared[2] - before[2],
+                        "World cells: near field in since the fill began"
+                    );
+                }
             }
             if due {
                 let tail = if done == near { " (near settled)" } else { "" };
@@ -282,6 +300,18 @@ impl<G: GameApp> Engine<G> {
             tracing::info!(loaded, reading, queued, "cells: {loaded} loaded, {reading} reading, {queued} queued{tail}");
             self.cell_streamer.logged = Some((counts, now));
         }
+    }
+
+    /// This thread's imported uploads since the fill began, in seconds: textures, meshes, and of those the BLAS.
+    fn main_thread_uploads(&self) -> String {
+        let now = self.renderer.as_ref().map(|renderer| renderer.texture_upload_stats).unwrap_or_default();
+        let before = self.cell_streamer.fill_counts.0;
+        format!(
+            "textures {:.1} meshes {:.1} blas {:.1}",
+            (now.upload_ms - before.upload_ms) / 1000.0,
+            (now.mesh_ms - before.mesh_ms) / 1000.0,
+            (now.blas_ms - before.blas_ms) / 1000.0
+        )
     }
 
     /// Unload what the view has left and start readers (up to `readers`) for what it has reached, nearest first. The
