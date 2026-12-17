@@ -111,7 +111,7 @@ impl<G: GameApp> Engine<G> {
         // KEPT_READERS past the fill's limit, and not at all with SOMNIUM_LOAD_MEMO=0.
         let kept = somnium_renderer::imported_bc::memo()
             && !self.cell_streamer.near_settled
-            && self.cell_streamer.fill_started.is_some_and(|started| started.elapsed() < *FIRST_FILL_LIMIT + KEPT_READERS);
+            && self.cell_streamer.fill_started.is_some_and(|started| started.elapsed() < FIRST_FILL_LIMIT.saturating_add(KEPT_READERS));
         let readers = if first_fill || kept { cells::fill_readers() } else { cells::READERS };
         self.schedule_cells(&settings, focus, readers);
         self.zone_end();

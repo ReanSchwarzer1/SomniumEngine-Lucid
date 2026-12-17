@@ -1030,6 +1030,13 @@ fn attach_sidecar_alpha(
             continue; // embedded texture: no sidecar to find
         };
         let Some(mask_path) = sidecar_alpha_path(base_dir, uri) else {
+            // The mask its id names is gone (deleted, or being replaced) since the image was stamped: these unmasked
+            // pixels are not what the id names, so they are never remembered (the lead's second review, identity-1).
+            if let Some(tex) = textures.get_mut(image.index()) {
+                if !tex.data.is_empty() && tex.file.as_ref().is_some_and(|file| file.id.1.is_some()) {
+                    tex.file = None;
+                }
+            }
             continue;
         };
         let Some(tex) = textures.get_mut(image.index()) else {
@@ -2299,6 +2306,26 @@ mod normal_scale_tests {
         }
         assert!(full.materials.iter().any(|m| m.foliage), "the fixture has a masked cutout");
         assert!(super::load_gltf(&path).unwrap().textures.iter().all(|t| !t.data.is_empty()));
+    }
+
+    #[test]
+    fn a_mask_gone_before_it_applies_leaves_the_image_unremembered() {
+        // The lead's second review of 6afcb21 (identity-1): a mask stamped into an image's id but gone when the load
+        // attaches it leaves unmasked pixels, so the id must not keep naming the mask (they would be remembered).
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/foliage/fir_sapling/fir_sapling_2k.gltf");
+        let mut full = super::load_gltf(&path).unwrap();
+        let masked: Vec<usize> = (0..full.textures.len())
+            .filter(|&i| full.textures[i].file.as_ref().is_some_and(|file| file.id.1.is_some()))
+            .collect();
+        assert!(!masked.is_empty(), "the fixture's cutout names its mask");
+        let document = gltf::Gltf::open(&path).unwrap().document;
+        let empty = std::env::temp_dir().join(format!("somnium-mask-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        super::attach_sidecar_alpha(&document, &empty, &mut full.textures, None);
+        let _ = std::fs::remove_dir_all(&empty);
+        for i in masked {
+            assert!(full.textures[i].file.is_none(), "image {i}: unmasked pixels under the mask's id would be remembered");
+        }
     }
 
     #[test]
