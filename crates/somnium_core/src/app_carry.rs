@@ -256,6 +256,65 @@ impl<G: GameApp> Engine<G> {
         crate::clipboard::PasteEntitiesCmd::new(clipboard, None).named(step)
     }
 
+    /// Alt held as a gizmo handle is taken (`begin_gizmo_drag`): the selection is copied where it stands and the copy
+    /// selected, for the drag to move, as Alt+drag does in other editors; the original stays put. The copy and its move
+    /// become one undo step when the drag ends (`finish_drag_copy`). The copy of the primary, or None, with a toast,
+    /// when nothing selected can be copied.
+    pub(crate) fn copy_for_drag(&mut self) -> Option<Entity> {
+        use crate::editor_commands::EditorCommand as _;
+        let originals: Vec<Entity> = self.selection.as_slice().to_vec();
+        let primary = self.selection.primary;
+        let mut command = self.duplicate_paste(glam::Vec3::ZERO, "Copy by Dragging");
+        command.execute(&mut self.world, &mut self.selection.primary);
+        let roots = command.roots().to_vec();
+        if roots.is_empty() {
+            self.selection.reconcile();
+            self.toast("Nothing here can be copied");
+            return None;
+        }
+        self.selection.set_many(roots);
+        // The copy of what was the primary is the primary: the drag's handle is on it.
+        if let Some(lead) = primary.and_then(|entity| command.root_of(entity)) {
+            self.selection.primary = Some(lead);
+        }
+        self.after_selection_change();
+        self.editing.drag_copy = Some(CarriedCopy { command, originals, primary });
+        self.selection.primary
+    }
+
+    /// The drag that took a copy (Alt) has ended. Moved: the copy is one undo step, made where it now stands, as a
+    /// carried copy put down is. Not moved (Alt and a click on a handle): no copy is left on top of its original, and
+    /// the originals are selected again. False when no drag had taken a copy.
+    pub(crate) fn finish_drag_copy(&mut self, moved: bool) -> bool {
+        use crate::editor_commands::EditorCommand as _;
+        let Some(copy) = self.editing.drag_copy.take() else {
+            return false;
+        };
+        let mut command = copy.command;
+        if !moved {
+            command.undo(&mut self.world, &mut self.selection.primary);
+            self.selection.set_many(copy.originals);
+            if copy.primary.is_some_and(|entity| self.selection.contains(entity)) {
+                self.selection.primary = copy.primary;
+            }
+            self.after_selection_change();
+            return true;
+        }
+        command.keep_root_places(&self.world);
+        let count = command.roots().len();
+        let name = copy
+            .originals
+            .first()
+            .filter(|entity| self.world.is_alive(**entity))
+            .map(|entity| name_of(&self.world, *entity))
+            .unwrap_or_default();
+        self.undo_stack.push_silent(Box::new(command));
+        self.scene_dirty = true;
+        self.toast(&copied_message(count, &name));
+        info!(objects = count, "gizmo: a copy was dragged out");
+        true
+    }
+
     /// Copy and Move (Shift+D): a copy of the selection, in the hand at once. It follows the mouse over the ground
     /// like any carry; putting it down is one undo step, and Esc removes it. With a thing in hand already, that is
     /// put down first, so Shift+D, move, Shift+D, move leaves a row of copies.

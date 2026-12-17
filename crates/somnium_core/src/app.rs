@@ -3604,6 +3604,17 @@ impl<G: GameApp> Engine<G> {
                 ui.push_toast(message);
             }
         }
+        // Alt held as the handle is taken: the drag moves a copy, and the original stays where it stood.
+        let started = match started {
+            Some(mut drag) if !blocked && self.shortcut_modifiers.alt && !self.play_session_active => {
+                let Some(copy) = self.copy_for_drag() else {
+                    return false;
+                };
+                drag.entity_index = copy.index();
+                Some(drag)
+            }
+            other => other,
+        };
         let drag = if blocked {
             None
         } else {
@@ -3615,6 +3626,9 @@ impl<G: GameApp> Engine<G> {
         let began = drag.is_some();
         if began {
             self.gizmo_drag = drag;
+        } else {
+            // No drag after all: no copy is left behind.
+            let _ = self.finish_drag_copy(false);
         }
         began
     }
@@ -3636,6 +3650,10 @@ impl<G: GameApp> Engine<G> {
             if end.translation != start.translation || end.rotation != start.rotation || end.scale != start.scale {
                 moves.push(Box::new(SetTransformCmd::new(index, start, end)));
             }
+        }
+        // The copy Alt took: it and its move are one step, the copy made where it now stands.
+        if self.finish_drag_copy(!moves.is_empty()) {
+            return true;
         }
         if !moves.is_empty() {
             self.undo_stack
@@ -4006,6 +4024,8 @@ impl<G: GameApp> Engine<G> {
     /// Capture the authored world so Stop can put it back, and start the
     /// script clock from zero.
     fn begin_play_session(&mut self) {
+        // A gizmo drag in hand is put down first (an Alt copy with it), so the snapshot and the undo history agree.
+        self.end_gizmo_drag();
         // A snapshot before the risky operation. `WorldCheckpoint` restores
         // the ECS but explicitly not the renderer's terrain and map state, so
         // a file on disk is the only thing that survives a play session that
