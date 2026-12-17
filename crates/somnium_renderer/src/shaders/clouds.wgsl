@@ -127,6 +127,12 @@ const CLOUD_EMPTY_BEFORE_ESCAPE: i32 = 8;
 const CLOUD_MAX_LIT: i32 = 96;
 /// The step inside a storm body's own cloud, as a share of the body's finest step (`march_ray`).
 const BODY_STEP_SHARE: f32 = 0.35;
+/// `SOMNIUM_CLOUD_HAZE=1` (light_switches.rs): the air past the froxel volume lies over a cloud as it lies over the
+/// ground (`cloud_air_beyond`). Off, a far cloud keeps only the volume's 1.2 km of haze.
+const CLOUD_HAZE: bool = false;
+/// `SOMNIUM_HEAP_UNDERSIDE=1`: a heap's underside darkens by the heap's own height (`heap_squash`), and the planet's
+/// diffused light takes the underside as the sun's does. Off, by the layer's height, and none under the planet.
+const HEAP_UNDERSIDE: bool = false;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Shape
@@ -1266,7 +1272,7 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
         if cp.heap > 0.0 && slab > 0.0 {
             let in_layer = clamp((p.y - cp.layer_bottom) / max(cp.layer_thickness, 1.0), 0.0, 1.0);
             let in_heap = clamp(in_layer / heap_squash(weather_here.r * storm_slab(p.xz)), 0.0, 1.0);
-            underside = mix(1.0, mix(0.5, 1.0, smoothstep(0.0, 0.4, in_heap)), cp.heap * slab / density);
+            underside = mix(1.0, mix(0.5, 1.0, smoothstep(0.0, 0.4, select(in_layer, in_heap, HEAP_UNDERSIDE))), cp.heap * slab / density);
         }
         let extinction = (slab * raining + body.density) * 0.05;
         // Inside a storm body the light is marched at the body's own scale. Where the body is thin (a rain shaft is
@@ -1309,7 +1315,7 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
             let planet_energy = select(0.0, sun_octaves(optical_depth, cos_planet), planet_night);
             // The planet's diffused light falls under a heap as the sun's does (e85 review, 17 Dec: by a planet-lit
             // night the heaps' flat, bright undersides came back).
-            luminance += planet_here * (planet_energy + CLOUD_DIFFUSE * thick * diffusion * 0.5 / CLOUD_PI * underside);
+            luminance += planet_here * (planet_energy + CLOUD_DIFFUSE * thick * diffusion * 0.5 / CLOUD_PI * select(1.0, underside, HEAP_UNDERSIDE));
         }
         if flashes && storm.counts.y > 0u {
             luminance += storm_flashes(p, density);
@@ -1426,9 +1432,11 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Past the volume the air before the cloud dims its light and lays its own over it, where it covers the sky. That
     // air's light is the volume's own along this ray (its inscatter over what it hid, as `shading.wgsl` takes a valley
     // fog's): under a deck it is the deck's grey, not the clear sky's blue behind it. All of it then through the volume.
-    let air = cloud_air_beyond(ray_dir, cloud_distance);
-    let source = aerial.rgb / max(1.0 - aerial.a, 1e-3);
-    scatter = scatter * air + source * (1.0 - air) * (1.0 - transmittance);
+    if CLOUD_HAZE {
+        let air = cloud_air_beyond(ray_dir, cloud_distance);
+        let source = aerial.rgb / max(1.0 - aerial.a, 1e-3);
+        scatter = scatter * air + source * (1.0 - air) * (1.0 - transmittance);
+    }
     scatter = scatter * aerial.a + aerial.rgb * (1.0 - transmittance);
     // The target is 16-bit float: cloud beside a flash can pass its ceiling, and an infinity there becomes a NaN in
     // the history's variance and black in the picture.
