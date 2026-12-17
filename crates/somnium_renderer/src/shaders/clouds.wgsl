@@ -229,16 +229,19 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
         // A heap's billows push its surface in (never out: the cheap density must hold all the cloud there is).
         inside -= modifier * cp.detail_strength * DOME_BILLOW;
     }
-    // A heap is full a short way inside its surface: a cumulus edge is crisp, not a haze. The cheap density (the light
-    // march, the ground's shadow, the search) keeps the old ramp's weight, so the light through a heap is what it was.
-    let heaped = clamp(inside / select(DOME_EDGE, 1.0, cheap), 0.0, 1.0) * coverage;
+    // A heap is full a short way inside its surface: a cumulus edge is crisp, not a haze, and softest at its base,
+    // where it is evaporating. The cheap density (the light march, the ground's shadow, the search) keeps the old ramp's
+    // weight, so the light through a heap is what it was.
+    let edge = mix(DOME_EDGE_BASE, DOME_EDGE, smoothstep(0.1, 0.4, profile_height));
+    let heaped = clamp(inside / select(edge, 1.0, cheap), 0.0, 1.0) * coverage;
     return mix(sheet, heaped, cp.heap) * cp.density;
 }
 
 /// How far, in the heap's margin, the detail noise's billows cut into its surface (at `detail_strength` 1).
 const DOME_BILLOW: f32 = 0.4;
-/// The margin over which a heap goes from clear at its surface to full.
-const DOME_EDGE: f32 = 0.2;
+/// The margin over which a heap goes from clear at its surface to full: over its dome, and at its base.
+const DOME_EDGE: f32 = 0.18;
+const DOME_EDGE_BASE: f32 = 0.35;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Storm bodies (Sunscar weather, 11 Nov 2026)
