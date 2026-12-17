@@ -1477,6 +1477,9 @@ pub struct Engine<G: GameApp> {
     display_applied: Option<(bool, u32, bool, u32)>,
     /// The Camera Speed at Start preference last applied (ALYX-D), so the slider is not pinned to it.
     camera_speed_applied: Option<f32>,
+    /// A scene a game asked for in Play is loading (Stop, load, Play): the camera on screen is still the player's, so
+    /// no session is kept of it and no camera is put back (`save_editor_session`, `restore_editor_session`).
+    game_scene_load: bool,
     /// Carries fractional wall-clock time between 60 Hz physics steps.
     simulation_accumulator: f32,
     /// True after a mutating editor action until Save or New.
@@ -2150,6 +2153,7 @@ impl<G: GameApp + 'static> Engine<G> {
             play_cursor: play_input::PlayCursor::default(),
             display_applied: None,
             camera_speed_applied: None,
+            game_scene_load: false,
             simulation_accumulator: 0.0,
             scene_dirty: false,
             day_state: None,
@@ -5446,7 +5450,9 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 );
                 self.game.on_update(&mut ctx);
             }
+            self.game_scene_load = playing;
             self.load_scene_file(&path.to_string_lossy());
+            self.game_scene_load = false;
             if playing {
                 self.handle_editor_event(EditorEvent::PlaySimulation);
             }

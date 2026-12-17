@@ -852,7 +852,9 @@ impl<G: GameApp> Engine<G> {
     /// The open scene's camera, camera speed and bookmarks go to `editor_sessions.json` (beside `editor.toml`).
     pub(super) fn save_editor_session(&self) {
         use crate::editor_sessions::{Pose, SceneSession};
-        if !self.editor_session_allowed() {
+        // While a scene a game asked for in Play loads, the camera on screen is the player's: the scene being left
+        // keeps what it kept last.
+        if !self.editor_session_allowed() || self.game_scene_load {
             return;
         }
         let (Some(scene), Some(camera)) = (self.editing.scene.as_ref(), self.current_camera_pose()) else {
@@ -890,23 +892,19 @@ impl<G: GameApp> Engine<G> {
         let Some(session) = crate::editor_sessions::find(&store, &crate::editor_sessions::scene_key(scene)) else {
             return;
         };
-        for (slot, saved) in self.camera_bookmarks.iter_mut().zip(session.bookmark_slots()) {
-            *slot = saved
-                .map(|saved| (glam::Vec3::from_array(saved.position), saved.yaw, saved.pitch))
-                .filter(|(position, yaw, pitch)| position.is_finite() && yaw.is_finite() && pitch.is_finite());
-        }
-        if session.speed.is_finite() {
+        let (bookmarks, speed, pose) = session_to_restore(&session, !self.game_scene_load);
+        self.camera_bookmarks = bookmarks;
+        if let Some(speed) = speed {
             // The preference's speed is put on the camera at start (`camera_speed_applied`): the scene's own wins.
             self.camera_speed_applied = Some(self.settings.editor().camera_speed);
-            self.camera_speed_norm = session.speed.clamp(0.0, 1.0);
+            self.camera_speed_norm = speed;
             let speed = crate::camera_speed_from_normalized(self.camera_speed_norm);
             if let Some(ui) = self.ui_manager.as_mut() {
                 ui.update_camera_speed(self.camera_speed_norm, speed);
             }
         }
-        let (position, yaw, pitch) = (glam::Vec3::from_array(session.camera.position), session.camera.yaw, session.camera.pitch);
-        if position.is_finite() && yaw.is_finite() && pitch.is_finite() {
-            self.camera_pose_request = Some((position, yaw, pitch.clamp(-89.0, 89.0)));
+        if let Some((position, yaw, pitch)) = pose {
+            self.camera_pose_request = Some((position, yaw, pitch));
             self.editing.session_restored = true;
             info!(at = ?position, yaw, pitch, "editor session: the camera goes back where it was left");
             self.toast("Back where you left off");
@@ -4155,9 +4153,53 @@ fn without_look(baseline: &Value, current: &Value) -> Value {
     out
 }
 
+/// A camera's place as a bookmark keeps it: position, yaw and pitch in degrees.
+type BookmarkPose = (glam::Vec3, f32, f32);
+
+/// What an opening scene takes back from its editor session (`restore_editor_session`): its bookmarks always, and the
+/// camera's speed and place only when the camera on screen is the editor's. While a scene a game asked for in Play
+/// loads (Stop, load, Play), the view is the player's: the bookmarks come along for after Play, and nothing moves it.
+fn session_to_restore(
+    session: &crate::editor_sessions::SceneSession,
+    editor_camera: bool,
+) -> ([Option<BookmarkPose>; 9], Option<f32>, Option<BookmarkPose>) {
+    let finite = |(position, yaw, pitch): &BookmarkPose| position.is_finite() && yaw.is_finite() && pitch.is_finite();
+    let bookmarks = session
+        .bookmark_slots()
+        .map(|saved| saved.map(|saved| (glam::Vec3::from_array(saved.position), saved.yaw, saved.pitch)).filter(finite));
+    if !editor_camera {
+        return (bookmarks, None, None);
+    }
+    let speed = session.speed.is_finite().then(|| session.speed.clamp(0.0, 1.0));
+    let camera = (glam::Vec3::from_array(session.camera.position), session.camera.yaw, session.camera.pitch);
+    let pose = finite(&camera).then(|| (camera.0, camera.1, camera.2.clamp(-89.0, 89.0)));
+    (bookmarks, speed, pose)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scene a game asks for in Play brings its bookmarks along for after Play, but puts no camera where the player's
+    /// is and leaves its speed alone; opened in the editor, its camera and speed come back too (review of 17 Dec 15:15).
+    #[test]
+    fn a_scene_a_game_asks_for_in_play_moves_no_camera_but_keeps_its_bookmarks() {
+        use crate::editor_sessions::{Pose, SceneSession};
+        let session = SceneSession {
+            scene: "level2".into(),
+            camera: Pose { position: [30.0, 25.0, 20.0], yaw: 45.0, pitch: -95.0 },
+            speed: 0.8,
+            bookmarks: vec![None, Some(Pose { position: [55.0, 3.0, 40.0], yaw: 90.0, pitch: -10.0 })],
+        };
+        let mark = Some((glam::Vec3::new(55.0, 3.0, 40.0), 90.0, -10.0));
+        let (bookmarks, speed, pose) = session_to_restore(&session, false);
+        assert_eq!((bookmarks[0], bookmarks[1]), (None, mark));
+        assert_eq!((speed, pose), (None, None), "in Play the camera is the player's");
+        let (bookmarks, speed, pose) = session_to_restore(&session, true);
+        assert_eq!(bookmarks[1], mark);
+        assert_eq!(speed, Some(0.8));
+        assert_eq!(pose, Some((glam::Vec3::new(30.0, 25.0, 20.0), 45.0, -89.0)), "the pitch is kept off the pole");
+    }
 
     #[test]
     fn a_held_weather_never_reaches_the_edits() {
