@@ -39,6 +39,17 @@ fn far_shadow() -> Option<f32> {
     })
 }
 
+/// The far fit only for a perspective view. An orthographic one (the editor's top, front and side tiles) has near and
+/// far quads of one width, so it has no far depth to fit to: `span - CAMERA_NEAR` came out 0 and every cascade matrix
+/// NaN, into the one cascade cache the perspective views share (e84 review #5). It keeps the old constant fit.
+fn fitted_far(widening: f32) -> Option<f32> {
+    if widening > 1.0 + 1e-3 {
+        far_shadow()
+    } else {
+        None
+    }
+}
+
 /// The splits and the depth the corner lerp runs over: the camera's own far depth when the slices are fitted to their
 /// depths, [`SHADOW_DISTANCE`] (the old fit, which took the full frustum's far plane to be there) otherwise.
 fn splits_and_span(far_plane: f32, far: Option<f32>) -> ([f32; NUM_CASCADES], f32) {
@@ -97,8 +108,9 @@ pub fn compute_cascades(light_dir: Vec3, inv_view_proj: glam::DMat4) -> [Cascade
     // Full frustum corners in world space (NDC z ∈ [0, 1] for wgpu).
     let full_corners = frustum_corners_world(inv_view_proj);
     // The camera's far depth: a frustum's far quad is wider than its near quad by far / near.
-    let far_plane = CAMERA_NEAR * full_corners[4].distance(full_corners[5]) / full_corners[0].distance(full_corners[1]).max(1e-12);
-    let (splits, span) = splits_and_span(far_plane, far_shadow());
+    let widening = full_corners[4].distance(full_corners[5]) / full_corners[0].distance(full_corners[1]).max(1e-12);
+    let far_plane = CAMERA_NEAR * widening;
+    let (splits, span) = splits_and_span(far_plane, fitted_far(widening));
 
     let up = if light_dir.dot(Vec3::Y).abs() > 0.99 {
         Vec3::Z
@@ -279,5 +291,24 @@ mod far_shadow_tests {
         assert!((depth - 400.0).abs() < 1.0, "{depth}");
         let (old, old_span) = splits_and_span(far_plane, None);
         assert_eq!((old, old_span), (compute_pss_splits(CAMERA_NEAR, SHADOW_DISTANCE), SHADOW_DISTANCE));
+    }
+
+    /// An orthographic view (the editor's top, front and side tiles) gets finite cascades, the old fit's (review #5:
+    /// they were all NaN), and a perspective one still gets the far fit.
+    #[test]
+    fn orthographic_view_keeps_the_old_fit() {
+        let view = glam::DMat4::look_at_rh(glam::DVec3::new(0.0, 500.0, 0.0), glam::DVec3::ZERO, glam::DVec3::Z);
+        let ortho = glam::DMat4::orthographic_rh(-200.0, 200.0, -120.0, 120.0, 0.1, 2000.0) * view;
+        let light = Vec3::new(0.3, 0.8, 0.2).normalize();
+        for c in compute_cascades(light, ortho.inverse()) {
+            assert!(c.view_proj.is_finite() && c.world_center.is_finite() && c.texel_size.is_finite(), "{c:?}");
+        }
+        let corners = frustum_corners_world(ortho.inverse());
+        assert_eq!(fitted_far(corners[4].distance(corners[5]) / corners[0].distance(corners[1])), None);
+        assert_eq!(fitted_far(120_000.0 / 0.035), far_shadow());
+        let persp = glam::DMat4::perspective_rh(55f64.to_radians(), 16.0 / 9.0, 0.1, 120_000.0) * view;
+        for c in compute_cascades(light, persp.inverse()) {
+            assert!(c.view_proj.is_finite(), "{c:?}");
+        }
     }
 }
