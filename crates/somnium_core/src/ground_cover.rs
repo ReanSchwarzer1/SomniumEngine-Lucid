@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Quat, Vec3};
 use somnium_renderer::instance_batch::{BatchPart, InstanceBatch};
-use somnium_renderer::terrain::TerrainData;
+use somnium_renderer::terrain::{TerrainData, SWARD_WATER_DEPTH_M};
 use somnium_renderer::terrain::foliage_paint::PaintedFoliage;
 
 use crate::foliage_palette::ProjectEntry;
@@ -71,6 +71,11 @@ pub(crate) trait Ground {
     fn world_height_at(&self, x: f32, z: f32) -> f32;
     /// `layer`'s splat weight at a terrain-local point, `0..=1`.
     fn layer_weight(&self, x: f32, z: f32, layer: u8) -> f32;
+    /// The water's depth over the ground at a terrain-local point, metres; 0 where it is dry. A tile reads its water
+    /// map ([`TerrainData::water_depth_at`]); a tile without one, and the tests' plain grounds, are dry.
+    fn water_depth(&self, _x: f32, _z: f32) -> f32 {
+        0.0
+    }
     /// The layers with any weight in the square `size` metres across from (`x0`, `z0`), terrain-local: bit `l` for
     /// layer `l`. Sampled on a metre grid here (as [`generate`]'s presence test); a terrain with its splat at hand reads
     /// the texels instead.
@@ -113,6 +118,10 @@ impl Ground for TerrainData {
     fn layer_weight(&self, x: f32, z: f32, layer: u8) -> f32 {
         // Nothing grows over a hole (`TerrainData::set_holes`).
         if self.is_hole_at(x, z) { 0.0 } else { TerrainData::layer_weight_at(self, x, z, layer) }
+    }
+
+    fn water_depth(&self, x: f32, z: f32) -> f32 {
+        self.water_depth_at(x, z)
     }
 
     fn layer_mask(&self, x0: f32, z0: f32, size: f32) -> u32 {
@@ -507,6 +516,7 @@ fn generate(
     let least = b.min_layer_weight.max(1e-3);
     let clump = entry.ground_cover.as_ref().and_then(|g| g.clump);
     let habitat = entry.ground_cover.as_ref().and_then(|g| g.habitat_layers.as_deref());
+    let deepest = entry.ground_cover.as_ref().map_or(SWARD_WATER_DEPTH_M, |g| g.deepest_water());
     let mut out = Vec::new();
     // A cell with none of the kind's layer on a metre grid grows nothing: skip its candidates. A kind with a habitat
     // grows wherever its own layer has any weight (the gate is on the habitat's sum, `keep_weight`).
@@ -529,6 +539,10 @@ fn generate(
         // The cheap test first: most candidates fall on another layer.
         let weight = keep_weight(terrain, x, z, b.layer, habitat, least);
         if weight <= 0.0 || unit(mix(h ^ 1)) > weight {
+            continue;
+        }
+        // Nothing stands in water deeper than its kind does (a reed bed's 1.2 m, a sward's 0.1 m).
+        if terrain.water_depth(x, z) > deepest {
             continue;
         }
         // Drifts, from the world's position so they carry across tile seams.
@@ -560,14 +574,17 @@ fn generate(
 
 /// How many copies of `kind` a square metre at a terrain-local point grows on average, by its rules: its density
 /// (times `SOMNIUM_COVER_DENSITY`) kept with its layer's weight there and inside its drifts, on ground no steeper than
-/// its slope. Before distance thinning. `origin` is a streamed tile's world XZ (its drifts follow the world) and zero
-/// for any other terrain, as [`GroundCover::update_seeded`] has it.
+/// its slope and under water no deeper than it stands in. Before distance thinning. `origin` is a streamed tile's
+/// world XZ (its drifts follow the world) and zero for any other terrain, as [`GroundCover::update_seeded`] has it.
 #[must_use]
 pub(crate) fn density_at(terrain: &impl Ground, kind: u16, entry: &ProjectEntry, x: f32, z: f32, origin: glam::Vec2) -> f32 {
     let Some(rules) = entry.ground_cover.as_ref() else { return 0.0 };
     let b = &entry.brush;
     let weight = keep_weight(terrain, x, z, b.layer, rules.habitat_layers.as_deref(), b.min_layer_weight.max(1e-3));
-    if weight <= 0.0 || ground_normal(terrain, x, z).y < b.max_slope_deg.to_radians().cos() {
+    if weight <= 0.0
+        || terrain.water_depth(x, z) > rules.deepest_water()
+        || ground_normal(terrain, x, z).y < b.max_slope_deg.to_radians().cos()
+    {
         return 0.0;
     }
     let drifts = rules.clump.map_or(1.0, |m| drift(patch_noise((origin.x + x) / m, (origin.y + z) / m, u64::from(kind))));
@@ -1358,6 +1375,91 @@ mod tests {
         assert_ne!(cover_batch_id(1, 200, 3, 4), cover_batch_id(1, 200, 4, 3));
         assert_ne!(cover_batch_id(1, 200, 3, 4), cover_batch_id(2, 200, 3, 4));
         assert_ne!(cover_batch_id(1, 200, 3, 4), cover_batch_id(1, 201, 3, 4));
+    }
+
+    /// Flat ground 2 m up, 128 m square, all layer 0, under water `depth` deep west of x = 64 and dry east of it.
+    struct Pool {
+        depth: f32,
+    }
+
+    impl Ground for Pool {
+        fn edit_revision(&self) -> u64 {
+            1
+        }
+
+        fn world_size(&self) -> [f32; 2] {
+            [128.0, 128.0]
+        }
+
+        fn cell_size(&self) -> f32 {
+            2.0
+        }
+
+        fn world_height_at(&self, _x: f32, _z: f32) -> f32 {
+            2.0
+        }
+
+        fn layer_weight(&self, _x: f32, _z: f32, layer: u8) -> f32 {
+            if layer == 0 { 1.0 } else { 0.0 }
+        }
+
+        fn water_depth(&self, x: f32, _z: f32) -> f32 {
+            if x < 64.0 { self.depth } else { 0.0 }
+        }
+    }
+
+    /// The copies `palette`'s kind 132 grows over a whole [`Pool`] `depth` deep: (west, in the water; east, dry).
+    fn pool_grown(palette: &std::collections::BTreeMap<u16, ProjectEntry>, depth: f32) -> (usize, usize) {
+        let (mut wet, mut dry) = (0, 0);
+        for cz in 0..8 {
+            for cx in 0..8 {
+                for c in generate(7, &Pool { depth }, 132, &palette[&132], 0.2, cx, cz, None, glam::Vec2::ZERO) {
+                    if c.instance.position.x < 64.0 {
+                        wet += 1;
+                    } else {
+                        dry += 1;
+                    }
+                }
+            }
+        }
+        (wet, dry)
+    }
+
+    #[test]
+    fn nothing_grows_under_water_deeper_than_its_kind_stands_in() {
+        let sward = grass();
+        let mut reeds = grass();
+        reeds.get_mut(&132).unwrap().ground_cover.as_mut().unwrap().max_water_depth_m = Some(1.2);
+        let full = 0.2 * density_scale();
+        let at = |palette: &std::collections::BTreeMap<u16, ProjectEntry>, depth: f32| {
+            density_at(&Pool { depth }, 132, &palette[&132], 10.0, 10.0, glam::Vec2::ZERO)
+        };
+        assert_eq!(at(&sward, 0.0), full, "dry");
+        assert_eq!(at(&sward, SWARD_WATER_DEPTH_M), full, "a sward at its limit");
+        assert_eq!(at(&sward, 0.12), 0.0, "and none deeper");
+        assert_eq!(at(&reeds, 1.2), full, "reeds at 1.2 m");
+        assert_eq!(at(&sward, 1.2), 0.0, "where the sward grows none");
+        assert_eq!(at(&reeds, 1.22), 0.0, "and none deeper");
+        // generate() agrees: the wet half grows only within the kind's depth, the dry half as ever.
+        let (wet, dry) = pool_grown(&sward, 0.0);
+        assert!(wet > 1000 && dry > 1000, "{wet} {dry}");
+        assert_eq!(pool_grown(&sward, SWARD_WATER_DEPTH_M), (wet, dry), "at the limit: all kept");
+        assert_eq!(pool_grown(&sward, 0.12), (0, dry), "deeper: none in the water");
+        assert_eq!(pool_grown(&reeds, 1.2), (wet, dry), "reeds stand at 1.2 m");
+        assert_eq!(pool_grown(&sward, 1.2), (0, dry), "where wet sward doesn't");
+        assert_eq!(pool_grown(&reeds, 1.22), (0, dry));
+    }
+
+    #[test]
+    fn a_tile_without_a_water_map_grows_what_it_always_did() {
+        let palette = grass();
+        let key = |c: &Cover| (c.instance.position.x.to_bits(), c.instance.position.z.to_bits());
+        for (cx, cz) in [(0, 0), (3, 5), (7, 7)] {
+            let plain = generate(7, &Plain { revision: 1 }, 132, &palette[&132], 0.2, cx, cz, None, glam::Vec2::ZERO);
+            let dry = generate(7, &Pool { depth: 0.0 }, 132, &palette[&132], 0.2, cx, cz, None, glam::Vec2::ZERO);
+            assert!(!plain.is_empty());
+            assert_eq!(plain.iter().map(key).collect::<Vec<_>>(), dry.iter().map(key).collect::<Vec<_>>());
+        }
     }
 
     #[test]
