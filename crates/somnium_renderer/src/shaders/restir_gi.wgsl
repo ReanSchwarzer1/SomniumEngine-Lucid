@@ -674,8 +674,10 @@ fn gi_primary_surface(coord: vec2<i32>, dims: vec2<u32>) -> GiSurface {
         s.normal = gi_interpolated_normal(inst, vis.y, p0, p1, p2, s.pos, gn);
     }
     s.valid = true;
-    // Two-sided and cut out: a leaf, a blade, a frond (shading.wgsl's `thin_leaf`, the same test).
-    if (materials[inst.material_id].flags & 1u) != 0u && materials[inst.material_id].alpha_cutoff > 0.0 {
+    // Two-sided (or passing light) and cut out: a leaf, a blade, a frond, an impostor crown's card (shading.wgsl's
+    // `thin_leaf`, the same test).
+    if ((materials[inst.material_id].flags & 1u) != 0u || materials[inst.material_id].transmission > 0.0)
+        && materials[inst.material_id].alpha_cutoff > 0.0 {
         s.leaf = materials[inst.material_id].transmission;
     }
     s.ground = materials[inst.material_id].terrain_index >= 0;
