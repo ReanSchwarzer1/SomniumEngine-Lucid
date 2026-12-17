@@ -324,11 +324,17 @@ impl<G: GameApp> Engine<G> {
                 self.world.change_tick(somnium_ecs::ComponentId::of::<crate::Children>()),
             );
             if self.glow_lit.as_ref().map_or(true, |(seen, _, _)| *seen != key) {
-                let selected = subtree(&self.world, self.selection.as_slice());
+                let parent = somnium_ecs::ComponentId::of::<crate::Parent>();
+                let ticks = (self.world.population_tick(parent), self.world.change_tick(parent));
+                if self.glow_children.0 != ticks {
+                    self.glow_children = (ticks, None);
+                }
+                let by_parent = &mut self.glow_children.1;
+                let selected = subtree(&self.world, self.selection.as_slice(), by_parent);
                 let hovered = self
                     .hovered_entity
                     .filter(|e| !selected.contains(&e.index()))
-                    .map(|e| subtree(&self.world, &[e]))
+                    .map(|e| subtree(&self.world, &[e], by_parent))
                     .unwrap_or_default();
                 self.glow_lit = Some((key, selected, hovered));
             }
@@ -512,13 +518,17 @@ impl<G: GameApp> Engine<G> {
     }
 }
 
-/// Each root and every entity under it, by index: what a selection means on screen.
-fn subtree(world: &World, roots: &[Entity]) -> std::collections::HashSet<u32> {
+/// Each root and every entity under it, by index: what a selection means on screen. `by_parent` is every entity's
+/// children by `Parent`, built here on the first full `Children` list and kept by the caller while it holds.
+fn subtree(
+    world: &World,
+    roots: &[Entity],
+    by_parent: &mut Option<std::collections::HashMap<Entity, Vec<Entity>>>,
+) -> std::collections::HashSet<u32> {
     let mut out = std::collections::HashSet::new();
     let mut stack: Vec<Entity> = roots.to_vec();
     // `Children` keeps sixteen, so a full list may leave some out: `Parent` names them all (a model of more parts,
     // the e84 review's #0).
-    let mut by_parent: Option<std::collections::HashMap<Entity, Vec<Entity>>> = None;
     while let Some(entity) = stack.pop() {
         if !world.is_alive(entity) || !out.insert(entity.index()) {
             continue;
@@ -561,7 +571,7 @@ mod glow_tests {
             }
         }
         assert_eq!(world.get::<crate::Children>(root).map(|c| c.as_slice().len()), Some(16), "the list keeps sixteen");
-        let lit = subtree(&world, &[root]);
+        let lit = subtree(&world, &[root], &mut None);
         assert_eq!(lit.len(), 21);
         assert!(parts.iter().all(|part| lit.contains(&part.index())), "every part glows with its root");
     }
