@@ -439,7 +439,7 @@ fn top_ancestor(world: &World, entity: Entity) -> Entity {
 }
 
 /// Parent -> children from every `Parent` (`Children` keeps only sixteen).
-fn children_map(world: &World) -> HashMap<Entity, Vec<Entity>> {
+pub(super) fn children_map(world: &World) -> HashMap<Entity, Vec<Entity>> {
     let mut map: HashMap<Entity, Vec<Entity>> = HashMap::new();
     for (entity, parent) in world.iter_with::<Parent>() {
         if parent.entity != Entity::DANGLING && world.is_alive(parent.entity) {

@@ -1332,6 +1332,13 @@ pub struct Engine<G: GameApp> {
     hovered_entity: Option<Entity>,
     hover_pick_due: bool,
     hover_picked_at: std::time::Instant,
+    /// The glow's lit entities and what they were worked out from: the selection, the hover and the hierarchy's ticks
+    /// (`update_editor_highlight`).
+    glow_lit: Option<(
+        (Vec<Entity>, Option<Entity>, u64, u64, u64),
+        std::collections::HashSet<u32>,
+        std::collections::HashSet<u32>,
+    )>,
     /// When the next interval autosave is due.
     autosave: crate::autosave::AutosaveClock,
     /// A recoverable autosave found at launch, until the person answers.
@@ -2079,6 +2086,7 @@ impl<G: GameApp + 'static> Engine<G> {
             hovered_entity: None,
             hover_pick_due: false,
             hover_picked_at: std::time::Instant::now(),
+            glow_lit: None,
             autosave: crate::autosave::AutosaveClock::new(autosave_interval),
             pending_recovery: None,
             autosave_written: false,
