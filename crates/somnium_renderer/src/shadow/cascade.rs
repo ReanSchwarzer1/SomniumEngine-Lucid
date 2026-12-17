@@ -234,27 +234,33 @@ fn cascade_vp(light_dir: Vec3, up: Vec3, all_corners: &[Vec3; 8], cascade_resolu
     // axial extent cannot exceed the bounding-sphere radius. Extend the light
     // slab explicitly so low-sun terrain casters remain inside it.
     let back = radius * 2.0 + CASTER_DEPTH_EXTENSION;
-    let light_eye = center + light_dir * back;
-    let light_view = Mat4::look_at_rh(light_eye, center, up);
 
-    // Texel snapping: round the center's x,y in light view space to the texel grid.
-    let texel_size = 2.0 * radius / cascade_resolution;
-    let center_ls = light_view.transform_point3(center);
-    let snapped_x = (center_ls.x / texel_size).floor() * texel_size;
-    let snapped_y = (center_ls.y / texel_size).floor() * texel_size;
-    let offset_x = snapped_x - center_ls.x;
-    let offset_y = snapped_y - center_ls.y;
+    // Texel snapping: the light view is centred on a lattice point of whole texels fixed in the world, in its own axes,
+    // so as the camera moves or turns the map's texels stay put on the ground and shadow edges do not crawl. It used to
+    // round the centre in the light view built around the centre itself, where it always sits at (0, 0) give or take
+    // rounding: the snap did nothing, or jumped a texel on the rounding's sign (17 Dec). The map spans one texel more
+    // than the sphere on each side, so the snap never leaves the sphere's rim outside it.
+    let texel_size = 2.0 * radius / (cascade_resolution - 2.0);
+    let half = radius + texel_size;
+    let snapped = snap_to_texels(center, light_dir, up, texel_size);
+    let light_view = Mat4::look_at_rh(snapped + light_dir * back, snapped, up);
 
     // Orthographic projection in [0,1] depth range (wgpu z convention).
-    let left = -radius + offset_x;
-    let right = radius + offset_x;
-    let bottom = -radius + offset_y;
-    let top = radius + offset_y;
-    let near = 0.0_f32;
     let far = back + radius * 2.0 + CASTER_DEPTH_EXTENSION;
-
-    let light_proj = ortho_rh_zo(left, right, bottom, top, near, far);
+    let light_proj = ortho_rh_zo(-half, half, -half, half, 0.0, far);
     (light_proj * light_view, center, texel_size)
+}
+
+/// `center` moved onto the world's lattice of `texel` squares across the light, in the axes `Mat4::look_at_rh` gives a
+/// light view looking along `-light_dir` with `up` (so the cache's snapped cells are these squares too). In f64:
+/// kilometres out, f32 is millimetres coarse, a tenth of a near cascade's texel.
+fn snap_to_texels(center: Vec3, light_dir: Vec3, up: Vec3, texel: f32) -> Vec3 {
+    let f = -light_dir.as_dvec3().normalize();
+    let s = f.cross(up.as_dvec3()).normalize();
+    let u = s.cross(f);
+    let (c, t) = (center.as_dvec3(), f64::from(texel));
+    let snap = |axis: glam::DVec3| ((c.dot(axis) / t).floor() * t - c.dot(axis)) * axis;
+    (c + snap(s) + snap(u)).as_vec3()
 }
 
 /// Right-handed orthographic projection mapping z to [0, 1] (wgpu depth convention).
@@ -329,6 +335,31 @@ mod far_shadow_tests {
             t.dedup();
             assert!(t.len() <= 2, "cascade {i} took {} texel sizes: {t:?}", t.len());
         }
+    }
+
+    /// Each cascade's map is centred on the world's lattice of its texels, wherever the camera stands and looks, so
+    /// its texels stay put on the ground as the camera moves (17 Dec: the snap was a no-op, so they crawled with it).
+    #[test]
+    fn texels_stay_put_on_the_ground() {
+        let light = Vec3::new(0.5, 0.3, -0.4).normalize();
+        let f = -light.as_dvec3();
+        let s = f.cross(glam::DVec3::Y).normalize();
+        let u = s.cross(f);
+        let eye = Vec3::new(-15_982.0, 240.0, -1_044.0);
+        for (step, turn) in [(0.0, 0.0), (0.3, 0.4), (1.7, 0.9), (4.1, 2.3)] {
+            let yaw = (52.5f32 + turn).to_radians();
+            let inv = game_inverse(eye + Vec3::new(step, 0.0, -0.6 * step), Vec3::new(yaw.sin(), -0.05, yaw.cos()), 0.035);
+            for (i, c) in compute_cascades(light, inv).iter().enumerate() {
+                let middle = c.view_proj.as_dmat4().inverse().project_point3(glam::DVec3::new(0.0, 0.0, 0.5));
+                for axis in [s, u] {
+                    let n = middle.dot(axis) / f64::from(c.texel_size);
+                    assert!((n - n.round()).abs() < 0.15, "cascade {i}: the map's middle {n} texels along an axis");
+                }
+            }
+        }
+        let snapped = snap_to_texels(Vec3::new(-15_700.3, 231.7, -820.9), light, Vec3::Y, 0.4375);
+        let d = snapped.as_dvec3() - glam::DVec3::new(-15_700.3, 231.7, -820.9);
+        assert!(d.dot(f).abs() < 2e-3 && d.dot(s).abs() < 0.4375 && d.dot(u).abs() < 0.4375, "moved {d}");
     }
 
     /// An orthographic view (the editor's top, front and side tiles) gets finite cascades, the old fit's (review #5:
