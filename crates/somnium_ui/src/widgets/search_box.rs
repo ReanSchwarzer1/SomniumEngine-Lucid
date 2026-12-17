@@ -66,6 +66,10 @@ impl Control for SearchBox {
         self.focused
     }
 
+    fn takes_text_when_focused(&self) -> bool {
+        true
+    }
+
     fn cursor_icon(&self, _widget: &Widget, _pos: Vec2) -> crate::node::CursorKind {
         crate::node::CursorKind::Text
     }

@@ -301,6 +301,8 @@ pub(crate) struct EditingState {
     places: Vec<crate::scene_places::Place>,
     /// The palette has been given `places`.
     places_shown: bool,
+    /// When the places file changes on disk, so that `places` is read again.
+    places_watch: crate::scene_places::PlacesWatch,
     /// A place the camera went to before its ground was loaded: the eye drops onto the ground when it comes.
     place_drop: Option<PlaceDrop>,
     /// The editor script pressed the gizmo last frame: it lets go this frame.
@@ -717,7 +719,7 @@ impl<G: GameApp> Engine<G> {
         let scene = PathBuf::from(path);
         self.reset_editing(Some(scene.clone()));
         if !self.config.player_mode {
-            self.editing.places = match crate::scene_places::read(&scene) {
+            self.editing.places = match self.editing.places_watch.read(&scene, std::time::Instant::now()) {
                 Ok((places, left_out)) => {
                     if left_out > 0 {
                         warn!(left_out, "places: rows without a name, an x or a z were left out of the Go to list");
@@ -962,6 +964,27 @@ impl<G: GameApp> Engine<G> {
                 );
             }
             self.editing.places_shown = true;
+        }
+        // Other tools add places while the editor is open. When the file changes it is read again, and the Go to rows
+        // follow without moving the camera. Not while the palette is open: its rows index the list as it was.
+        if self.editing.places_shown
+            && !self.config.player_mode
+            && let Some(scene) = self.editing.scene.clone()
+            && let Some(ui) = self.ui_manager.as_mut()
+            && !ui.palette_is_open()
+            && self.editing.places_watch.changed(&scene, std::time::Instant::now())
+        {
+            match self.editing.places_watch.read(&scene, std::time::Instant::now()) {
+                Ok((places, left_out)) => {
+                    if left_out > 0 {
+                        warn!(left_out, "places: rows without a name, an x or a z were left out of the Go to list");
+                    }
+                    info!(count = places.len(), "places: the list changed on disk and was read again");
+                    ui.set_palette_places(places.iter().map(|p| (p.name.clone(), p.group.clone(), p.built)).collect());
+                    self.editing.places = places;
+                }
+                Err(error) => warn!(%error, "places: the list changed and could not be read; the Go to rows are as they were"),
+            }
         }
         if first_view {
             self.go_to_place(0);
@@ -3473,6 +3496,13 @@ impl<G: GameApp> Engine<G> {
                 // A gizmo gesture on the selection, through the code a mouse drag runs: `drag=turn,y,180` (degrees),
                 // `drag=move,x,1.5` (metres), `drag=scale,y,2` (times). The pointer is put on the handle and pressed,
                 // taken to where the gesture ends, and let go on the next frame.
+                // A model dropped from the Content Drawer at the cursor (put it there with `mouse=` first): the
+                // path is the project's own, e.g. `drop=assets/models/crate.glb`.
+                Some(("drop", file)) => {
+                    let file = std::path::Path::new(file.trim());
+                    let path = self.config.project_root.as_ref().map_or(file.to_path_buf(), |root| root.join(file));
+                    self.drop_model(path, None);
+                }
                 Some(("drag", what)) => {
                     let parts: Vec<&str> = what.split(',').map(str::trim).collect();
                     let gesture = match parts[..] {
@@ -3528,9 +3558,9 @@ impl<G: GameApp> Engine<G> {
                         warn!(id, "editor script: no such command, or it is disabled");
                     }
                 }
-                // Typing into the focused box (open it first, e.g. `cmd=editor.search.commands`, a frame or two
-                // before, since a box takes the focus on the frame after). Each character meets the decision a key
-                // press meets in the dispatcher (`editor_shortcut_for_key`): a key a shortcut would take is lost
+                // Typing into the focused box (open or click it first, e.g. `cmd=editor.search.commands` or
+                // `uiclick=` on a search box; since 17 Dec the same frame will do). Each character meets the decision a
+                // key press meets in the dispatcher (`editor_shortcut_for_key`): a key a shortcut would take is lost
                 // here as it is there, and the log names it.
                 Some(("type", text)) => {
                     let mut typed = String::new();
@@ -3595,6 +3625,28 @@ impl<G: GameApp> Engine<G> {
                     }
                     let primary = self.selection.primary.map_or_else(|| "nothing".to_owned(), |e| name_of(&self.world, e));
                     info!(selected = self.selection.len(), primary = %primary, "editor script: clicked");
+                }
+                // A left click on the editor's own panels at that fraction of the window (a search box, a tab, a
+                // button). It moves there, presses and lets go through the panels' input path, as the mouse does.
+                // `click=` is a click in the 3D view.
+                Some(("uiclick", at)) => {
+                    let Some((x, y)) = script_point(at) else {
+                        warn!(action = %action, "editor script: uiclick wants x,y fractions");
+                        continue;
+                    };
+                    let (width, height) = self.viewport_size();
+                    let Some(ui) = self.ui_manager.as_mut() else {
+                        continue;
+                    };
+                    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+                    let device_id = DeviceId::dummy();
+                    let position = winit::dpi::PhysicalPosition::new(f64::from(x * width), f64::from(y * height));
+                    ui.process_os_event(&WindowEvent::CursorMoved { device_id, position });
+                    let mut taken = false;
+                    for state in [ElementState::Pressed, ElementState::Released] {
+                        taken |= ui.process_os_event(&WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
+                    }
+                    info!(taken, text_focus = ui.has_text_focus(), "editor script: clicked the panels");
                 }
                 // The modifier keys held from here on: `mods=ctrl`, `mods=shift`, `mods=ctrl+shift`, `mods=none`.
                 Some(("mods", held)) => match script_modifiers(held) {

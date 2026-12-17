@@ -290,6 +290,13 @@ pub trait Control: Send + 'static {
         false
     }
 
+    /// True for a control that takes typed text as soon as it is given the focus (a search box, a number field) but
+    /// whose [`is_text_input`](Self::is_text_input) turns true only when its own queued `Focus` message runs, at the
+    /// next update. A key typed in between is its text too: see `UserInterface::has_text_focus`.
+    fn takes_text_when_focused(&self) -> bool {
+        false
+    }
+
     /// Cursor shown when the pointer is over this widget.
     fn cursor_icon(&self, _widget: &Widget, _pos: Vec2) -> CursorKind {
         CursorKind::Default

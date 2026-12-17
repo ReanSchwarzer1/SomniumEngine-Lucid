@@ -397,11 +397,17 @@ pub fn save_material(
     preview_rgba: &[u8],
 ) -> Result<(), String> {
     let path = path.as_ref();
-    asset.set_preview_rgba(preview_rgba)?;
-    let text = serde_json::to_string_pretty(asset).map_err(|error| error.to_string())?;
+    let bytes = material_bytes(asset, preview_rgba)?;
     // Written whole (a new file renamed over the old): a material hard-linked into another game folder or test copy
     // is replaced here only.
-    crate::write_atomic(path, format!("{text}\n").as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+    crate::write_atomic(path, &bytes).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The bytes `save_material` writes, its preview refreshed first.
+fn material_bytes(asset: &mut MaterialAsset, preview_rgba: &[u8]) -> Result<Vec<u8>, String> {
+    asset.set_preview_rgba(preview_rgba)?;
+    let text = serde_json::to_string_pretty(asset).map_err(|error| error.to_string())?;
+    Ok(format!("{text}\n").into_bytes())
 }
 
 /// Create a new material without ever overwriting an existing asset.
@@ -435,8 +441,8 @@ fn safe_stem(name: &str) -> String {
     }
 }
 
-/// Choose a numeric sibling without overwriting. Used by import, duplicate,
-/// and Make Unique so all three flows share the same naming rule.
+/// Choose a numeric sibling without overwriting. Used by duplicate and Make
+/// Unique; the import names its files the same way (`reuse_or_free_sibling`).
 #[must_use]
 pub fn unique_sibling(path: impl AsRef<Path>) -> std::path::PathBuf {
     let path = path.as_ref();
@@ -452,6 +458,30 @@ pub fn unique_sibling(path: impl AsRef<Path>) -> std::path::PathBuf {
         }
         if !candidate.exists() {
             return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Where an import puts `bytes`: `path` or the first of its numbered siblings (`unique_sibling`'s names, in its order)
+/// that already holds exactly these bytes, else the first free one; and whether it still has to be written. A model
+/// dropped again then finds its own textures and materials instead of writing the whole set once more as _1, _2 (17 Dec:
+/// three identical sets beside the gym's bottles, one per drop). A file edited since holds other bytes and is left be.
+fn reuse_or_free_sibling(path: &Path, bytes: &[u8]) -> (std::path::PathBuf, bool) {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Asset");
+    let extension = path.extension().and_then(|s| s.to_str());
+    let mut candidate = path.to_path_buf();
+    for suffix in 1_u32.. {
+        match fs::metadata(&candidate) {
+            Err(_) => return (candidate, true),
+            Ok(held) if held.len() == bytes.len() as u64 && fs::read(&candidate).is_ok_and(|on_disk| on_disk == bytes) => {
+                return (candidate, false);
+            }
+            Ok(_) => {}
+        }
+        candidate = path.with_file_name(format!("{stem}_{suffix}"));
+        if let Some(extension) = extension {
+            candidate.set_extension(extension);
         }
     }
     unreachable!()
@@ -481,15 +511,20 @@ pub fn materialize_gltf_assets(
 
     let mut texture_ids = Vec::with_capacity(scene.textures.len());
     for (index, texture) in scene.textures.iter().enumerate() {
-        let path = unique_sibling(output.join(format!("{source_stem}_Texture_{index}.png")));
-        image::save_buffer(
-            &path,
+        // Encoded as `image::save_buffer` writes a PNG, so a texture it wrote before is found again byte for byte.
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
             &texture.data,
             texture.width,
             texture.height,
-            image::ColorType::Rgba8,
+            image::ExtendedColorType::Rgba8,
         )
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+        .map_err(|error| format!("{source_stem} texture {index}: {error}"))?;
+        let (path, write) = reuse_or_free_sibling(&output.join(format!("{source_stem}_Texture_{index}.png")), &png);
+        if write {
+            fs::write(&path, &png).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
         let relative = path.strip_prefix(content_root).unwrap_or(&path);
         texture_ids.push(AssetId::from_relative_path(relative));
     }
@@ -502,7 +537,6 @@ pub fn materialize_gltf_assets(
     let mut material_ids = Vec::with_capacity(scene.materials.len());
     for (index, source_material) in scene.materials.iter().enumerate() {
         let name = safe_stem(&source_material.name);
-        let path = unique_sibling(output.join(format!("{source_stem}_{index}_{name}.sommat")));
         let mut asset = MaterialAsset {
             base_color: LinearColor([
                 source_material.base_color[0],
@@ -529,7 +563,11 @@ pub fn materialize_gltf_assets(
             ..Default::default()
         };
         let preview = crate::preview::render_material_sphere(&asset);
-        save_material(&path, &mut asset, &preview)?;
+        let bytes = material_bytes(&mut asset, &preview)?;
+        let (path, write) = reuse_or_free_sibling(&output.join(format!("{source_stem}_{index}_{name}.sommat")), &bytes);
+        if write {
+            crate::write_atomic(&path, &bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
         let relative = path.strip_prefix(content_root).unwrap_or(&path);
         material_ids.push(AssetId::from_relative_path(relative));
     }
@@ -716,6 +754,7 @@ mod tests {
             "somnium-gltf-materials-{}",
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let scene = crate::LoadedScene {
             textures: vec![crate::LoadedTexture {
@@ -764,17 +803,28 @@ mod tests {
             .map(|entry| entry.path())
             .find(|path| path.extension().is_some_and(|e| e == "sommat"))
             .unwrap();
-        let material = load_material(sommat).unwrap();
+        let material = load_material(&sommat).unwrap();
         assert_eq!((material.roughness, material.metallic), (0.2, 1.0));
         assert_ne!(material.albedo_map, AssetId::NONE);
-        assert_eq!(
+        let files = |extension: &str| {
             fs::read_dir(root.join("Imported/model"))
                 .unwrap()
                 .filter_map(Result::ok)
-                .filter(|entry| entry.path().extension().is_some_and(|e| e == "png"))
-                .count(),
-            1
-        );
+                .filter(|entry| entry.path().extension().is_some_and(|e| e == extension))
+                .count()
+        };
+        assert_eq!((files("png"), files("sommat")), (1, 1));
+
+        // Imported again (a model dropped twice): its own texture and material are found and reused, not written once
+        // more as _1. A texture as `image::save_buffer` wrote it (every import before 17 Dec) counts as its own.
+        image::save_buffer(root.join("Imported/model/model_Texture_0.png"), &[255, 0, 0, 255], 1, 1, image::ColorType::Rgba8)
+            .unwrap();
+        assert_eq!(materialize_gltf_assets(&scene, "C:/outside/model.glb", &root).unwrap(), ids);
+        assert_eq!((files("png"), files("sommat")), (1, 1));
+        // A material edited since holds other bytes: it is left as it is, and the import writes its own beside it.
+        fs::write(&sommat, format!("{} ", fs::read_to_string(&sommat).unwrap())).unwrap();
+        assert_ne!(materialize_gltf_assets(&scene, "C:/outside/model.glb", &root).unwrap(), ids);
+        assert_eq!((files("png"), files("sommat")), (1, 2));
         let _ = fs::remove_dir_all(root);
     }
 }

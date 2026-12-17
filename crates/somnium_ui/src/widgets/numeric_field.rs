@@ -258,6 +258,9 @@ impl Control for NumericField {
     fn is_text_input(&self) -> bool {
         self.focused
     }
+    fn takes_text_when_focused(&self) -> bool {
+        true
+    }
     fn measure_override(&self, _widget: &Widget, ctx: &mut LayoutCtx, available: Vec2) -> Vec2 {
         let text = self.display_text();
         let sz = ctx.measure_text(&text, self.px, self.font_id);

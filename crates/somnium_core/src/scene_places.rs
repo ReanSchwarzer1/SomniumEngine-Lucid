@@ -81,6 +81,48 @@ pub fn read(scene: &Path) -> Result<(Vec<Place>, usize), String> {
     parse(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Tells when the tools have changed a scene's places file since the editor read it: they add places while the editor
+/// is open, and until 17 Dec a new one reached Ctrl+P only after a restart. Looks at the file's size and time of change,
+/// at most once per [`PlacesWatch::EVERY`].
+#[derive(Debug, Default)]
+pub struct PlacesWatch {
+    stamp: Option<(u64, std::time::SystemTime)>,
+    looked: Option<std::time::Instant>,
+}
+
+impl PlacesWatch {
+    /// How often the file is looked at.
+    pub const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// [`read`], noting the file as it is now.
+    ///
+    /// # Errors
+    /// As [`read`].
+    pub fn read(&mut self, scene: &Path, now: std::time::Instant) -> Result<(Vec<Place>, usize), String> {
+        self.stamp = stamp(scene);
+        self.looked = Some(now);
+        read(scene)
+    }
+
+    /// The file changed since it was last read (or since this last said so), looked at no sooner than [`Self::EVERY`]
+    /// after the last look.
+    pub fn changed(&mut self, scene: &Path, now: std::time::Instant) -> bool {
+        if self.looked.is_some_and(|at| now.saturating_duration_since(at) < Self::EVERY) {
+            return false;
+        }
+        self.looked = Some(now);
+        let stamp = stamp(scene);
+        let changed = stamp != self.stamp;
+        self.stamp = stamp;
+        changed
+    }
+}
+
+fn stamp(scene: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(places_path(scene)).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
 /// Row by row: many hands add to this file, and one row with a mistyped number must not hide the others.
 fn parse(text: &str) -> Result<(Vec<Place>, usize), String> {
     let document: serde_json::Value =
@@ -139,5 +181,33 @@ mod tests {
         let scene = std::env::temp_dir().join("somnium-no-such-scene-for-places.scene.json");
         assert_eq!(read(&scene), Ok((Vec::new(), 0)));
         assert!(places_path(&scene).to_string_lossy().ends_with(".scene.json.places.json"));
+    }
+
+    /// A place a tool adds while the editor is open is seen at the next look, and a file that has not changed is not
+    /// read again.
+    #[test]
+    fn a_place_added_while_the_editor_is_open_is_seen() {
+        let folder = std::env::temp_dir().join(format!("somnium-places-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let scene = folder.join("town.scene.json");
+        let row = |name: &str| format!(r#"{{"name": "{name}", "x": 1.0, "z": 2.0}}"#);
+        std::fs::write(places_path(&scene), format!(r#"{{"places": [{}]}}"#, row("Well"))).unwrap();
+
+        let start = std::time::Instant::now();
+        let mut watch = PlacesWatch::default();
+        assert_eq!(watch.read(&scene, start).unwrap().0.len(), 1);
+        let later = start + PlacesWatch::EVERY;
+        assert!(!watch.changed(&scene, later), "nothing changed");
+
+        std::fs::write(places_path(&scene), format!(r#"{{"places": [{}, {}]}}"#, row("Well"), row("Gate"))).unwrap();
+        assert!(!watch.changed(&scene, later), "not looked at again within two seconds");
+        let after = later + PlacesWatch::EVERY;
+        assert!(watch.changed(&scene, after), "the new row is seen");
+        assert_eq!(watch.read(&scene, after).unwrap().0.len(), 2);
+        assert!(!watch.changed(&scene, after + PlacesWatch::EVERY), "and read once");
+
+        std::fs::remove_file(places_path(&scene)).unwrap();
+        assert!(watch.changed(&scene, after + PlacesWatch::EVERY * 2), "a file taken away is a change too");
+        let _ = std::fs::remove_dir(&folder);
     }
 }
