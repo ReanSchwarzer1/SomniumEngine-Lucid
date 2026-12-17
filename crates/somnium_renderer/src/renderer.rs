@@ -5675,6 +5675,10 @@ impl SomniumRenderer {
         if shading_mode & 16 != 0 && cascade_penumbra() {
             shading_mode |= 1024;
         }
+        // Far ground wears the tiles' far detail (`apply_far_ground_detail`).
+        if far_ground_detail() {
+            shading_mode |= 4096;
+        }
         shading_mode |= ((self.light_ramp.clamp(0.0, 1.0) * 255.0).round() as u32) << 24;
         crate::cluster::keep_most_seen(&mut self.local_lights, self.camera_pos);
         self.global_pool.cluster_grid.assign_and_upload(
@@ -9478,6 +9482,15 @@ fn flat_caster_m() -> f32 {
 fn cascade_penumbra() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("SOMNIUM_CASCADE_PENUMBRA").as_deref() == Ok("1"));
+    *ON
+}
+
+/// `SOMNIUM_FAR_GROUND_DETAIL=1` (17 Dec 2026): the stand-ins and backdrop past the tiles wear the tiles' far detail
+/// (shading.wgsl `apply_far_ground_detail`), so its grain does not stop at the tiles' edge. It needs the terrain's
+/// own rail at 2 (`SOMNIUM_TERRAIN_FAR_DETAIL=2`). Off unless set, until it wins its blind pair.
+fn far_ground_detail() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_FAR_GROUND_DETAIL").as_deref() == Ok("1"));
     *ON
 }
 

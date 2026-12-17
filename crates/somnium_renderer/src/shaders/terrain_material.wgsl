@@ -1684,6 +1684,13 @@ const FAR_DETAIL_FULL: vec2<f32> = vec2<f32>(160.0, 900.0);
 /// far field's.
 const FAR_DETAIL_RATIO: vec2<f32> = vec2<f32>(0.6, 1.5);
 
+/// How much of the far detail a slope keeps: 1 to 0 as 1 - |n.y| goes 0.3 to 0.55 (46 to 63 degrees). Read from
+/// above, a scan stands in stripes down a steep face (the far-detail panel of 17 Dec 2026: five judges of six named
+/// them at one cliff band); a wall's own projected rock is what belongs there.
+fn far_detail_level(geo_normal: vec3<f32>) -> f32 {
+    return 1.0 - smoothstep(0.3, 0.55, 1.0 - abs(geo_normal.y));
+}
+
 struct TerrainFarDetail {
     /// Multiplies the albedo in the blend's sqrt space; 1 at no weight.
     albedo_gain: f32,
@@ -1902,10 +1909,11 @@ fn evaluate_terrain_material(
     // is tested first and is uniform, as hex and POM are: off skips the reads.
     var far_grad = vec3<f32>(0.0);
     if tm.strata.w > 0.0 {
+        let far_level = far_detail_level(geo_normal);
         let near_band = terrain_far_detail_band(
             tm, terrain_index, selected[0], local_xz, world_ddx, world_ddy, hex, tangent, bitangent,
             FAR_DETAIL_SCALE.x,
-            smoothstep(FAR_DETAIL_START.x, FAR_DETAIL_FULL.x, view_distance) * min(tm.strata.w, 1.0));
+            smoothstep(FAR_DETAIL_START.x, FAR_DETAIL_FULL.x, view_distance) * min(tm.strata.w, 1.0) * far_level);
         taps += select(2u, 6u, hex);
         albedo = albedo * near_band.albedo_gain;
         occlusion = occlusion * near_band.occlusion;
@@ -1914,7 +1922,8 @@ fn evaluate_terrain_material(
             let far_band = terrain_far_detail_band(
                 tm, terrain_index, selected[0], local_xz, world_ddx, world_ddy, hex, tangent, bitangent,
                 FAR_DETAIL_SCALE.y,
-                smoothstep(FAR_DETAIL_START.y, FAR_DETAIL_FULL.y, view_distance) * min(tm.strata.w - 1.0, 1.0));
+                smoothstep(FAR_DETAIL_START.y, FAR_DETAIL_FULL.y, view_distance) * min(tm.strata.w - 1.0, 1.0)
+                    * far_level);
             taps += select(2u, 6u, hex);
             albedo = albedo * far_band.albedo_gain;
             occlusion = occlusion * far_band.occlusion;
