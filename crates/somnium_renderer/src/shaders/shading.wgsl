@@ -1309,6 +1309,10 @@ fn sample_material_map(
 // rock in patches, and gullies and ribs in their light. This adds both, in world space so they hold still: value
 // noise at 8, 24, 72 and 216 m, each scale only where it spans several pixels (it fades in with distance so it never
 // aliases), shifting the albedo by up to about a fifth and tilting the shading normal by the same relief.
+//
+// `own_relief`: the cell brought its own normal map (the baked far relief, tools: far_nm), which `surface.normal`
+// holds already. The generated tilt is the stand-in for that map, so it stays off there: two reliefs laid over each
+// other light a slope by neither. The colour's noise is kept: the map says nothing about colour.
 
 fn far_ground_hash(c: vec2<i32>) -> f32 {
     var h = u32(c.x) * 374761393u + u32(c.y) * 668265263u;
@@ -1328,7 +1332,9 @@ fn far_ground_noise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-fn apply_far_ground(surface: ptr<function, Surface>, world_pos: vec3<f32>, distance: f32, geo_normal: vec3<f32>) {
+fn apply_far_ground(
+    surface: ptr<function, Surface>, world_pos: vec3<f32>, distance: f32, geo_normal: vec3<f32>, own_relief: bool,
+) {
     // Metres a pixel spans there (about 1 mrad at 1440p after FSR), and a scale shows once it is 4+ pixels wide.
     let footprint = max(distance * 0.001, 0.01);
     // On a steep face noise in x and z stands in columns down the wall: there it fades, and strata run across instead.
@@ -1359,8 +1365,10 @@ fn apply_far_ground(surface: ptr<function, Surface>, world_pos: vec3<f32>, dista
     let level = 1.0 - steep;
     (*surface).albedo = (*surface).albedo * (1.0 + tone * level + strata * steep)
         * mix(vec3<f32>(1.0), vec3<f32>(1.06, 1.0, 0.9), saturate(dry * 2.0 - 1.0) * saturate(30.0 / footprint) * level);
-    let n = (*surface).normal;
-    (*surface).normal = normalize(vec3<f32>(n.x - grad.x * level, n.y, n.z - grad.y * level));
+    if !own_relief {
+        let n = (*surface).normal;
+        (*surface).normal = normalize(vec3<f32>(n.x - grad.x * level, n.y, n.z - grad.y * level));
+    }
 }
 
 /// How steep far ground is, 0 to 1 from 1 - |n.y| = 0.4 to 0.7 (about 53 to 73 degrees): its top-down colour map
@@ -3072,7 +3080,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Far ground; see `apply_far_ground`.
     if (material.flags & 64u) != 0u {
-        apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal);
+        // The same test as the normal map's own read above: a map that was not read gives no relief.
+        apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal,
+            material.normal_map >= 0 && tbn_valid && ((cluster_params.shading_mode >> 16u) & 255u) < 128u);
     }
 
     // ── Foliage: curved card normals (Phase 17E, re-gated in TSUSHIMA-J) ─────
