@@ -90,6 +90,16 @@ fn parse_leaf_transmission(rule: &str) -> Option<[f32; 2]> {
     (broad > 0.0 || needle > 0.0).then_some([broad, needle])
 }
 
+/// glTF material extras `somnium_ground_blend`: metres within which the mesh blends into the terrain under it
+/// (`LoadedMaterial::ground_blend`). 0 when absent; negative never blends.
+fn ground_blend(mat: &gltf::Material<'_>) -> f32 {
+    mat.extras()
+        .as_ref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+        .and_then(|v| v.get("somnium_ground_blend").and_then(serde_json::Value::as_f64))
+        .map_or(0.0, |m| (m as f32).clamp(-1.0, 8.0))
+}
+
 /// glTF material extras `somnium_interior_depth`: metres of room behind a
 /// window whose colour map is that room's back wall. 0 when absent.
 fn interior_depth(mat: &gltf::Material<'_>) -> f32 {
@@ -176,6 +186,10 @@ pub struct LoadedMaterial {
     /// of metres wide. The shading pass adds world-space relief and colour at the scales its pixels can show, so a
     /// slope 2-6 km out reads as ground, not a smooth wash (Sunscar, 7 Nov 2026).
     pub far_ground: bool,
+    /// Metres within which this mesh blends into the terrain under it (extras `somnium_ground_blend`, Sunscar 11 Nov
+    /// 2026): a boulder, a wall foot or a rubble heap takes the ground's colour, roughness and normal near it. 0 takes
+    /// the scene's height (PostProcess `ground_blend_m`); negative never blends.
+    pub ground_blend: f32,
     /// This material is painted on **flat cut-out cards whose `uv.x` runs
     /// across the blade**, which is what `shading.wgsl`'s curved-card normal
     /// needs to be true.
@@ -477,6 +491,7 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>) -> Result<Load
             hair: material_extra(&mat, "somnium_hair") > 0.5,
             hashed_alpha: material_extra(&mat, "somnium_hashed_alpha") > 0.5,
             far_ground: material_extra(&mat, "somnium_far_ground") > 0.5,
+            ground_blend: ground_blend(&mat),
             // Authored only: see the field's own note on why no import can
             // honestly infer it.
             foliage_card: false,
@@ -577,6 +592,7 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>) -> Result<Load
             hair: false,
             hashed_alpha: false,
             far_ground: false,
+            ground_blend: 0.0,
             foliage_card: false,
             emissive: [0.0; 3],
             emissive_intensity: 1.0,
@@ -803,6 +819,12 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>) -> Result<Load
         None => warn!("glTF file has no scenes; no nodes spawned"),
     }
 
+    // A blend height never passes a quarter of the model's own height (`capped_ground_blend`).
+    let tall = model_height(&scene);
+    for material in &mut scene.materials {
+        material.ground_blend = capped_ground_blend(material.ground_blend, tall);
+    }
+
     info!(
         "glTF loaded: {} meshes, {} materials, {} textures, {} nodes",
         scene.meshes.len(),
@@ -811,6 +833,35 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>) -> Result<Load
         scene.nodes.len(),
     );
     Ok(scene)
+}
+
+/// How tall a loaded model stands, in its own space: over every node that draws a mesh. 0 when nothing is drawn.
+fn model_height(scene: &LoadedScene) -> f32 {
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for node in &scene.nodes {
+        let Some(mesh) = node.mesh_index.and_then(|index| scene.meshes.get(index)) else {
+            continue;
+        };
+        for vertex in &mesh.vertices {
+            let y = node.transform.transform_point3(Vec3::from(vertex.position)).y;
+            lo = lo.min(y);
+            hi = hi.max(y);
+        }
+    }
+    if hi > lo { hi - lo } else { 0.0 }
+}
+
+/// The blend height a material may carry on a model `model_height` metres tall (`somnium_ground_blend`): at most a
+/// quarter of that height. A wall's 0.3 m on a stone 0.4 m tall turned most of the stone to soil, and on 19 Nov 2026
+/// about 1,900 of Sunscar's small pieces carried a wall's height (tools/photoreal/blend_census.py). A wall, a house or a
+/// cliff is far taller than four of its band and keeps its own. Negative (never blends), zero and an unknown height pass
+/// through.
+fn capped_ground_blend(blend: f32, model_height: f32) -> f32 {
+    if blend > 0.0 && model_height > 0.0 {
+        blend.min(0.25 * model_height)
+    } else {
+        blend
+    }
 }
 
 // ── Internal helpers ───────────────────────────────────────────────────────
@@ -2527,5 +2578,34 @@ mod open_edge_tests {
         let open: Vec<(String, usize)> = super::open_edge_pieces(&eaves).unwrap().into_iter().map(|p| (p.name, p.open_edges)).collect();
         assert_eq!(open, vec![("eave_a".into(), 3), ("eave_b".into(), 3)], "nodes are welded where they stand");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod ground_blend_cap_tests {
+    use super::*;
+
+    #[test]
+    fn a_small_piece_keeps_a_quarter_of_its_height_and_a_wall_keeps_its_own() {
+        assert!((capped_ground_blend(0.3, 0.4) - 0.1).abs() < 1e-6, "a stone 0.4 m tall blends over 0.1 m");
+        assert_eq!(capped_ground_blend(0.3, 8.0), 0.3, "a house keeps its wall's band");
+        assert_eq!(capped_ground_blend(-1.0, 0.4), -1.0, "never blends stays never");
+        assert_eq!(capped_ground_blend(0.0, 0.4), 0.0);
+        assert_eq!(capped_ground_blend(0.3, 0.0), 0.3, "an unknown height changes nothing");
+    }
+
+    #[test]
+    fn a_models_height_is_measured_through_its_nodes() {
+        let mut scene = LoadedScene::default();
+        let at = |y: f32| Vertex { position: [0.0, y, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0] };
+        scene.meshes.push(LoadedMesh { vertices: vec![at(0.1), at(0.3)], indices: Vec::new(), skin: None });
+        assert_eq!(model_height(&scene), 0.0, "no node draws it yet");
+        scene.nodes.push(SceneNode {
+            name: "stone".to_string(),
+            mesh_index: Some(0),
+            material_index: None,
+            transform: Mat4::from_scale(Vec3::splat(2.0)),
+        });
+        assert!((model_height(&scene) - 0.4).abs() < 1e-6, "0.2 m of mesh under a node scaled by two");
     }
 }
