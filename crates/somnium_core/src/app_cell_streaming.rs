@@ -13,8 +13,13 @@ use std::path::{Path, PathBuf};
 
 /// Main-thread time a frame gives streaming once it has done one piece.
 const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
-/// The longest a first fill may hold the frame before the rest streams in as usual.
-const FIRST_FILL_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+/// The longest a first fill may hold the frame before the rest streams in as usual: 90 seconds. Launches where settled
+/// counts and playable does not (looks, films) set `SOMNIUM_FIRST_FILL_SECONDS`, about 240-300: the fill reads with every
+/// reader and nothing drawn, and ends by itself once nothing is left to read.
+static FIRST_FILL_LIMIT: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+    let seconds = std::env::var("SOMNIUM_FIRST_FILL_SECONDS").ok().and_then(|text| text.trim().parse().ok());
+    std::time::Duration::from_secs(seconds.unwrap_or(90))
+});
 /// How often a first fill asks for the palette kinds its tiles draw. The ask walks every kind of every tile in: after
 /// each piece that arrived, it ran thousands of times in a fill.
 const PALETTE_ASK: std::time::Duration = std::time::Duration::from_millis(250);
@@ -122,7 +127,7 @@ impl<G: GameApp> Engine<G> {
             let mut asked: Option<std::time::Instant> = None;
             let mut flushed = std::time::Instant::now();
             // Round the readers without a frame budget, so all of them keep decoding while this thread uploads.
-            while (!self.cell_streamer.reading.is_empty() || palette) && started.elapsed() < FIRST_FILL_LIMIT {
+            while (!self.cell_streamer.reading.is_empty() || palette) && started.elapsed() < *FIRST_FILL_LIMIT {
                 let round = std::time::Instant::now();
                 if self.pump_cell_reads(usize::MAX) {
                     spent[0] += round.elapsed();
