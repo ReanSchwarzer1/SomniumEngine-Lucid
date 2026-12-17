@@ -858,6 +858,7 @@ impl EntitySnapshot {
     pub fn respawn(self, world: &mut World) -> Entity {
         let reflected = self.reflected.clone();
         let parent = self.parent;
+        let children = self.children;
         let spline = self.spline.clone();
         let blockout = self.blockout;
         let prefab = self.prefab.clone();
@@ -877,6 +878,14 @@ impl EntitySnapshot {
         }
         if let Some(parent) = parent {
             let _ = world.insert_component(entity, parent);
+        }
+        // The snapshot's Children, on every kind of entity as its Parent: `respawn_core` spawns them with the audio and
+        // terrain kinds only, so a plain root (a dropped model, a house) came back from a Delete's undo without the
+        // list its parts are pushed onto, and the selection glow, and all else that walks Children, missed them.
+        if let Some(children) = children
+            && world.get::<Children>(entity).is_none()
+        {
+            let _ = world.insert_component(entity, children);
         }
         if let Some(spline) = spline {
             let _ = world.insert_component(entity, spline);
@@ -1265,10 +1274,8 @@ impl CreateModelCmd {
 
 impl EditorCommand for CreateModelCmd {
     fn execute(&mut self, world: &mut World, selected: &mut Option<Entity>) {
-        let root = self.root.clone().respawn(world);
-        // `respawn` keeps a snapshot's Children on only a few kinds of entity, so the root is given its own here, as
-        // the clipboard's paste does. Without it the parts point at the root, but the root does not list them.
-        let _ = world.insert_component(root, Children::empty());
+        // An empty list for the parts to be pushed onto, as a Delete's undo gives its roots.
+        let root = EntitySnapshot { children: Some(Children::empty()), ..self.root.clone() }.respawn(world);
         self.spawned = vec![root.index()];
         for part in &self.parts {
             let mut part = part.clone();
@@ -2487,6 +2494,31 @@ mod landscape_tests {
         assert!(undo.redo(&mut world, &mut selected));
         assert_eq!(world.entities().count(), before + 4);
         one_object(&world, selected);
+    }
+
+    /// Delete takes a dropped model whole, and its undo brings it back as one object: the root lists its parts again,
+    /// so the selection glows on all of them (17 Dec: after Delete and Ctrl+Z the bottles' root listed none).
+    #[test]
+    fn a_deleted_model_comes_back_from_undo_with_its_parts_listed() {
+        let mut world = World::new();
+        let mut selected = None;
+        let mut undo = UndoStack::new(8);
+        let before = world.entities().count();
+        let snapshot = |name: &str| EntitySnapshot { name: Some(Name::new(name)), ..EntitySnapshot::default() };
+        let parts = (0..3).map(|i| snapshot(&format!("part{i}"))).collect();
+        undo.push(Box::new(CreateModelCmd::new(snapshot("Bottles"), parts)), &mut world, &mut selected);
+        let root = selected.expect("the dropped model is selected");
+        undo.push(Box::new(DeleteSubtreesCmd::new(&mut world, &[root])), &mut world, &mut selected);
+        assert_eq!(world.entities().count(), before, "Delete takes the root and every part");
+
+        assert!(undo.undo(&mut world, &mut selected));
+        assert_eq!(world.entities().count(), before + 4);
+        let root = selected.expect("the undo selects the model again");
+        let children = world.get::<Children>(root).expect("the root lists its parts again");
+        assert_eq!(children.as_slice().len(), 3);
+        for part in children.as_slice() {
+            assert_eq!(world.get::<Parent>(*part).map(|p| p.entity), Some(root), "each part is under the root");
+        }
     }
 
     /// An empty group is a no-op, so a drop that resolved to nothing cannot
