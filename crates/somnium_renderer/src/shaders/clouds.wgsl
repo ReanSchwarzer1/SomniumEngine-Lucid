@@ -188,35 +188,57 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
     // coverage last is what makes the coverage slider behave like a dissolve
     // rather than like a density multiply.
     let worley_fbm = base.g * 0.625 + base.b * 0.25 + base.a * 0.125;
-    var shape = clamp(cloud_remap(base.r, worley_fbm - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
-    shape *= height_gradient(profile_height, weather.g);
-    var density = clamp(cloud_remap(shape, 1.0 - coverage, 1.0, 0.0, 1.0), 0.0, 1.0) * coverage;
+    let noise = clamp(cloud_remap(base.r, worley_fbm - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
 
-    if density <= 0.0 {
+    // The sheet (an unheaped layer: every deck): the shape as it always was.
+    var sheet = 0.0;
+    if cp.heap < 1.0 {
+        let shape = noise * height_gradient(profile_height, weather.g);
+        sheet = clamp(cloud_remap(shape, 1.0 - coverage, 1.0, 0.0, 1.0), 0.0, 1.0) * coverage;
+    }
+    // The heaps: domes (Sunscar, 17 Dec 2026). The sheet's profile cut every heap's top at one height and the noise's
+    // peaks stood up out of it as points: boxes with straight sides and "cat ears", with soft edges, and a base sharper
+    // than the rest so it read as sliced (blind panels w95b, w96). Here a cloud is as tall as the noise is over its
+    // threshold (`margin`, 0 at its edge): its thin edge keeps to a belt above the base and its core reaches the top,
+    // along a quarter circle, so every lump of the noise is a round dome, and the billows of the detail noise sit on
+    // them. The base keeps the profile's ramp: flat under the middle, curving up at the edge.
+    var inside = -1.0;
+    if cp.heap > 0.0 {
+        let tower = clamp((weather.g - 0.5) * 2.0, 0.0, 1.0);
+        let floor_ramp = mix(smoothstep(0.02, 0.22, profile_height), smoothstep(0.0, 0.10, profile_height), tower);
+        let equator = mix(0.3, 0.18, tower);
+        let top = mix(0.95, 1.0, tower);
+        let u = clamp((profile_height - equator) / (top - equator), 0.0, 1.0);
+        let margin = (noise * floor_ramp - (1.0 - coverage)) / coverage;
+        inside = margin - (1.0 - sqrt(1.0 - u * u));
+    }
+    if sheet <= 0.0 && inside <= 0.0 {
         return 0.0;
     }
-    if cheap || cp.detail_strength <= 0.0 {
-        return density * cp.density;
+
+    if !cheap && cp.detail_strength > 0.0 {
+        // Detail erosion, applied only near the edges. Schneider's trick: at the
+        // core the high-frequency term is inverted so the interior gains billows
+        // instead of being eaten away.
+        let detail_uvw = (world_pos + vec3<f32>(cp.wind_offset.x * 2.1, -0.88 * cp.churn, cp.wind_offset.y * 2.1))
+            / max(cp.shape_scale * 0.11, 1.0);
+        let detail = textureSampleLevel(detail_noise_tex, cloud_sampler, detail_uvw, 0.0);
+        let detail_fbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
+        let modifier = mix(detail_fbm, 1.0 - detail_fbm, clamp(profile_height * 5.0, 0.0, 1.0));
+        sheet = clamp(cloud_remap(sheet, modifier * cp.detail_strength * 0.35, 1.0, 0.0, 1.0), 0.0, 1.0);
+        // A heap's billows push its surface in (never out: the cheap density must hold all the cloud there is).
+        inside -= modifier * cp.detail_strength * DOME_BILLOW;
     }
-
-    // Detail erosion, applied only near the edges. Schneider's trick: at the
-    // core the high-frequency term is inverted so the interior gains billows
-    // instead of being eaten away.
-    let detail_uvw = (world_pos + vec3<f32>(cp.wind_offset.x * 2.1, -0.88 * cp.churn, cp.wind_offset.y * 2.1))
-        / max(cp.shape_scale * 0.11, 1.0);
-    let detail = textureSampleLevel(detail_noise_tex, cloud_sampler, detail_uvw, 0.0);
-    let detail_fbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
-    let modifier = mix(detail_fbm, 1.0 - detail_fbm, clamp(profile_height * 5.0, 0.0, 1.0));
-    density = cloud_remap(
-        density,
-        modifier * cp.detail_strength * 0.35,
-        1.0,
-        0.0,
-        1.0,
-    );
-
-    return clamp(density, 0.0, 1.0) * cp.density;
+    // A heap is full a short way inside its surface: a cumulus edge is crisp, not a haze. The cheap density (the light
+    // march, the ground's shadow, the search) keeps the old ramp's weight, so the light through a heap is what it was.
+    let heaped = clamp(inside / select(DOME_EDGE, 1.0, cheap), 0.0, 1.0) * coverage;
+    return mix(sheet, heaped, cp.heap) * cp.density;
 }
+
+/// How far, in the heap's margin, the detail noise's billows cut into its surface (at `detail_strength` 1).
+const DOME_BILLOW: f32 = 0.4;
+/// The margin over which a heap goes from clear at its surface to full.
+const DOME_EDGE: f32 = 0.2;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Storm bodies (Sunscar weather, 11 Nov 2026)
@@ -1160,6 +1182,14 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
         if slab > 0.0 {
             raining = 1.0 + sample_weather(p.xz).b * cp.precipitation * 2.0;
         }
+        // A heap's underside sees the ground and the cloud over it, not the sky: its diffused light falls to half at
+        // the base (Sunscar, 17 Dec 2026: every judge of w95b and w96 named the heaps' lit, flat undersides). The sun's
+        // own octaves, its silver edges, are left as they are.
+        var underside = 1.0;
+        if cp.heap > 0.0 && slab > 0.0 {
+            let in_layer = clamp((p.y - cp.layer_bottom) / max(cp.layer_thickness, 1.0), 0.0, 1.0);
+            underside = mix(1.0, mix(0.5, 1.0, smoothstep(0.0, 0.4, in_layer)), cp.heap * slab / density);
+        }
         let extinction = (slab * raining + body.density) * 0.05;
         // Inside a storm body the light is marched at the body's own scale. Where the body is thin (a rain shaft is
         // crossed in twenty samples that all see the same sky) the light of two samples back still holds.
@@ -1194,8 +1224,8 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
         if planet_night {
             sun_here = vec3<f32>(0.0);
         }
-        var luminance = sun_here * (sun_energy + CLOUD_DIFFUSE * thick * diffusion * 0.5 / CLOUD_PI)
-            + sky_fill * cp.ambient * diffusion;
+        var luminance = sun_here * (sun_energy + CLOUD_DIFFUSE * thick * diffusion * 0.5 / CLOUD_PI * underside)
+            + sky_fill * cp.ambient * diffusion * underside;
         if planet_on {
             let planet_here = cloud_light_at(p, r, planet_dir, 0.06) * cp.planet_light.rgb;
             let planet_energy = select(0.0, sun_octaves(optical_depth, cos_planet), planet_night);
