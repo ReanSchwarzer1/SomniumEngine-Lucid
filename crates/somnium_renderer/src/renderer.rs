@@ -3820,7 +3820,7 @@ impl SomniumRenderer {
             // Flat parts (litter, floor cards) and opaque copies the top level traces: with the traced sun the
             // cascades skip them (`flat_caster`, `rays_shade_opaque`). Marked by casts = 2 (`GpuSlot::shadow[1]`).
             let flat = bounds.is_some_and(|(min, max)| {
-                part.local.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < FLAT_CASTER_M
+                part.local.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < flat_caster_m()
             });
             if flat {
                 for slot in &mut slots[first..] {
@@ -3896,7 +3896,7 @@ impl SomniumRenderer {
             // A run draws every copy at once: the cascades may skip it if it is flat, or if the top level traces all
             // of its copies (casts = 2, `GpuSlot::shadow[1]`).
             let flat = bounds.is_some_and(|(min, max)| {
-                part.local.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < FLAT_CASTER_M
+                part.local.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < flat_caster_m()
             });
             if flat
                 || (!cutout && traced.iter().filter(|c| c.slot as usize >= start).count() == batch.placements.len())
@@ -8559,7 +8559,7 @@ impl SomniumRenderer {
     /// ground only shadow themselves through a cascade's bias, as hard-edged dark rectangles (Sunscar, 6 Nov 2026).
     fn flat_caster(&self, cmd: &DrawCommand) -> bool {
         self.geometry.mesh_aabb(cmd.vertex_offset).is_some_and(|(min, max)| {
-            cmd.transform.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < FLAT_CASTER_M
+            cmd.transform.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < flat_caster_m()
         })
     }
 
@@ -9239,6 +9239,15 @@ fn tlas_min_radius() -> f32 {
 }
 /// With the traced sun, the cascades skip casters lower than this (`flat_caster`); grass blades stand above it.
 const FLAT_CASTER_M: f32 = 0.12;
+
+/// The height under which a caster stays out of the cascades: `FLAT_CASTER_M`, or the cascades' metric epsilon
+/// (`SOMNIUM_CASCADE_BIAS_M`) where that is lower. Under the old epsilon of 0.4 m nothing so low could shadow the
+/// ground beside it; with 0.05 m a 10 cm stone can, and it was the stones that still threw nothing (the 22:42 pair
+/// of 17 Dec 2026).
+fn flat_caster_m() -> f32 {
+    let bias = cascade_bias_m();
+    if bias > 0.0 { bias.min(FLAT_CASTER_M) } else { FLAT_CASTER_M }
+}
 
 /// `SOMNIUM_CASCADE_PENUMBRA=1` (17 Dec 2026): under the traced sun, the shadows the cascades still draw (cut-out
 /// cards, casters under a metre, posed bodies) take the sun's penumbra, as the traced ones beside them do. Off unless
