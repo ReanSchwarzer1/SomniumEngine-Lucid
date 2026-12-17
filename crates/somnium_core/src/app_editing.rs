@@ -3558,9 +3558,9 @@ impl<G: GameApp> Engine<G> {
                         warn!(id, "editor script: no such command, or it is disabled");
                     }
                 }
-                // Typing into the focused box (open it first, e.g. `cmd=editor.search.commands`, a frame or two
-                // before, since a box takes the focus on the frame after). Each character meets the decision a key
-                // press meets in the dispatcher (`editor_shortcut_for_key`): a key a shortcut would take is lost
+                // Typing into the focused box (open or click it first, e.g. `cmd=editor.search.commands` or
+                // `uiclick=` on a search box; since 17 Dec the same frame will do). Each character meets the decision a
+                // key press meets in the dispatcher (`editor_shortcut_for_key`): a key a shortcut would take is lost
                 // here as it is there, and the log names it.
                 Some(("type", text)) => {
                     let mut typed = String::new();
@@ -3625,6 +3625,28 @@ impl<G: GameApp> Engine<G> {
                     }
                     let primary = self.selection.primary.map_or_else(|| "nothing".to_owned(), |e| name_of(&self.world, e));
                     info!(selected = self.selection.len(), primary = %primary, "editor script: clicked");
+                }
+                // A left click on the editor's own panels at that fraction of the window (a search box, a tab, a
+                // button). It moves there, presses and lets go through the panels' input path, as the mouse does.
+                // `click=` is a click in the 3D view.
+                Some(("uiclick", at)) => {
+                    let Some((x, y)) = script_point(at) else {
+                        warn!(action = %action, "editor script: uiclick wants x,y fractions");
+                        continue;
+                    };
+                    let (width, height) = self.viewport_size();
+                    let Some(ui) = self.ui_manager.as_mut() else {
+                        continue;
+                    };
+                    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+                    let device_id = DeviceId::dummy();
+                    let position = winit::dpi::PhysicalPosition::new(f64::from(x * width), f64::from(y * height));
+                    ui.process_os_event(&WindowEvent::CursorMoved { device_id, position });
+                    let mut taken = false;
+                    for state in [ElementState::Pressed, ElementState::Released] {
+                        taken |= ui.process_os_event(&WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
+                    }
+                    info!(taken, text_focus = ui.has_text_focus(), "editor script: clicked the panels");
                 }
                 // The modifier keys held from here on: `mods=ctrl`, `mods=shift`, `mods=ctrl+shift`, `mods=none`.
                 Some(("mods", held)) => match script_modifiers(held) {
