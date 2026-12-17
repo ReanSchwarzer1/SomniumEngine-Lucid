@@ -301,6 +301,8 @@ pub(crate) struct EditingState {
     places: Vec<crate::scene_places::Place>,
     /// The palette has been given `places`.
     places_shown: bool,
+    /// When the places file changes on disk, so that `places` is read again.
+    places_watch: crate::scene_places::PlacesWatch,
     /// A place the camera went to before its ground was loaded: the eye drops onto the ground when it comes.
     place_drop: Option<PlaceDrop>,
     /// The editor script pressed the gizmo last frame: it lets go this frame.
@@ -717,7 +719,7 @@ impl<G: GameApp> Engine<G> {
         let scene = PathBuf::from(path);
         self.reset_editing(Some(scene.clone()));
         if !self.config.player_mode {
-            self.editing.places = match crate::scene_places::read(&scene) {
+            self.editing.places = match self.editing.places_watch.read(&scene, std::time::Instant::now()) {
                 Ok((places, left_out)) => {
                     if left_out > 0 {
                         warn!(left_out, "places: rows without a name, an x or a z were left out of the Go to list");
@@ -962,6 +964,27 @@ impl<G: GameApp> Engine<G> {
                 );
             }
             self.editing.places_shown = true;
+        }
+        // Other tools add places while the editor is open. When the file changes it is read again, and the Go to rows
+        // follow without moving the camera. Not while the palette is open: its rows index the list as it was.
+        if self.editing.places_shown
+            && !self.config.player_mode
+            && let Some(scene) = self.editing.scene.clone()
+            && let Some(ui) = self.ui_manager.as_mut()
+            && !ui.palette_is_open()
+            && self.editing.places_watch.changed(&scene, std::time::Instant::now())
+        {
+            match self.editing.places_watch.read(&scene, std::time::Instant::now()) {
+                Ok((places, left_out)) => {
+                    if left_out > 0 {
+                        warn!(left_out, "places: rows without a name, an x or a z were left out of the Go to list");
+                    }
+                    info!(count = places.len(), "places: the list changed on disk and was read again");
+                    ui.set_palette_places(places.iter().map(|p| (p.name.clone(), p.group.clone(), p.built)).collect());
+                    self.editing.places = places;
+                }
+                Err(error) => warn!(%error, "places: the list changed and could not be read; the Go to rows are as they were"),
+            }
         }
         if first_view {
             self.go_to_place(0);

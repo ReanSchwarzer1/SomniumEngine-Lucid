@@ -1741,6 +1741,12 @@ impl UiManager {
         self.palette_places = places;
     }
 
+    /// The Command Palette is open. Its rows were built when it opened and hold indices into the lists as they were then.
+    #[must_use]
+    pub fn palette_is_open(&self) -> bool {
+        self.palette_open
+    }
+
     /// What the selected terrain's ground set calls each slot (slot by slot, "" where nothing names one; empty with
     /// no terrain selected): the Terrain Tools palette shows these in place of the engine's built-in names.
     pub fn set_terrain_layer_names(&mut self, names: Vec<String>) {
