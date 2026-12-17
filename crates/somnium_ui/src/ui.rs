@@ -490,10 +490,28 @@ impl UserInterface {
         if !self.focused_ih.is_some() {
             return false;
         }
-        if let Ok(node) = self.nodes.try_borrow(self.focused_ih) {
-            return node.control.is_text_input();
-        }
-        false
+        let Ok(node) = self.nodes.try_borrow(self.focused_ih) else {
+            return false;
+        };
+        // A search box or number field given the focus a moment ago (a click, a shortcut, Tab) hears of it only when
+        // its queued `Focus` runs, at the next update. A key typed before then is its first letter, not a tool
+        // shortcut: the part of "the searchbox doesnt take all key presses" (20 Nov) that 00e1d0f left.
+        node.control.is_text_input() || (node.control.takes_text_when_focused() && self.focus_pending(self.focused_ih))
+    }
+
+    /// Whether the last focus change queued for this node is a `Focus` that has not run yet.
+    fn focus_pending(&self, ih: IH) -> bool {
+        let node = to_nh(ih);
+        self.message_queue
+            .iter()
+            .rev()
+            .filter(|message| message.destination == node)
+            .find_map(|message| match message.data::<WidgetMessage>() {
+                Some(WidgetMessage::Focus) => Some(true),
+                Some(WidgetMessage::Unfocus) => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// Text typed into the widget with the keyboard focus, as a key press's text reaches it (the editor script's
@@ -2752,6 +2770,65 @@ mod input_contract_tests {
             !ui.has_text_focus(),
             "starting the fly-cam must release the keyboard"
         );
+    }
+
+    /// A search box clicked and typed into at once keeps its first letter.
+    ///
+    /// The box learns it has the focus from a queued `Focus` message, which runs at the next update. Until then the
+    /// keyboard was not the box's, so a letter typed that soon ran a tool shortcut instead (`r` the Rotate tool) and
+    /// never reached the box: one way a search box "doesnt take all key presses" (the developer, 20 Nov).
+    #[test]
+    fn a_search_box_owns_the_keyboard_from_the_click_not_from_the_next_update() {
+        use crate::widget::WidgetBuilder;
+        use crate::widgets::search_box::{SearchBoxBuilder, SearchBoxMessage};
+
+        let mut ui = UserInterface::new(800.0, 600.0);
+        let root = ui.root();
+        let search = ui.add_node(
+            SearchBoxBuilder::new(WidgetBuilder::new().with_width(200.0).with_height(22.0)).build(),
+            root,
+        );
+        ui.perform_layout();
+        let bounds = ui.screen_bounds(search);
+        let at = glam::Vec2::new(bounds.x + bounds.w * 0.5, bounds.y + bounds.h * 0.5);
+        let click = |ui: &mut UserInterface| {
+            ui.cursor_pos = at;
+            ui.process_os_event(&winit::event::WindowEvent::MouseInput {
+                device_id: winit::event::DeviceId::dummy(),
+                state: winit::event::ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+            })
+        };
+        let queries = |ui: &mut UserInterface| -> Vec<String> {
+            ui.update()
+                .iter()
+                .filter_map(|m| match m.data::<SearchBoxMessage>() {
+                    Some(SearchBoxMessage::Query(q)) => Some(q.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert!(click(&mut ui), "the click is the box's");
+        assert_eq!(ui.focused(), search);
+        assert!(ui.has_text_focus(), "the keyboard is the box's from the click, before any update");
+        assert!(ui.type_into_focus("r"), "so the first letter goes in, not to a shortcut");
+        assert_eq!(queries(&mut ui), vec!["r".to_string()]);
+
+        // Esc empties the box and gives the keys back to the shortcuts, though the box keeps the focus.
+        ui.send(UiMessage::new(
+            search,
+            MessageDirection::ToWidget,
+            WidgetMessage::KeyDown(winit::keyboard::KeyCode::Escape, ui.modifiers()),
+        ));
+        assert_eq!(queries(&mut ui), vec![String::new()]);
+        assert!(!ui.has_text_focus(), "after Esc a letter is a shortcut again");
+
+        // A click on it again takes the keyboard back at once.
+        click(&mut ui);
+        assert!(ui.has_text_focus());
+        assert!(ui.type_into_focus("t"));
+        assert_eq!(queries(&mut ui), vec!["t".to_string()]);
     }
 
     /// The fly-cam owns the keyboard for as long as right-mouse is held.
