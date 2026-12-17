@@ -257,17 +257,21 @@ impl<G: GameApp> Engine<G> {
         let queued = u32::try_from(self.cell_streamer.queued).unwrap_or(u32::MAX);
         let streamer = &self.cell_streamer;
         let near = focus.filter(|_| !streamer.cells.is_empty()).map(|f| {
-            // In as a hold counts it (`CellStreamer::settled`): a near cell whose ground keeps failing is in after
-            // GROUND_TRIES reads, or it would hold the near field (and the fill's readers) open for good.
-            cells::near_counts(&streamer.cells, [f.x, f.z], radius, |i| streamer.settled(i))
+            // A capture and the log lines count a near cell in once it loaded or failed for good
+            // (`CellStreamer::in_view`): one whose ground is read again is a hole until it loads (the lead's 17 Dec
+            // second review, regress-1). The fill's readers end as a hold counts it (`CellStreamer::settled`), or a
+            // missing sidecar would hold them open for good.
+            let (done, near) = cells::near_counts(&streamer.cells, [f.x, f.z], radius, |i| streamer.in_view(i));
+            let held = cells::near_counts(&streamer.cells, [f.x, f.z], radius, |i| streamer.settled(i)).0;
+            (done, near, held)
         });
         let waiting = match near {
-            Some((done, near)) if *CAPTURE_NEAR => (near - done) as usize,
+            Some((done, near, _)) if *CAPTURE_NEAR => (near - done) as usize,
             _ => reading as usize + queued as usize,
         };
         somnium_renderer::capture::set_cells_waiting(waiting);
         let now = std::time::Instant::now();
-        if let Some((done, near)) = near {
+        if let Some((done, near, held)) = near {
             let due = match self.cell_streamer.near_logged {
                 None => true,
                 Some((last, at)) => {
@@ -277,8 +281,12 @@ impl<G: GameApp> Engine<G> {
             };
             // Not before the fill began, nor with no near cell (a first frame before the spawn camera is placed): that
             // would end the fill's readers before the view is in (the 17 Dec review, readers-5).
-            if done == near && near > 0 && self.cell_streamer.fill_started.is_some() && !self.cell_streamer.near_settled {
+            let begun = near > 0 && self.cell_streamer.fill_started.is_some();
+            if begun && held == near {
                 self.cell_streamer.near_settled = true;
+            }
+            if begun && done == near && !self.cell_streamer.near_in {
+                self.cell_streamer.near_in = true;
                 // Since the fill began: whether this thread's uploads or the readers held the near field back.
                 if let Some(started) = self.cell_streamer.fill_started {
                     let prepared = somnium_renderer::imported_bc::prepared();
