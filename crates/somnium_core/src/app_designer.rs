@@ -314,13 +314,31 @@ impl<G: GameApp> Engine<G> {
         }
         self.hovered_entity = self.hovered_entity.filter(|e| self.world.is_alive(*e));
         let (selected, hovered) = if editing {
-            let selected = subtree(&self.world, self.selection.as_slice());
-            let hovered = self
-                .hovered_entity
-                .filter(|e| !selected.contains(&e.index()))
-                .map(|e| subtree(&self.world, &[e]))
-                .unwrap_or_default();
-            (selected, hovered)
+            // Worked out again only when the selection, the hover or the hierarchy has moved: a full `Children` list
+            // sends `subtree` through every `Parent`, which is not for every frame.
+            let key = (
+                self.selection.as_slice().to_vec(),
+                self.hovered_entity,
+                self.world.structure_tick(),
+                self.world.change_tick(somnium_ecs::ComponentId::of::<crate::Parent>()),
+                self.world.change_tick(somnium_ecs::ComponentId::of::<crate::Children>()),
+            );
+            if self.glow_lit.as_ref().map_or(true, |(seen, _, _)| *seen != key) {
+                let parent = somnium_ecs::ComponentId::of::<crate::Parent>();
+                let ticks = (self.world.population_tick(parent), self.world.change_tick(parent));
+                if self.glow_children.0 != ticks {
+                    self.glow_children = (ticks, None);
+                }
+                let by_parent = &mut self.glow_children.1;
+                let selected = subtree(&self.world, self.selection.as_slice(), by_parent);
+                let hovered = self
+                    .hovered_entity
+                    .filter(|e| !selected.contains(&e.index()))
+                    .map(|e| subtree(&self.world, &[e], by_parent))
+                    .unwrap_or_default();
+                self.glow_lit = Some((key, selected, hovered));
+            }
+            self.glow_lit.as_ref().map(|(_, selected, hovered)| (selected.clone(), hovered.clone())).unwrap_or_default()
         } else {
             Default::default()
         };
@@ -500,19 +518,63 @@ impl<G: GameApp> Engine<G> {
     }
 }
 
-/// Each root and every entity under it, by index: what a selection means on screen.
-fn subtree(world: &World, roots: &[Entity]) -> std::collections::HashSet<u32> {
+/// Each root and every entity under it, by index: what a selection means on screen. `by_parent` is every entity's
+/// children by `Parent`, built here on the first full `Children` list and kept by the caller while it holds.
+fn subtree(
+    world: &World,
+    roots: &[Entity],
+    by_parent: &mut Option<std::collections::HashMap<Entity, Vec<Entity>>>,
+) -> std::collections::HashSet<u32> {
     let mut out = std::collections::HashSet::new();
     let mut stack: Vec<Entity> = roots.to_vec();
+    // `Children` keeps sixteen, so a full list may leave some out: `Parent` names them all (a model of more parts,
+    // the e84 review's #0).
     while let Some(entity) = stack.pop() {
         if !world.is_alive(entity) || !out.insert(entity.index()) {
             continue;
         }
         if let Some(children) = world.get::<crate::Children>(entity) {
-            stack.extend_from_slice(&children.entities[..usize::from(children.count).min(children.entities.len())]);
+            let listed = usize::from(children.count).min(children.entities.len());
+            if listed < children.entities.len() {
+                stack.extend_from_slice(&children.entities[..listed]);
+            } else {
+                let by_parent = by_parent.get_or_insert_with(|| super::editing_host::children_map(world));
+                stack.extend(by_parent.get(&entity).into_iter().flatten().copied());
+            }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod glow_tests {
+    use super::*;
+
+    /// A model of more than sixteen parts glows whole (the e84 review's #0): its root's `Children` keeps sixteen, and
+    /// `Parent` names the rest.
+    #[test]
+    fn a_root_of_more_than_sixteen_parts_lights_every_part() {
+        let mut world = World::new();
+        let spawn = |world: &mut World, parent: Option<Entity>| {
+            crate::editor_commands::EntitySnapshot {
+                parent: parent.map(|entity| crate::Parent { entity }),
+                children: parent.is_none().then(crate::Children::empty),
+                ..Default::default()
+            }
+            .respawn(world)
+        };
+        let root = spawn(&mut world, None);
+        let parts: Vec<Entity> = (0..20).map(|_| spawn(&mut world, Some(root))).collect();
+        for part in &parts {
+            if let Some(children) = world.get_mut::<crate::Children>(root) {
+                let _ = children.push(*part);
+            }
+        }
+        assert_eq!(world.get::<crate::Children>(root).map(|c| c.as_slice().len()), Some(16), "the list keeps sixteen");
+        let lit = subtree(&world, &[root], &mut None);
+        assert_eq!(lit.len(), 21);
+        assert!(parts.iter().all(|part| lit.contains(&part.index())), "every part glows with its root");
+    }
 }
 
 #[cfg(test)]

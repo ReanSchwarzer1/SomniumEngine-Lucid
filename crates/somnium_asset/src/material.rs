@@ -463,25 +463,78 @@ pub fn unique_sibling(path: impl AsRef<Path>) -> std::path::PathBuf {
     unreachable!()
 }
 
-/// Where an import puts `bytes`: `path` or the first of its numbered siblings (`unique_sibling`'s names, in its order)
-/// that already holds exactly these bytes, else the first free one; and whether it still has to be written. A model
-/// dropped again then finds its own textures and materials instead of writing the whole set once more as _1, _2 (17 Dec:
-/// three identical sets beside the gym's bottles, one per drop). A file edited since holds other bytes and is left be.
+/// Where an import puts `bytes`: `path` or one of its numbered siblings (`unique_sibling`'s names) that already holds
+/// exactly these bytes, else the first free one in `unique_sibling`'s order; and whether it still has to be written. A
+/// model dropped again then finds its own textures and materials instead of writing the whole set once more as _1, _2
+/// (17 Dec: three identical sets beside the gym's bottles, one per drop). A file edited since holds other bytes and is
+/// left be. Every sibling there is gets looked at, past a gap a deleted file left (the e84 review's #3).
 fn reuse_or_free_sibling(path: &Path, bytes: &[u8]) -> (std::path::PathBuf, bool) {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Asset");
     let extension = path.extension().and_then(|s| s.to_str());
-    let mut candidate = path.to_path_buf();
-    for suffix in 1_u32.. {
+    let sibling = |suffix: u32| {
+        if suffix == 0 {
+            return path.to_path_buf();
+        }
+        let mut candidate = path.with_file_name(format!("{stem}_{suffix}"));
+        if let Some(extension) = extension {
+            candidate.set_extension(extension);
+        }
+        candidate
+    };
+    // The highest numbered sibling there is: below it, a missing name is only a gap.
+    let prefix = format!("{stem}_");
+    let last = path
+        .parent()
+        .and_then(|folder| fs::read_dir(folder).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let number = name.strip_prefix(&prefix)?;
+            let number = match extension {
+                Some(extension) => number.strip_suffix(extension)?.strip_suffix('.')?,
+                None => number,
+            };
+            number.parse::<u32>().ok()
+        })
+        .max()
+        .unwrap_or(0);
+    let mut free = None;
+    for suffix in 0..=last {
+        let candidate = sibling(suffix);
         match fs::metadata(&candidate) {
-            Err(_) => return (candidate, true),
+            Err(_) => {
+                free.get_or_insert(candidate);
+            }
             Ok(held) if held.len() == bytes.len() as u64 && fs::read(&candidate).is_ok_and(|on_disk| on_disk == bytes) => {
                 return (candidate, false);
             }
             Ok(_) => {}
         }
-        candidate = path.with_file_name(format!("{stem}_{suffix}"));
-        if let Some(extension) = extension {
-            candidate.set_extension(extension);
+    }
+    (free.unwrap_or_else(|| sibling(last.saturating_add(1))), true)
+}
+
+/// The folder in `Imported` for a model from outside Content: `<stem>`, or `<stem>_1`, `_2` and on when another model
+/// of that name has it. Each folder notes its model in `.source` (the drawer skips dot files), so a model dropped again
+/// finds its own folder and reuses its files, while two models of one name (two Sketchfab `scene.gltf`) never share
+/// one: the same image can be colour in one and data in the other (the e84 review's #2). A folder from before 17 Dec
+/// has no note, so whose it is is not known, and it is not shared either.
+fn imported_folder(imported: &Path, stem: &str, source: &Path) -> std::io::Result<std::path::PathBuf> {
+    let own = source.to_string_lossy();
+    for suffix in 0_u32.. {
+        let folder = if suffix == 0 { imported.join(stem) } else { imported.join(format!("{stem}_{suffix}")) };
+        let note = folder.join(".source");
+        match fs::read_to_string(&note) {
+            Ok(noted) if noted == own => return Ok(folder),
+            Ok(_) => {}
+            Err(_) if !folder.exists() => {
+                fs::create_dir_all(&folder)?;
+                fs::write(&note, own.as_bytes())?;
+                return Ok(folder);
+            }
+            Err(_) => {}
         }
     }
     unreachable!()
@@ -505,7 +558,8 @@ pub fn materialize_gltf_assets(
     let output = if source.starts_with(content_root) {
         source.parent().unwrap_or(content_root).to_path_buf()
     } else {
-        content_root.join("Imported").join(&source_stem)
+        let imported = content_root.join("Imported");
+        imported_folder(&imported, &source_stem, source).map_err(|error| format!("{}: {error}", imported.display()))?
     };
     fs::create_dir_all(&output).map_err(|error| format!("{}: {error}", output.display()))?;
 
@@ -828,5 +882,37 @@ mod tests {
         assert_ne!(materialize_gltf_assets(&scene, "C:/outside/model.glb", &root).unwrap(), ids);
         assert_eq!((files("png"), files("sommat")), (1, 2));
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Two models of one name from outside Content (two Sketchfab `scene.gltf`) never share a folder, so never a file
+    /// (the e84 review's #2); each finds its own again, and a folder with no note is no one's to share.
+    #[test]
+    fn two_models_of_one_name_keep_their_own_folders() {
+        let imported = std::env::temp_dir().join(format!("somnium_imported_{}_{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&imported);
+        let a = imported_folder(&imported, "scene", Path::new("C:/downloads/a/scene.gltf")).unwrap();
+        let b = imported_folder(&imported, "scene", Path::new("C:/downloads/b/scene.gltf")).unwrap();
+        assert_eq!((a.clone(), b.clone()), (imported.join("scene"), imported.join("scene_1")));
+        assert_eq!(imported_folder(&imported, "scene", Path::new("C:/downloads/b/scene.gltf")).unwrap(), b);
+        assert_eq!(imported_folder(&imported, "scene", Path::new("C:/downloads/a/scene.gltf")).unwrap(), a);
+        fs::create_dir_all(imported.join("old")).unwrap();
+        assert_eq!(imported_folder(&imported, "old", Path::new("C:/downloads/old.gltf")).unwrap(), imported.join("old_1"));
+        let _ = fs::remove_dir_all(imported);
+    }
+
+    /// A sibling that holds the bytes is found past a gap a deleted file left (the e84 review's #3).
+    #[test]
+    fn a_sibling_past_a_gap_is_found() {
+        let folder = std::env::temp_dir().join(format!("somnium_siblings_{}_{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let base = folder.join("X.sommat");
+        fs::write(folder.join("X_1.sommat"), b"edited").unwrap();
+        fs::write(folder.join("X_2.sommat"), b"original").unwrap();
+        assert_eq!(reuse_or_free_sibling(&base, b"original"), (folder.join("X_2.sommat"), false));
+        assert_eq!(reuse_or_free_sibling(&base, b"new"), (base.clone(), true), "else the first free name");
+        fs::write(&base, b"x").unwrap();
+        assert_eq!(reuse_or_free_sibling(&base, b"new"), (folder.join("X_3.sommat"), true));
+        let _ = fs::remove_dir_all(folder);
     }
 }
