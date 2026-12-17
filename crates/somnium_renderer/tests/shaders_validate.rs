@@ -1170,6 +1170,39 @@ fn one_parallax_march_serves_both_frames() {
     }
 }
 
+/// The march reads the relief that is drawn (17 Dec 2026).
+///
+/// The first terrain parallax lost a blind panel twelve votes to none: it marched the plain scan at mip 0 under a
+/// hex-tiled layer, twenty depths along the ground at a grazing angle. Each of the three is a line that a tidy-up
+/// could take back out without any shader failing to compile.
+#[test]
+fn the_parallax_march_reads_the_relief_that_is_drawn() {
+    let source = composed("shading.wgsl");
+    let body = |name: &str| {
+        let start = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name} is gone"));
+        let end = source[start..].find("\n}").unwrap() + start;
+        &source[start..end]
+    };
+    let height = body("terrain_parallax_height");
+    assert!(
+        height.contains("hex_grid(uv)") && height.contains("hex_weights(g.w") && height.matches("hex_tap(").count() == 3,
+        "a hex-tiled layer is marched through the plain scan again: another place's relief"
+    );
+    assert!(!height.contains(", 0.0).a"), "the height is read at mip 0 again, whatever the pixel covers");
+    for march in ["terrain_parallax_offset", "terrain_projected_offset"] {
+        assert!(
+            body(march).contains("max(abs(") && body(march).contains("TERRAIN_POM_MIN_STEEPNESS"),
+            "{march} has no limit on its travel at a grazing angle"
+        );
+    }
+    let ground = body("evaluate_terrain_material");
+    assert!(
+        ground.contains("let march_hex = hex && dominant == selected[0];")
+            && ground.matches("lod, march_hex,").count() == 2,
+        "the view march and the relief's shadow no longer read the same height as the layer's own taps"
+    );
+}
+
 #[test]
 fn the_taa_dynamic_coverage_module_validates() {
     check("taa.wgsl", &composed("taa.wgsl"));
