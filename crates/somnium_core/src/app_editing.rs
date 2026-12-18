@@ -308,7 +308,7 @@ pub(crate) struct EditingState {
     /// The editor script pressed the gizmo last frame: it lets go this frame.
     script_release: bool,
     /// A script step has put the pointer somewhere in the window (`mouse=`, `click=`): it counts as over the 3D view.
-    script_pointer: bool,
+    pub(super) script_pointer: bool,
     /// What the last scene load did with its layer, for one toast.
     summary: Option<String>,
     /// Terrain was sculpted or painted, which the layer does not hold.
@@ -447,6 +447,23 @@ pub(super) fn children_map(world: &World) -> HashMap<Entity, Vec<Entity>> {
         }
     }
     map
+}
+
+/// [`children_map`] kept between calls, with the `Parent` ticks it was built at.
+pub(super) type ChildrenCache = ((u64, u64), Option<Arc<HashMap<Entity, Vec<Entity>>>>);
+
+/// The map `cache` holds, or none when an entity with a `Parent` has arrived, gone or been re-parented since it was
+/// built: the glow, the click and the hover each ask for it, the hover every 50 ms while the pointer moves.
+pub(super) fn kept_children<'a>(
+    cache: &'a mut ChildrenCache,
+    world: &World,
+) -> &'a mut Option<Arc<HashMap<Entity, Vec<Entity>>>> {
+    let parent = somnium_ecs::ComponentId::of::<Parent>();
+    let ticks = (world.population_tick(parent), world.change_tick(parent));
+    if cache.0 != ticks {
+        *cache = (ticks, None);
+    }
+    &mut cache.1
 }
 
 /// `root` and everything under it, parents first.
@@ -1543,11 +1560,16 @@ impl<G: GameApp> Engine<G> {
         built
     }
 
+    /// [`Self::bvh_for`] without reading a mesh back from the GPU, which stalls the frame: only a BVH already built.
+    fn kept_bvh(&self, mesh: MeshComponent) -> Option<Arc<TriangleBvh>> {
+        self.editing.bvhs.get(&(mesh.vertex_offset, mesh.index_offset, mesh.index_count)).cloned().flatten()
+    }
+
     /// What a plain click on the viewport selects: the nearest surface under the cursor (triangles, not boxes), as
     /// the whole object it belongs to. Clicking the selected object again picks the part.
     pub(super) fn click_pick(&mut self) -> Option<Entity> {
         let (origin, direction) = self.cursor_ray()?;
-        let hit = self.pick_hit(origin, direction);
+        let hit = self.pick_hit(origin, direction, true);
         // A painted copy (a tree, a shrub) or a ground-cover one (grass, a flower) nearer than any object is what was
         // clicked: not an entity, so the selection clears and the card names the copy.
         let (painted, cover) = self.pick_copies(origin, direction, hit.map(|(d, _)| d));
@@ -1574,6 +1596,15 @@ impl<G: GameApp> Engine<G> {
     pub(super) fn click_pick_object(&mut self) -> Option<Entity> {
         let hit = self.click_pick()?;
         Some(self.object_of(hit))
+    }
+
+    /// What the hover lights: what a click would select now ([`Self::pick_hit`], the whole model or the part of the
+    /// selected one), not one part or a box it stands in. No mesh is read back from the GPU for it, so a mesh not yet
+    /// clicked is met by its box. ponytail: painted and ground-cover copies are not weighed, so over a tree in front of
+    /// a house the hover lights the house where a click names the tree.
+    pub(super) fn hover_pick(&mut self) -> Option<Entity> {
+        let (origin, direction) = self.cursor_ray()?;
+        self.pick_hit(origin, direction, false).map(|(_, entity)| entity)
     }
 
     /// The painted or ground-cover copy a world ray meets first, before the object hit at `object` and the ground
@@ -1605,7 +1636,7 @@ impl<G: GameApp> Engine<G> {
         let centre = renderer.picking_view_proj().inverse().project_point3(glam::Vec3::new(0.0, 0.0, 0.5));
         let direction = (centre - origin).normalize_or_zero();
         let primary = self.selection.primary.take();
-        let found = (direction != glam::Vec3::ZERO).then(|| self.pick_hit(origin, direction)).flatten();
+        let found = (direction != glam::Vec3::ZERO).then(|| self.pick_hit(origin, direction, true)).flatten();
         self.selection.primary = primary;
         let (painted, cover) = if direction == glam::Vec3::ZERO {
             (None, None)
@@ -1792,7 +1823,10 @@ impl<G: GameApp> Engine<G> {
     }
 
     /// The object nearest along a world ray, triangle-accurate, as [`Self::click_pick`] means it, and how far.
-    fn pick_hit(&mut self, origin: glam::Vec3, direction: glam::Vec3) -> Option<(f32, Entity)> {
+    /// `readback` false: a mesh whose triangles were never read back from the GPU is met by its box (the hover's).
+    fn pick_hit(&mut self, origin: glam::Vec3, direction: glam::Vec3, readback: bool) -> Option<(f32, Entity)> {
+        let children =
+            kept_children(&mut self.children_cache, &self.world).get_or_insert_with(|| Arc::new(children_map(&self.world))).clone();
         let renderer = self.renderer.as_ref()?;
         let pickable = |world: &World, entity: Entity| {
             world.get::<EditorFlags>(entity).is_none_or(|flags| !flags.locked && !flags.hidden)
@@ -1836,7 +1870,6 @@ impl<G: GameApp> Engine<G> {
         // Of a prop's levels of detail only the one on screen can be clicked: the others stand unseen in the same
         // place, and a click that took one of those moved a copy nobody was looking at.
         if self.world.entities_with::<crate::lod_group::LodGroupComponent>().next().is_some() {
-            let children = children_map(&self.world);
             boxes.retain(|(_, entity)| !crate::lod_group::hidden_from(&self.world, &children, *entity, origin));
         }
         let mut best: Option<(f32, Entity)> = None;
@@ -1846,7 +1879,7 @@ impl<G: GameApp> Engine<G> {
             }
             let own = self.world.get::<MeshComponent>(entity).copied().zip(model_of(&self.world, entity));
             let exact = if let Some((mesh, model)) = own.or_else(|| drawn_meshes.get(&entity).copied()) {
-                match self.bvh_for(mesh) {
+                match if readback { self.bvh_for(mesh) } else { self.kept_bvh(mesh) } {
                     Some(bvh) => {
                         let surface = MeshSurface {
                             bvh: &bvh,
@@ -1871,7 +1904,7 @@ impl<G: GameApp> Engine<G> {
             }
         }
         let (distance, part) = best?;
-        Some((distance, self.object_for_click(part)))
+        Some((distance, self.object_for_click(&children, part)))
     }
 
     /// A painted kind's box in its own units: the union of its parts' boxes, each through its part transform.
@@ -2866,8 +2899,8 @@ impl<G: GameApp> Engine<G> {
 
     /// The object a click on `part` means: its highest ancestor that is still one object (not a container of
     /// hundreds), or the part itself when that object is already selected.
-    fn object_for_click(&self, part: Entity) -> Entity {
-        let object = self.object_of(part);
+    fn object_for_click(&self, children: &HashMap<Entity, Vec<Entity>>, part: Entity) -> Entity {
+        let object = self.object_in(children, part);
         if object != part && self.selection.primary == Some(object) { part } else { object }
     }
 
@@ -3711,6 +3744,7 @@ impl<G: GameApp> Engine<G> {
                     let (width, height) = self.viewport_size();
                     self.cursor_pos = (x * width, y * height);
                     self.editing.script_pointer = true;
+                    self.hover_pick_due = true;
                 }
                 // A left click at that fraction of the window, with the modifiers a `mods=` step holds: it puts a
                 // carry down, and otherwise selects as a click in the view does (Ctrl toggles, Shift adds).
@@ -3862,7 +3896,9 @@ impl<G: GameApp> Engine<G> {
                 lines.push(format!("material  {material}"));
             }
         } else {
-            let children = children_map(&self.world);
+            let children = kept_children(&mut self.children_cache, &self.world)
+                .get_or_insert_with(|| Arc::new(children_map(&self.world)))
+                .clone();
             let members = subtree(&children, entity);
             let parts = members.len() - 1;
             // What the parts draw: the asset files an object is made of.
@@ -3888,7 +3924,9 @@ impl<G: GameApp> Engine<G> {
                     format!(", {:.2} x {:.2} x {:.2} m", s.x, s.y, s.z)
                 })
                 .unwrap_or_default();
-            lines.push(format!("object    {parts} part{}{size}", if parts == 1 { "" } else { "s" }));
+            // A click on the selected object picks the part under the pointer (`object_for_click`): say so.
+            let again = if parts > 0 && members.len() <= CONTAINER_PARTS { "   click again for one part" } else { "" };
+            lines.push(format!("object    {parts} part{}{size}{again}", if parts == 1 { "" } else { "s" }));
         }
 
         // Whether its surface is closed: a rock or cliff open on a side is hollow from behind.
@@ -4185,6 +4223,29 @@ fn session_to_restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The click and the hover (every 50 ms) both ask for every entity's children: the map is kept, and forgotten when
+    /// an entity with a `Parent` arrives, goes or is re-parented, so no click reads the hierarchy from before an edit.
+    #[test]
+    fn the_children_map_is_kept_until_an_entity_with_a_parent_comes_goes_or_moves() {
+        let mut world = World::new();
+        let root = world.spawn((Transform::default(),));
+        let other = world.spawn((Transform::default(),));
+        let part = world.spawn((Transform::default(), Parent { entity: root }));
+        let mut cache: ChildrenCache = ((0, 0), None);
+        let map = |world: &World, cache: &mut ChildrenCache| {
+            kept_children(cache, world).get_or_insert_with(|| Arc::new(children_map(world))).clone()
+        };
+        let first = map(&world, &mut cache);
+        assert_eq!(first.get(&root), Some(&vec![part]));
+        assert!(Arc::ptr_eq(&first, &map(&world, &mut cache)), "nothing changed: the same map, not built again");
+        world.get_mut::<Parent>(part).unwrap().entity = other;
+        assert_eq!(map(&world, &mut cache).get(&other), Some(&vec![part]), "re-parented");
+        let late = world.spawn((Transform::default(), Parent { entity: root }));
+        assert_eq!(map(&world, &mut cache).get(&root), Some(&vec![late]), "arrived");
+        world.despawn(late);
+        assert_eq!(map(&world, &mut cache).get(&root), None, "gone");
+    }
 
     /// A scene a game asks for in Play brings its bookmarks along for after Play, but puts no camera where the player's
     /// is and leaves its speed alone; opened in the editor, its camera and speed come back too (review of 17 Dec 15:15).
