@@ -510,6 +510,7 @@ mod tests {
             terrain_morph_fix: true,
             fog_traced_far: true,
             sun_clip: true,
+            impostor_leaf_fresnel: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {
