@@ -294,9 +294,10 @@ impl<G: GameApp> Engine<G> {
     /// each with every entity under it, since selecting a house means its walls and windows. Nothing in Play.
     pub(super) fn update_editor_highlight(&mut self) {
         let editing = !self.play_session_active;
+        // A script's pointer (`mouse=`) is over the 3D view too, so a gym can show what the hover lights.
         let over = editing
             && self.ui_manager.as_ref().is_some_and(|ui| {
-                ui.pointer_over_viewport() && !ui.viewport_camera_active()
+                (ui.pointer_over_viewport() || self.editing.script_pointer) && !ui.viewport_camera_active()
             });
         let busy = self.marquee.is_some()
             || self.gizmo_drag.is_some()
@@ -310,12 +311,12 @@ impl<G: GameApp> Engine<G> {
         {
             self.hover_pick_due = false;
             self.hover_picked_at = std::time::Instant::now();
-            self.hovered_entity = self.entities_under_cursor().into_iter().next();
+            self.hovered_entity = self.hover_pick();
         }
         self.hovered_entity = self.hovered_entity.filter(|e| self.world.is_alive(*e));
         let (selected, hovered) = if editing {
-            // Worked out again only when the selection, the hover or the hierarchy has moved: a full `Children` list
-            // sends `subtree` through every `Parent`, which is not for every frame.
+            // Worked out again only when the selection, the hover or the hierarchy has moved: `subtree` walks the
+            // parts by `Parent`, which is not for every frame.
             let key = (
                 self.selection.as_slice().to_vec(),
                 self.hovered_entity,
@@ -324,12 +325,7 @@ impl<G: GameApp> Engine<G> {
                 self.world.change_tick(somnium_ecs::ComponentId::of::<crate::Children>()),
             );
             if self.glow_lit.as_ref().map_or(true, |(seen, _, _)| *seen != key) {
-                let parent = somnium_ecs::ComponentId::of::<crate::Parent>();
-                let ticks = (self.world.population_tick(parent), self.world.change_tick(parent));
-                if self.glow_children.0 != ticks {
-                    self.glow_children = (ticks, None);
-                }
-                let by_parent = &mut self.glow_children.1;
+                let by_parent = super::editing_host::kept_children(&mut self.children_cache, &self.world);
                 let selected = subtree(&self.world, self.selection.as_slice(), by_parent);
                 let hovered = self
                     .hovered_entity
@@ -519,29 +515,31 @@ impl<G: GameApp> Engine<G> {
 }
 
 /// Each root and every entity under it, by index: what a selection means on screen. `by_parent` is every entity's
-/// children by `Parent`, built here on the first full `Children` list and kept by the caller while it holds.
+/// children by `Parent`, built here when the caller has none and kept by the caller while the hierarchy holds.
 fn subtree(
     world: &World,
     roots: &[Entity],
-    by_parent: &mut Option<std::collections::HashMap<Entity, Vec<Entity>>>,
+    by_parent: &mut Option<std::sync::Arc<std::collections::HashMap<Entity, Vec<Entity>>>>,
 ) -> std::collections::HashSet<u32> {
     let mut out = std::collections::HashSet::new();
+    if roots.is_empty() {
+        return out;
+    }
     let mut stack: Vec<Entity> = roots.to_vec();
-    // `Children` keeps sixteen, so a full list may leave some out: `Parent` names them all (a model of more parts,
-    // the e84 review's #0).
+    // The parts are found by `Parent`. A scene file keeps only `Parent` and loading builds no `Children`, so a prop
+    // from a scene (every prop of a streamed town) has no list at all, and lit nothing but its root, which draws
+    // nothing (17 Dec, the bench in the world check). A list the editor made keeps sixteen (the e84 review's #0).
+    // What a `Children` list names is taken as well.
+    let by_parent = by_parent.get_or_insert_with(|| std::sync::Arc::new(super::editing_host::children_map(world)));
     while let Some(entity) = stack.pop() {
         if !world.is_alive(entity) || !out.insert(entity.index()) {
             continue;
         }
         if let Some(children) = world.get::<crate::Children>(entity) {
             let listed = usize::from(children.count).min(children.entities.len());
-            if listed < children.entities.len() {
-                stack.extend_from_slice(&children.entities[..listed]);
-            } else {
-                let by_parent = by_parent.get_or_insert_with(|| super::editing_host::children_map(world));
-                stack.extend(by_parent.get(&entity).into_iter().flatten().copied());
-            }
+            stack.extend_from_slice(&children.entities[..listed]);
         }
+        stack.extend(by_parent.get(&entity).into_iter().flatten().copied());
     }
     out
 }
@@ -574,6 +572,38 @@ mod glow_tests {
         let lit = subtree(&world, &[root], &mut None);
         assert_eq!(lit.len(), 21);
         assert!(parts.iter().all(|part| lit.contains(&part.index())), "every part glows with its root");
+    }
+
+    /// A prop as a scene holds it (the town's bench in the 17 Dec world check): the file keeps only `Parent`, loading
+    /// builds no `Children`, and the parts sit a level down, under LOD0 and LOD1. The root draws nothing, so unless
+    /// the parts are found by `Parent`, selecting or hovering the prop lights nothing.
+    #[test]
+    fn a_prop_loaded_from_a_scene_lights_its_parts() {
+        let registry = crate::reflect_registry::component_registry();
+        let mut saved = World::new();
+        let spawn = |world: &mut World, name: &str, parent: Option<Entity>| {
+            let entity = match parent {
+                Some(entity) => world.spawn((crate::Name::new(name), Transform::default(), crate::Parent { entity })),
+                None => world.spawn((crate::Name::new(name), Transform::default())),
+            };
+            world.ensure_persistent_id(entity).expect("a durable id");
+            entity
+        };
+        let bench = spawn(&mut saved, "bench", None);
+        for level in ["LOD0", "LOD1"] {
+            let lod = spawn(&mut saved, level, Some(bench));
+            spawn(&mut saved, "seat", Some(lod));
+        }
+        let document = crate::scene_schema::scene_to_json(&mut saved, &registry);
+        let mut world = World::new();
+        crate::scene_schema::scene_from_json(&mut world, &registry, &document).expect("loads");
+        assert!(world.entities_with::<crate::Children>().next().is_none(), "loading builds no `Children`");
+        let root = world
+            .entities()
+            .find(|e| world.get::<crate::Name>(*e).is_some_and(|n| n.as_str() == "bench"))
+            .expect("the bench");
+        let lit = subtree(&world, &[root], &mut None);
+        assert_eq!(lit.len(), 5, "the root, its two levels and the part in each");
     }
 }
 
