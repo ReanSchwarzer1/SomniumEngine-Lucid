@@ -82,10 +82,129 @@ struct StaticSpan {
     index_count: u32,
 }
 
+/// `SOMNIUM_VERTEX_TANGENTS=1` (17 Dec 2026): every static mesh carries a tangent a vertex ([`vertex_tangents`]) in
+/// a buffer beside the pool's, and the shading pass builds a normal map's frame from the three corners' tangents
+/// instead of from the triangle's own edges. Off unless set: the buffer is then one word and nothing is computed.
+/// On, the buffer follows the static meshes' high-water ([`tangent_capacity_for`]), not the pool's size.
+pub(crate) fn vertex_tangents_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_VERTEX_TANGENTS").as_deref() == Ok("1"));
+    *ON
+}
+
+/// Bit 31 of a tangent word: the vertex has a tangent. A zero word (the buffer as created, a released span, any
+/// vertex that is not a static mesh's) has none, and its triangles keep the per-triangle frame.
+const TANGENT_VALID: u32 = 1 << 31;
+
+/// A unit tangent as a word: octahedral, 15 bits an axis, under [`TANGENT_VALID`]. `decode_vertex_tangent` in
+/// shading.wgsl is its inverse.
+fn encode_tangent(t: glam::Vec3) -> u32 {
+    let n = t / (t.x.abs() + t.y.abs() + t.z.abs());
+    let (mut x, mut y) = (n.x, n.y);
+    if n.z < 0.0 {
+        (x, y) = ((1.0 - n.y.abs()) * n.x.signum(), (1.0 - n.x.abs()) * n.y.signum());
+    }
+    let q = |v: f32| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 32767.0).round() as u32;
+    TANGENT_VALID | q(x) | (q(y) << 15)
+}
+
+/// A tangent for every vertex: the direction its `u` grows in, summed over the vertex's triangles by the corner's
+/// angle, laid onto the plane of the vertex normal and packed by [`encode_tangent`].
+///
+/// The shading pass built a normal map's frame from each triangle's own edges and UV deltas, so the frame turned at
+/// every edge inside a UV island (sunscar-rocks measured p50 1-4 degrees and p90 5-20 on the cliff scans, 17 Dec
+/// 2026) and a grazing sun drew the triangles on the rock. The maps were baked against tangents interpolated across
+/// the surface; these are.
+///
+/// An indexed mesh is already split where its UVs or its normals break, which is where a tangent basis breaks too,
+/// so no vertex is split here and no count in the pool changes. Where triangles of both UV hands meet at one vertex
+/// (a mirror line) the vertex gets no tangent.
+// ponytail: computed here, not read from the file's TANGENT, and not MikkTSpace's exact grouping; read the file's
+// (it needs the loader to carry it) if a seam shows where the baker's basis and this one part.
+pub fn vertex_tangents(vertices: &[Vertex], indices: &[u32]) -> Vec<u32> {
+    let mut sum = vec![glam::Vec3::ZERO; vertices.len()];
+    let mut hands = vec![0u8; vertices.len()];
+    for tri in indices.chunks_exact(3) {
+        let corner = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        if corner.iter().any(|&i| i >= vertices.len()) {
+            continue;
+        }
+        let p = corner.map(|i| glam::Vec3::from(vertices[i].position));
+        let uv = corner.map(|i| glam::Vec2::from(vertices[i].uv));
+        let (e0, e1) = (p[1] - p[0], p[2] - p[0]);
+        let (d0, d1) = (uv[1] - uv[0], uv[2] - uv[0]);
+        // The shader's own test and formula (shading.wgsl `tbn_det`, `raw_tangent`).
+        let det = d0.x * d1.y - d1.x * d0.y;
+        if det.abs() <= 1.0e-12 {
+            continue;
+        }
+        let tangent = ((e0 * d1.y - e1 * d0.y) / det).normalize_or_zero();
+        if tangent == glam::Vec3::ZERO {
+            continue;
+        }
+        let hand = if det > 0.0 { 1 } else { 2 };
+        for k in 0..3 {
+            let angle = (p[(k + 1) % 3] - p[k]).angle_between(p[(k + 2) % 3] - p[k]);
+            if angle.is_finite() {
+                sum[corner[k]] += tangent * angle;
+                hands[corner[k]] |= hand;
+            }
+        }
+    }
+    vertices
+        .iter()
+        .zip(sum)
+        .zip(hands)
+        .map(|((vertex, tangent), hand)| {
+            let normal = glam::Vec3::from(vertex.normal).normalize_or_zero();
+            let flat = (tangent - normal * tangent.dot(normal)).normalize_or_zero();
+            if hand == 1 || hand == 2 { if flat == glam::Vec3::ZERO { 0 } else { encode_tangent(flat) } } else { 0 }
+        })
+        .collect()
+}
+
+/// A change to the tangent buffer that waits for [`GeometryPool::sync_tangents`].
+enum TangentOp {
+    /// A static mesh's words, at its vertex offset.
+    Write(u32, Vec<u32>),
+    /// A released static span (offset, vertices): its next owner may be a terrain chunk or a posed body, which
+    /// writes none.
+    Clear(u32, u32),
+}
+
+/// Vertices the tangent buffer holds for a static high-water of `high`: an eighth over, in steps of 2^20 vertices
+/// (4 MB), never past the pool's own. The buffer follows what the game holds, not what the pool could: a word for
+/// each of Sunscar's 62.5 million pool vertices would be 250 MB held for nothing.
+fn tangent_capacity_for(high: u32, pool_vertices: u32) -> u32 {
+    const STEP: u64 = 1 << 20;
+    let want = (u64::from(high) + u64::from(high) / 8).div_ceil(STEP) * STEP;
+    want.min(u64::from(pool_vertices)).max(u64::from(high)) as u32
+}
+
+fn make_tangent_buffer(device: &wgpu::Device, vertices: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Global Vertex Tangents"),
+        // Created zeroed: no vertex has a tangent until a static upload writes one.
+        size: u64::from(vertices.max(1)) * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
 /// Manages large GPU buffers for all scene geometry.
 pub struct GeometryPool {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+    /// One word a vertex ([`vertex_tangents`]) up to the static meshes' high-water, grown by
+    /// [`GeometryPool::sync_tangents`]; one word in all unless [`vertex_tangents_on`]. Bound by the shading pass
+    /// alone: every other pass and the acceleration structures keep the 32-byte vertex.
+    pub tangent_buffer: wgpu::Buffer,
+    /// Vertices `tangent_buffer` holds.
+    tangent_capacity: u32,
+    /// One past the last vertex a static mesh with tangents has held.
+    tangent_high: u32,
+    /// The writes and clears since the last [`GeometryPool::sync_tangents`], in their order.
+    tangent_ops: Vec<TangentOp>,
 
     // Bump allocator for static meshes (Phase 7), plus a first-fit free list
     // for dynamic meshes that are freed and reallocated (Phase 14 voxel chunks).
@@ -191,9 +310,17 @@ impl GeometryPool {
             mapped_at_creation: false,
         });
 
+        if vertex_tangents_on() {
+            tracing::info!("Vertex tangents on (SOMNIUM_VERTEX_TANGENTS=1): a word a static vertex, grown as meshes load");
+        }
+
         Self {
             vertex_buffer,
             index_buffer,
+            tangent_buffer: make_tangent_buffer(device, 1),
+            tangent_capacity: 1,
+            tangent_high: 0,
+            tangent_ops: Vec::new(),
             next_vertex: 0,
             next_index: 0,
             free_blocks: Vec::new(),
@@ -234,7 +361,7 @@ impl GeometryPool {
         prepared: PreparedMesh,
     ) -> MeshAllocation {
         debug_assert_indices_in_range(vertices.len(), indices);
-        let PreparedMesh { build, sdf, ordered: _ } = prepared;
+        let PreparedMesh { build, sdf, ordered: _, tangents } = prepared;
         let indices: &[u32] = if build.meshlets.is_empty() {
             indices
         } else {
@@ -282,6 +409,11 @@ impl GeometryPool {
             index_capacity: indices.len() as u32,
         };
         self.write_mesh(queue, &alloc, vertices, indices);
+        // Empty unless `vertex_tangents_on`.
+        if !tangents.is_empty() && tangents.len() == vertices.len() {
+            self.tangent_high = self.tangent_high.max(v_offset + v_count);
+            self.tangent_ops.push(TangentOp::Write(v_offset, tangents));
+        }
         if !build.meshlets.is_empty() {
             self.meshlets.insert(v_offset, build.meshlets);
             self.bounds_revision += 1;
@@ -503,6 +635,10 @@ impl GeometryPool {
         self.meshlets.remove(&vertex_offset);
         self.sdf_bricks.remove(&vertex_offset);
         self.bounds_revision += 1;
+        // Only a span under the tangents' high-water can hold words (none at all with the switch off).
+        if vertex_offset < self.tangent_high {
+            self.tangent_ops.push(TangentOp::Clear(vertex_offset, span.vertex_count));
+        }
         release_span(
             &mut self.free_vertex_spans,
             &mut self.next_vertex,
@@ -518,6 +654,54 @@ impl GeometryPool {
             );
         }
         true
+    }
+
+    /// Once a frame, before anything is shaded: grow the tangent buffer to the static meshes' high-water
+    /// ([`tangent_capacity_for`]) and apply the writes and clears queued since the last call, in their order. True
+    /// when the buffer is a new one, which the shading pass then binds (`ShadingPass::set_vertex_tangents`).
+    ///
+    /// A mesh uploaded after a frame's call is shaded with the triangle's own frame until the next (or, where its
+    /// span was a released mesh's, with that mesh's words for the one frame).
+    pub fn sync_tangents(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.tangent_ops.is_empty() {
+            return false;
+        }
+        let grown = self.tangent_high > self.tangent_capacity;
+        if grown {
+            let pool_vertices = (self.vertex_bytes / std::mem::size_of::<Vertex>() as u64) as u32;
+            let capacity = tangent_capacity_for(self.tangent_high, pool_vertices);
+            let buffer = make_tangent_buffer(device, capacity);
+            // The words already written move over on the GPU. Submitted now, so the copy runs before the writes
+            // below, which the queue applies at the frame's own submit.
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Vertex Tangents Grow"),
+            });
+            encoder.copy_buffer_to_buffer(&self.tangent_buffer, 0, &buffer, 0, u64::from(self.tangent_capacity) * 4);
+            queue.submit(Some(encoder.finish()));
+            tracing::info!(
+                "Vertex tangents: {:.0} MB for a static high-water of {} vertices (the pool's own: {})",
+                buffer.size() as f64 / 1048576.0,
+                self.tangent_high,
+                self.next_vertex,
+            );
+            self.tangent_buffer = buffer;
+            self.tangent_capacity = capacity;
+        }
+        for op in self.tangent_ops.drain(..) {
+            match op {
+                TangentOp::Write(offset, words) => {
+                    queue.write_buffer(&self.tangent_buffer, u64::from(offset) * 4, bytemuck::cast_slice(&words));
+                }
+                TangentOp::Clear(offset, count) => {
+                    let count = count.min(self.tangent_capacity.saturating_sub(offset));
+                    if count > 0 {
+                        let zeros = vec![0u32; count as usize];
+                        queue.write_buffer(&self.tangent_buffer, u64::from(offset) * 4, bytemuck::cast_slice(&zeros));
+                    }
+                }
+            }
+        }
+        grown
     }
 
     /// Bytes of the vertex and index pools below their high-water marks that
@@ -779,6 +963,8 @@ pub struct PreparedMesh {
     sdf: Option<MeshSdfBrick>,
     /// From [`prepare_mesh_ordered`]: the triangles go up in the order given.
     ordered: bool,
+    /// [`vertex_tangents`] when [`vertex_tangents_on`], else empty.
+    tangents: Vec<u32>,
 }
 
 impl PreparedMesh {
@@ -796,6 +982,7 @@ pub fn prepare_mesh_ordered() -> PreparedMesh {
         build: crate::meshlet::MeshletBuild { meshlets: Vec::new(), indices: Vec::new() },
         sdf: None,
         ordered: true,
+        tangents: Vec::new(),
     }
 }
 
@@ -807,7 +994,8 @@ pub fn prepare_mesh(vertices: &[Vertex], indices: &[u32]) -> PreparedMesh {
     // The brick is baked from the permuted indices, as it was when this was
     // one function: the same triangles in another order.
     let sdf = bake_mesh_sdf(vertices, if build.meshlets.is_empty() { indices } else { &build.indices });
-    PreparedMesh { build, sdf, ordered: false }
+    let tangents = if vertex_tangents_on() { vertex_tangents(vertices, indices) } else { Vec::new() };
+    PreparedMesh { build, sdf, ordered: false, tangents }
 }
 
 fn bake_mesh_sdf(vertices: &[Vertex], indices: &[u32]) -> Option<MeshSdfBrick> {
@@ -981,6 +1169,101 @@ mod tests {
             normal: [0.0, 1.0, 0.0],
             uv: [0.0, 0.0],
         }
+    }
+
+    /// `decode_vertex_tangent` of shading.wgsl, line for line.
+    fn decode_tangent(word: u32) -> glam::Vec3 {
+        let e = glam::Vec2::new((word & 0x7fff) as f32, ((word >> 15) & 0x7fff) as f32) / 32767.0 * 2.0 - 1.0;
+        let z = 1.0 - e.x.abs() - e.y.abs();
+        let fold = (-z).max(0.0);
+        glam::Vec3::new(e.x + if e.x >= 0.0 { -fold } else { fold }, e.y + if e.y >= 0.0 { -fold } else { fold }, z)
+            .normalize()
+    }
+
+    /// The tangent buffer follows what the game holds: an eighth over the static high-water in 4 MB steps, the
+    /// pool's own size at most, and never less than what is held.
+    #[test]
+    fn the_tangent_buffer_is_cut_to_the_static_high_water() {
+        let pool = 62_500_000;
+        assert_eq!(tangent_capacity_for(1, pool), 1 << 20);
+        assert_eq!(tangent_capacity_for(1 << 20, pool), 2 << 20);
+        // 8 million static vertices: 36 MB, where a word for every pool vertex was 250 MB.
+        assert_eq!(u64::from(tangent_capacity_for(8_000_000, pool)) * 4, 36 << 20);
+        assert_eq!(tangent_capacity_for(60_000_000, pool), pool);
+        assert_eq!(tangent_capacity_for(pool, pool), pool);
+        for high in [1, 999_999, 1 << 20, 7_654_321, 62_499_999] {
+            let held = tangent_capacity_for(high, pool);
+            assert!(held >= high && held <= pool, "{high}");
+        }
+    }
+
+    #[test]
+    fn a_tangent_word_decodes_to_the_direction_it_was_made_from() {
+        let mut worst = 0.0f32;
+        for i in 0..2000u32 {
+            // A spiral over the whole sphere, the axes and the octahedron's folds among its neighbours.
+            let y = 1.0 - (i as f32 + 0.5) / 1000.0;
+            let r = (1.0 - y * y).sqrt();
+            let a = i as f32 * 2.399_963;
+            let t = glam::Vec3::new(r * a.cos(), y, r * a.sin());
+            let word = encode_tangent(t);
+            assert!(word & TANGENT_VALID != 0);
+            // The sine of the angle between them: an f32 arc cosine cannot tell angles under 0.028 degrees apart.
+            worst = worst.max(decode_tangent(word).cross(t).length());
+        }
+        for axis in [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, -glam::Vec3::X, -glam::Vec3::Y, -glam::Vec3::Z] {
+            worst = worst.max(decode_tangent(encode_tangent(axis)).cross(axis).length());
+        }
+        // 15 bits an axis: under a hundredth of a degree.
+        assert!(worst < 1.7e-4, "{} degrees", worst.asin().to_degrees());
+    }
+
+    fn at(p: [f32; 3], normal: [f32; 3], uv: [f32; 2]) -> Vertex {
+        Vertex { position: p, normal, uv }
+    }
+
+    /// A roof: two faces meeting at a ridge along z, `u` running across it. Each face's own tangent tilts with its
+    /// face, 60 degrees apart; the ridge's vertices carry one tangent, level, and so both faces read the same frame
+    /// there. That turn at the shared edge is what drew the triangles on the rock.
+    #[test]
+    fn a_shared_edge_carries_one_tangent_for_both_its_faces() {
+        let (s, c) = (0.5f32, 0.866_025_4f32);
+        let up = [0.0, 1.0, 0.0];
+        let vertices = [
+            at([-c, -s, 0.0], [-s, c, 0.0], [0.0, 0.0]),
+            at([0.0, 0.0, 0.0], up, [1.0, 0.0]),
+            at([0.0, 0.0, 1.0], up, [1.0, 1.0]),
+            at([c, -s, 0.0], [s, c, 0.0], [2.0, 0.0]),
+        ];
+        let words = vertex_tangents(&vertices, &[0, 1, 2, 1, 3, 2]);
+        for ridge in [1, 2] {
+            assert!(decode_tangent(words[ridge]).angle_between(glam::Vec3::X).to_degrees() < 0.05, "{ridge}");
+        }
+        // The eaves keep their own face's tangent, which lies in the plane of their own normal already.
+        assert!(decode_tangent(words[0]).angle_between(glam::Vec3::new(c, s, 0.0)).to_degrees() < 0.05);
+        assert!(decode_tangent(words[3]).angle_between(glam::Vec3::new(c, -s, 0.0)).to_degrees() < 0.05);
+    }
+
+    /// Where a mirrored island meets its twin at shared vertices no one tangent serves both, and a triangle with no
+    /// UV area has none to give: those vertices stay without, and the shader keeps its per-triangle frame for them.
+    #[test]
+    fn a_mirror_line_and_a_flat_uv_leave_their_vertices_without_a_tangent() {
+        let up = [0.0, 1.0, 0.0];
+        let mirrored = [
+            at([-1.0, 0.0, 0.0], up, [1.0, 0.0]),
+            at([0.0, 0.0, 0.0], up, [0.0, 0.0]),
+            at([0.0, 0.0, 1.0], up, [0.0, 1.0]),
+            at([1.0, 0.0, 0.0], up, [1.0, 0.0]),
+        ];
+        let words = vertex_tangents(&mirrored, &[0, 1, 2, 1, 3, 2]);
+        assert_eq!((words[1], words[2]), (0, 0));
+        assert!(decode_tangent(words[0]).angle_between(-glam::Vec3::X).to_degrees() < 0.05);
+        assert!(decode_tangent(words[3]).angle_between(glam::Vec3::X).to_degrees() < 0.05);
+
+        let flat = [vert([0.0, 0.0, 0.0]), vert([1.0, 0.0, 0.0]), vert([0.0, 0.0, 1.0])];
+        assert_eq!(vertex_tangents(&flat, &[0, 1, 2]), vec![0, 0, 0]);
+        // An index past the vertices is skipped, not read.
+        assert_eq!(vertex_tangents(&flat, &[0, 1, 7]), vec![0, 0, 0]);
     }
 
     #[test]
