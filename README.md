@@ -1,4 +1,16 @@
-# Somnium Engine: Lucid
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/lucid_logo_dark.png">
+    <img src="docs/media/lucid_logo_light.png" alt="Somnium Engine: Lucid" width="440">
+  </picture>
+</h1>
+
+<p align="center">
+  <a href="https://youtu.be/gmqT3AEP5jw">
+    <img src="docs/media/lucid_showcase_video.jpg" width="100%" alt="Somnium Engine: Lucid | Game Engine Showcase. Click to watch the video on YouTube">
+  </a>
+</p>
+<p align="center"><a href="https://youtu.be/gmqT3AEP5jw"><b>▶ Watch the showcase on YouTube</b></a></p>
 
 Lucid is the open-world fork of [Somnium Engine](https://github.com/ReanSchwarzer1/SomniumEngine), a 3D game engine and
 editor written from scratch in Rust on [`wgpu`](https://wgpu.rs). The renderer, editor, runtime UI, asset pipeline and
