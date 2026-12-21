@@ -1332,6 +1332,17 @@ pub struct Engine<G: GameApp> {
     hovered_entity: Option<Entity>,
     hover_pick_due: bool,
     hover_picked_at: std::time::Instant,
+    /// The glow's lit entities and what they were worked out from: the selection, the hover and the hierarchy's ticks
+    /// (`update_editor_highlight`).
+    glow_lit: Option<(
+        (Vec<Entity>, Option<Entity>, u64, u64, u64),
+        std::collections::HashSet<u32>,
+        std::collections::HashSet<u32>,
+    )>,
+    /// Every entity's children by `Parent` ([`editing_host::kept_children`]), for the glow of a model of more than
+    /// sixteen parts, the click and the hover, kept until an entity with a `Parent` arrives, goes or is re-parented:
+    /// built per hover in the world, it cost a hitch each time the pointer moved.
+    children_cache: editing_host::ChildrenCache,
     /// When the next interval autosave is due.
     autosave: crate::autosave::AutosaveClock,
     /// A recoverable autosave found at launch, until the person answers.
@@ -1403,6 +1414,8 @@ pub struct Engine<G: GameApp> {
     foliage_batches: crate::foliage_batches::FoliageBatches,
     /// `SOMNIUM_TREE_HIER=1`: the kinds with a cooked tree hierarchy (`tree_hier.rs`), read on first use.
     tree_hier: Option<std::collections::BTreeMap<u16, crate::tree_hier::HierKind>>,
+    /// `SOMNIUM_TREE_PATCH`: the forest patches not yet with the tree renderer, by index; read on first use.
+    tree_patches: Option<Vec<(u32, crate::tree_hier::HierPatch)>>,
     /// `somnium.PropSet` entities' batches and colliders (`prop_set.rs`, `app_prop_sets.rs`).
     prop_sets: crate::prop_set::PropSets,
     /// Advances per dab so a held brush keeps generating fresh candidates
@@ -1470,6 +1483,9 @@ pub struct Engine<G: GameApp> {
     display_applied: Option<(bool, u32, bool, u32)>,
     /// The Camera Speed at Start preference last applied (ALYX-D), so the slider is not pinned to it.
     camera_speed_applied: Option<f32>,
+    /// A scene a game asked for in Play is loading (Stop, load, Play): the camera on screen is still the player's, so
+    /// no session is kept of it and no camera is put back (`save_editor_session`, `restore_editor_session`).
+    game_scene_load: bool,
     /// Carries fractional wall-clock time between 60 Hz physics steps.
     simulation_accumulator: f32,
     /// True after a mutating editor action until Save or New.
@@ -2079,6 +2095,8 @@ impl<G: GameApp + 'static> Engine<G> {
             hovered_entity: None,
             hover_pick_due: false,
             hover_picked_at: std::time::Instant::now(),
+            glow_lit: None,
+            children_cache: ((0, 0), None),
             autosave: crate::autosave::AutosaveClock::new(autosave_interval),
             pending_recovery: None,
             autosave_written: false,
@@ -2109,6 +2127,7 @@ impl<G: GameApp + 'static> Engine<G> {
             foliage_visit: Vec::new(),
             foliage_batches: Default::default(),
             tree_hier: None,
+            tree_patches: None,
             prop_sets: Default::default(),
             foliage_stroke_seed: 0,
             foliage_painting: false,
@@ -2142,6 +2161,7 @@ impl<G: GameApp + 'static> Engine<G> {
             play_cursor: play_input::PlayCursor::default(),
             display_applied: None,
             camera_speed_applied: None,
+            game_scene_load: false,
             simulation_accumulator: 0.0,
             scene_dirty: false,
             day_state: None,
@@ -3065,9 +3085,9 @@ impl<G: GameApp> Engine<G> {
 
         // Imported nodes retain a durable source instead of saving GPU offsets.
         let imported_started = std::time::Instant::now();
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.texture_upload_stats = Default::default();
-        }
+        // The upload stats run on (a streamed fill's lines measure across many restores): this one's are the
+        // difference. Reset here, they left those lines measuring a sliver (the 17 Dec review, readers-2).
+        let uploads_before = self.renderer.as_ref().map(|renderer| renderer.texture_upload_stats).unwrap_or_default();
         let mut imported = std::collections::BTreeMap::<String, Vec<(Entity, u32)>>::new();
         for &entity in entities {
             if let Some(source) = self.world.get::<crate::ImportedMesh>(entity) {
@@ -3216,7 +3236,7 @@ impl<G: GameApp> Engine<G> {
         if let Some(renderer) = self.renderer.as_ref() {
             // One line per load, so a slow open says whether textures were
             // encoded (a level not warmed into the BC7 cache) or not.
-            let stats = renderer.texture_upload_stats;
+            let stats = renderer.texture_upload_stats - uploads_before;
             info!(
                 seconds = format!("{:.1}", imported_started.elapsed().as_secs_f64()),
                 textures_cached = stats.cached,
@@ -3604,6 +3624,17 @@ impl<G: GameApp> Engine<G> {
                 ui.push_toast(message);
             }
         }
+        // Alt held as the handle is taken: the drag moves a copy, and the original stays where it stood.
+        let started = match started {
+            Some(mut drag) if !blocked && self.shortcut_modifiers.alt && !self.play_session_active => {
+                let Some(copy) = self.copy_for_drag() else {
+                    return false;
+                };
+                drag.entity_index = copy.index();
+                Some(drag)
+            }
+            other => other,
+        };
         let drag = if blocked {
             None
         } else {
@@ -3615,6 +3646,9 @@ impl<G: GameApp> Engine<G> {
         let began = drag.is_some();
         if began {
             self.gizmo_drag = drag;
+        } else {
+            // No drag after all: no copy is left behind.
+            let _ = self.finish_drag_copy(false);
         }
         began
     }
@@ -3636,6 +3670,10 @@ impl<G: GameApp> Engine<G> {
             if end.translation != start.translation || end.rotation != start.rotation || end.scale != start.scale {
                 moves.push(Box::new(SetTransformCmd::new(index, start, end)));
             }
+        }
+        // The copy Alt took: it and its move are one step, the copy made where it now stands.
+        if self.finish_drag_copy(!moves.is_empty()) {
+            return true;
         }
         if !moves.is_empty() {
             self.undo_stack
@@ -4006,6 +4044,8 @@ impl<G: GameApp> Engine<G> {
     /// Capture the authored world so Stop can put it back, and start the
     /// script clock from zero.
     fn begin_play_session(&mut self) {
+        // A gizmo drag in hand is put down first (an Alt copy with it), so the snapshot and the undo history agree.
+        self.end_gizmo_drag();
         // A snapshot before the risky operation. `WorldCheckpoint` restores
         // the ECS but explicitly not the renderer's terrain and map state, so
         // a file on disk is the only thing that survives a play session that
@@ -5418,7 +5458,9 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
                 );
                 self.game.on_update(&mut ctx);
             }
+            self.game_scene_load = playing;
             self.load_scene_file(&path.to_string_lossy());
+            self.game_scene_load = false;
             if playing {
                 self.handle_editor_event(EditorEvent::PlaySimulation);
             }
@@ -6541,6 +6583,8 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // The open scene keeps where the editor camera was, for the next start.
+        self.save_editor_session();
         if self.state != LifecycleState::ShuttingDown {
             warn!("Engine exiting without explicit shutdown — calling on_shutdown");
             self.game.on_shutdown();
@@ -9280,10 +9324,14 @@ impl<G: GameApp> Engine<G> {
             })
             .map(|mut pp| {
                 pp.aa = crate::AntiAliasing::env_override().unwrap_or(pp.aa);
-                // `SOMNIUM_PATH_TRACER=1` (or 0) overrides the scene's own choice too, for timing runs.
+                // `SOMNIUM_PATH_TRACER=1` (or 0) overrides the scene's own choice too, for timing runs. `=captures`
+                // (proof stills, sunscar-photoreal 19 Nov): the raster until the run's first capture is written, then
+                // the path tracer, the raster, ... by each one written, so a walk naming every view twice shoots the
+                // raster and the path tracer at one eye in one launch, as SOMNIUM_GROUND_BLEND_AB=captures does.
                 match std::env::var("SOMNIUM_PATH_TRACER").as_deref() {
                     Ok("1") => pp.path_tracer = true,
                     Ok("0") => pp.path_tracer = false,
+                    Ok("captures") => pp.path_tracer = somnium_renderer::capture::captures_written() % 2 == 1,
                     _ => {}
                 }
                 pp
@@ -9575,6 +9623,7 @@ impl<G: GameApp> Engine<G> {
             };
             // Snow lying on surfaces (snow.wgsl's uniform, shading group 1 binding 34); all zero is none. The renderer
             // fills the direction toward the sun itself.
+            r.ground_blend_default = pp.ground_blend_m.max(0.0);
             r.snow = if pp.snow {
                 let wind = pp.snow_wind_deg.to_radians();
                 [
@@ -9950,11 +9999,37 @@ impl<G: GameApp> Engine<G> {
                     // The tree renderer draws the kind (`tree_hier.rs`): its batches only cast shadows and are traced,
                     // so they reach as far as its shadows did (within its old draw distance), with no impostor.
                     let hier = self.foliage_batches.hier.get(k).copied().unwrap_or(false);
+                    // `SOMNIUM_TREE_FAR` (4 Dec 2026): from that distance the kind's impostor draws it as with the
+                    // tree renderer off, to the kind's old draw distance: a band of its own that casts nothing (the
+                    // shadow batches cast), which `foliage_batches.rs` draws and fades in.
+                    let tree_far = somnium_renderer::pass::tree::far_edge();
+                    let far_band = impostor.as_deref().filter(|_| hier && tree_far > 0.0).map_or_else(Vec::new, |mesh| {
+                        let mut band = crate::foliage_batches::kind_parts(
+                            kind,
+                            mesh,
+                            None,
+                            None,
+                            crate::foliage_batches::KindDistances {
+                                cull_sq: kind_cull[k],
+                                shadow_sq: 0.0,
+                                lod_sq: f32::INFINITY,
+                                impostor_sq: f32::INFINITY,
+                                legacy_lod: lod_distance,
+                                legacy_impostor: impostor_distance,
+                            },
+                        );
+                        band.retain(|p| p.far == 0.0 || p.far > tree_far);
+                        for p in &mut band {
+                            p.near = tree_far;
+                        }
+                        band
+                    });
                     if hier && kind_shadow[k] <= 0.0 {
-                        parts[k] = Some(Vec::new());
+                        parts[k] = Some(far_band);
                         continue;
                     }
-                    parts[k] = Some(crate::foliage_batches::kind_parts(
+                    parts[k] = Some(far_band);
+                    parts[k].get_or_insert_with(Vec::new).extend(crate::foliage_batches::kind_parts(
                         kind,
                         &near,
                         lod.as_deref(),
@@ -10263,6 +10338,7 @@ impl<G: GameApp> Engine<G> {
                     r.remove_tree_cell(*id);
                 }
                 for (id, kind, placements) in &changes.trees {
+                    crate::tree_hier::dump_cell(*kind, placements);
                     r.set_tree_cell(*id, u32::from(*kind), placements);
                 }
             }

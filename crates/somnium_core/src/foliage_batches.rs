@@ -264,6 +264,20 @@ const TREE_BAND: usize = 7;
 /// The namespace byte, 16 bits of terrain, 24 of cell (a 131 km square of 32 m cells) and 16 of kind, so every
 /// kind a palette can hold has its own batch in a cell. The kind field carries the band in its top three bits
 /// ([`band_kind`]): kinds stop at 13 bits. Runtime only: never saved.
+/// `SOMNIUM_TREE_COPIES=<n>` (a test dial, 4 Dec 2026): every painted copy is drawn n times, the extra ones a few
+/// metres aside at the same height (so on a slope they float or sink), to measure what a denser wood costs each
+/// path. 1 by default: the copy itself.
+fn more(m: Mat4) -> impl Iterator<Item = Mat4> {
+    static N: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("SOMNIUM_TREE_COPIES").ok().and_then(|v| v.parse().ok()).filter(|&n: &u32| n >= 1).map_or(1, |n| n.min(16))
+    });
+    (0..*N).map(move |k| {
+        // The golden angle apart, each a metre further out than the last.
+        let a = k as f32 * 2.399_963;
+        Mat4::from_translation(glam::Vec3::new(a.cos(), 0.0, a.sin()) * (k as f32 * (3.0 + k as f32)).min(12.0)) * m
+    })
+}
+
 fn batch_id(terrain: u32, cell: u32, kind: u16) -> u64 {
     ID_SPACE | (u64::from(terrain & 0xFFFF) << 40) | (u64::from(cell & 0xFF_FFFF) << 16) | u64::from(kind)
 }
@@ -322,6 +336,7 @@ impl FoliageBatches {
         let mut signature = vec![0u64; parts.len()];
         let mut farthest = 0.0f32;
         let hier = |kind: usize| self.hier.get(kind).copied().unwrap_or(false);
+        let tree_far = somnium_renderer::pass::tree::far_edge();
         let mut base = 0xcbf2_9ce4_8422_2325u64 ^ revision.rotate_left(13) ^ instances.len() as u64;
         for value in model.to_cols_array() {
             mix(&mut base, value.to_bits());
@@ -393,7 +408,7 @@ impl FoliageBatches {
                         .iter()
                         .map(|&i| &instances[i as usize])
                         .filter(|inst| inst.scale > 0.0)
-                        .map(place)
+                        .flat_map(|inst| more(place(inst)))
                         .collect();
                     self.changes.trees.push((batch_id(terrain, cell as u32, key.2), kind, placements));
                 }
@@ -441,8 +456,17 @@ impl FoliageBatches {
             for (band, (near, far, band_parts)) in groups.iter().enumerate().take(TREE_BAND) {
                 // An edge with another band beyond it is a hand-over: the copies near it go in both bands, this one
                 // fading them out past its far edge, or in past its near edge (never both: a middle band fades in).
+                // `SOMNIUM_TREE_FAR`: a tree renderer kind's impostor band (app.rs: from that distance, casting
+                // nothing) is drawn as ever, fading in as the tree renderer's own tree goes out (tree_select.wgsl
+                // `far_share`).
+                // ponytail: told from a shadow band by its edge and by casting nothing; a flag on the band if a
+                // kind's LOD distance ever equals the edge and its shadows are off.
+                let drawn = tree_far > 0.0
+                    && *near == tree_far
+                    && hier(usize::from(kind))
+                    && band_parts.iter().all(|p| !p.casts_shadow);
                 let fade_out = *far > 0.0 && groups.iter().any(|(n, _, _)| n == far);
-                let fade_in = *near > 0.0 && groups.iter().any(|(_, f, _)| f == near);
+                let fade_in = drawn || (*near > 0.0 && groups.iter().any(|(_, f, _)| f == near));
                 let lo = if fade_in { *near - HANDOVER } else { *near };
                 let hi = if fade_out { *far + HANDOVER } else { *far };
                 let fade = if fade_in { -*near } else if fade_out { *far } else { 0.0 };
@@ -495,10 +519,10 @@ impl FoliageBatches {
                             .filter(|i| whole || inside(i))
                             .map(|&i| &instances[i as usize])
                             .filter(|inst| inst.scale > 0.0)
-                            .map(place)
+                            .flat_map(|inst| more(place(inst)))
                             .collect();
                         let n = placements.len() as u32;
-                        let to = if hier(usize::from(kind)) { &mut self.changes.shadow_set } else { &mut self.changes.set };
+                        let to = if hier(usize::from(kind)) && !drawn { &mut self.changes.shadow_set } else { &mut self.changes.set };
                         to.push((batch_id(terrain, cell, key.2), InstanceBatch { parts: band_parts.clone(), placements, fade }));
                         n
                     }

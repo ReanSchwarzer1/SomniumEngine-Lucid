@@ -77,6 +77,20 @@ fn env_strength(name: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
+/// The far-detail rail from `SOMNIUM_TERRAIN_FAR_DETAIL`'s value (`terrain_far_detail_band` in WGSL, carried in
+/// `GpuTerrainMaterial::strata[3]`): unset, 0 or unparseable is off and the shader skips its reads; up to 1 scales the
+/// first band (the strongest layer read again at 0.27 of its tiling, in over 40-160 m); 1 to 2 brings in the second
+/// (0.073 of the tiling, 350-900 m).
+fn far_detail_rail(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 2.0))
+}
+
+/// [`far_detail_rail`] of the environment, read once: `gpu_material` runs per terrain per frame.
+fn far_detail() -> f32 {
+    static RAIL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *RAIL.get_or_init(|| far_detail_rail(std::env::var("SOMNIUM_TERRAIN_FAR_DETAIL").ok().as_deref()))
+}
+
 impl Default for TerrainDescriptor {
     fn default() -> Self {
         Self {
@@ -88,6 +102,59 @@ impl Default for TerrainDescriptor {
             virtual_texturing: false,
         }
     }
+}
+
+/// [`Terrain::height_gpu`]: one R32Float texel per vertex, metres above the origin, where the device filters it.
+fn upload_heights(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    heights: &[f32],
+    tx: u32,
+    tz: u32,
+    height_scale: f32,
+) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+    if !device.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("meshes do not blend into the ground: the device has no FLOAT32_FILTERABLE for the terrain heights")
+        });
+        return None;
+    }
+    if heights.len() != (tx * tz) as usize {
+        tracing::warn!(heights = heights.len(), expected = tx * tz, "a terrain's heights do not fit its grid: meshes do not blend into it");
+        return None;
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Terrain Heights"),
+        size: wgpu::Extent3d { width: tx, height: tz, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let desc = TerrainDescriptor { height_scale, ..TerrainDescriptor::default() };
+    write_height_texels(queue, &texture, heights, tx, tz, desc.height_scale);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Some((texture, view))
+}
+
+fn write_heights(queue: &wgpu::Queue, texture: &wgpu::Texture, heights: &[f32], desc: &TerrainDescriptor) {
+    let (tx, tz) = (desc.total_vertices_x(), desc.total_vertices_z());
+    if heights.len() == (tx * tz) as usize && texture.width() == tx && texture.height() == tz {
+        write_height_texels(queue, texture, heights, tx, tz, desc.height_scale);
+    }
+}
+
+fn write_height_texels(queue: &wgpu::Queue, texture: &wgpu::Texture, heights: &[f32], tx: u32, tz: u32, scale: f32) {
+    let metres: Vec<f32> = heights.iter().map(|h| h * scale).collect();
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        bytemuck::cast_slice(&metres),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(tx * 4), rows_per_image: Some(tz) },
+        wgpu::Extent3d { width: tx, height: tz, depth_or_array_layers: 1 },
+    );
 }
 
 impl TerrainDescriptor {
@@ -359,6 +426,8 @@ pub struct TerrainTextureIds {
     pub relief_normal: i32,
     /// The stack's base under the tile (`TerrainData::strata_gpu`), for strata by height; -1 when there is none.
     pub strata: i32,
+    /// Metres above the origin at every vertex (`Terrain::height_gpu`), for mesh blending; -1 when there is none.
+    pub height: i32,
 }
 
 impl Default for TerrainTextureIds {
@@ -373,6 +442,7 @@ impl Default for TerrainTextureIds {
             sky_visibility: -1,
             relief_normal: -1,
             strata: -1,
+            height: -1,
         }
     }
 }
@@ -443,6 +513,10 @@ pub struct TerrainData {
     /// horizon bake, on the same `horizon_dirty` flag — both read the
     /// heightfield and both go stale for exactly the same reasons.
     pub relief_gpu: relief::ReliefGpu,
+    /// Metres above the terrain's origin at every vertex, for meshes blending into the ground (`ground_blend.wgsl`):
+    /// R32Float, so `None` where the device cannot filter 32-bit floats, and then nothing blends. Rewritten with the
+    /// relief map, on the same `horizon_dirty` flag.
+    pub height_gpu: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// Phase TSUSHIMA-E. `SOMNIUM_TERRAIN_RELIEF=0` is the A/B rail.
     pub relief_normal: bool,
     /// Metres at which the baked relief normal has fully taken over from the
@@ -918,6 +992,14 @@ impl TerrainData {
             ),
         );
 
+        let height_gpu = upload_heights(
+            device,
+            queue,
+            &heightmap,
+            desc.total_vertices_x(),
+            desc.total_vertices_z(),
+            desc.height_scale,
+        );
         let relief_gpu = relief::upload(
             device,
             queue,
@@ -935,6 +1017,7 @@ impl TerrainData {
             macro_texture,
             macro_view,
             relief_gpu,
+            height_gpu,
             relief_normal: std::env::var("SOMNIUM_TERRAIN_RELIEF").as_deref() != Ok("0"),
             // The last cascade's far edge, matching TSUSHIMA-B's cross-fade.
             // Inside it the mesh is at a fine LOD and its own normals are
@@ -1446,7 +1529,12 @@ impl TerrainData {
                 (self.wall_mask() & 0xFFFF) as f32,
                 (self.wall_mask() >> 16) as f32,
             ],
-            strata: [-1.0, 0.0, if self.strata_ready && !self.strata_beds.is_empty() { 1.0 } else { 0.0 }, 0.0],
+            strata: [
+                -1.0,
+                0.0,
+                if self.strata_ready && !self.strata_beds.is_empty() { 1.0 } else { 0.0 },
+                far_detail(),
+            ],
         }
     }
 
@@ -1578,6 +1666,13 @@ impl TerrainData {
     /// The layers a wall may wear: the set's rock layers and its beds.
     fn wall_mask(&self) -> u32 {
         self.strata_beds.iter().fold(self.rock_mask, |m, &(slot, _)| m | (1 << slot))
+    }
+
+    /// Put the heights back on the GPU after they change (`height_gpu`).
+    fn rewrite_heights(&self, queue: &wgpu::Queue) {
+        if let Some((texture, _)) = &self.height_gpu {
+            write_heights(queue, texture, &self.heightmap, &self.desc);
+        }
     }
 
     /// Fill the heightmap with procedural FBM relief (Phase 25L).
@@ -1876,6 +1971,7 @@ impl TerrainData {
                     relief::RELIEF_SIZE,
                 ),
             );
+            self.rewrite_heights(queue);
             // The distribution, not just the timing. "Sky visibility is on"
             // and "sky visibility varies across this terrain" are different
             // claims, and only the second one can change a picture.
@@ -2293,6 +2389,7 @@ impl TerrainData {
             {
                 horizon::rewrite(queue, &self.horizon_gpu, &horizon_maps);
                 relief::rewrite(queue, &self.relief_gpu, &relief_maps);
+                self.rewrite_heights(queue);
                 self.horizon_dirty = false;
             }
             _ => self.horizon_dirty = true,
@@ -2572,6 +2669,18 @@ mod hole_collider_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Off is the default and the answer to anything that is not a number: the old path must be what a launch
+    /// without the switch draws.
+    #[test]
+    fn the_far_detail_rail_is_off_unless_asked_and_stops_at_two() {
+        for off in [None, Some("0"), Some(""), Some("on"), Some("-1"), Some("NaN"), Some("inf")] {
+            assert_eq!(far_detail_rail(off), 0.0, "{off:?}");
+        }
+        assert_eq!(far_detail_rail(Some(" 1 ")), 1.0);
+        assert_eq!(far_detail_rail(Some("1.5")), 1.5);
+        assert_eq!(far_detail_rail(Some("9")), 2.0);
+    }
 
     /// The Vela Canyon's rim chunk (heights 425..828 m, 128 m wide) from an eye on its edge at 829 m, and a level
     /// chunk from 200 m off.

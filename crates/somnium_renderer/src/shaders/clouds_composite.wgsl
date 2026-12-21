@@ -114,17 +114,40 @@ fn storm_entry(origin: vec3<f32>, dir: vec3<f32>) -> f32 {
     return nearest;
 }
 
+/// Whether the march (clouds.wgsl) saw sky anywhere in this low-resolution texel's footprint, by its own five taps.
+/// A texel that saw none had its march clamped at the ground: in front of a storm body, or with ground beyond the
+/// layer's entry, it holds a part of the cloud, with a transmittance near one.
+fn texel_saw_sky(texel: vec2<f32>, depth_dims: vec2<u32>) -> bool {
+    let footprint = vec2<f32>(depth_dims) / comp.low_size;
+    let corner = texel * footprint;
+    var taps = array<vec2<f32>, 5>(vec2(.5, .5), vec2(.1, .1), vec2(.9, .1), vec2(.1, .9), vec2(.9, .9));
+    for (var k = 0; k < 5; k = k + 1) {
+        let px = min(vec2<i32>(corner + taps[k] * footprint), vec2<i32>(depth_dims) - 1);
+        let d = textureLoad(comp_depth, px, 0);
+        if d <= 0.0 || d >= 1.0 {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// The cloud over a sky pixel: the four low-resolution texels round it, blended as a bilinear read blends them,
 /// except a texel that is centred on geometry and holds no cloud. Nothing was marched for that one (the geometry was
 /// nearer than the clouds), so it is not clear sky, and blending it in let the bare sky through: under a dark deck a
 /// bright blue fringe round every crown and in every gap between leaves (w9 stills, 11 Nov 2026). Where no such
-/// texel is among the four (open sky, and every clear sky) this is the bilinear read exactly.
+/// texel is among the four (open sky, and every clear sky) this is the bilinear read exactly. Nor is a texel whose
+/// march stopped at the ground (`texel_saw_sky`): blended into a sky pixel, its part of the cloud let the bare sky
+/// through, a bright pixel along every ridge against the storm deck (panel 3, 17 Dec 2026).
 fn sky_cloud(uv: vec2<f32>, depth_dims: vec2<u32>) -> vec4<f32> {
     let low = uv * comp.low_size - 0.5;
     let base = floor(low);
     let f = low - base;
     var colour = vec4<f32>(0.0);
     var weight_sum = 0.0;
+    // The same, keeping out only the texels nothing was marched for (the 11 Nov rule): the read where no texel near
+    // this pixel saw sky (below).
+    var colour_marched = vec4<f32>(0.0);
+    var weight_marched = 0.0;
     for (var j = 0; j < 2; j = j + 1) {
         for (var i = 0; i < 2; i = i + 1) {
             let clamped = clamp(base + vec2<f32>(f32(i), f32(j)), vec2<f32>(0.0), comp.low_size - 1.0);
@@ -132,11 +155,20 @@ fn sky_cloud(uv: vec2<f32>, depth_dims: vec2<u32>) -> vec4<f32> {
             let tap = textureSampleLevel(cloud_tex, cloud_samp, tap_uv, 0.0);
             let tap_depth = textureLoad(comp_depth, vec2<i32>(tap_uv * vec2<f32>(depth_dims)), 0);
             var w = mix(1.0 - f.x, f.x, f32(i)) * mix(1.0 - f.y, f.y, f32(j));
-            if tap_depth > 0.0 && tap_depth < 1.0 && tap.a >= 0.9999 && dot(tap.rgb, vec3<f32>(1.0)) <= 0.0 {
-                w *= 0.001;
+            var w_marched = w;
+            if tap_depth > 0.0 && tap_depth < 1.0 {
+                let unmarched = tap.a >= 0.9999 && dot(tap.rgb, vec3<f32>(1.0)) <= 0.0;
+                if unmarched {
+                    w_marched *= 0.001;
+                }
+                if unmarched || !texel_saw_sky(clamped, depth_dims) {
+                    w *= 0.001;
+                }
             }
             colour += tap * w;
             weight_sum += w;
+            colour_marched += tap * w_marched;
+            weight_marched += w_marched;
         }
     }
     if weight_sum < 0.01 {
@@ -146,6 +178,8 @@ fn sky_cloud(uv: vec2<f32>, depth_dims: vec2<u32>) -> vec4<f32> {
         // in the two rings round the four, evenly.
         var ring = vec4<f32>(0.0);
         var found = 0.0;
+        var ring_marched = vec4<f32>(0.0);
+        var found_marched = 0.0;
         for (var j = -2; j < 4; j = j + 1) {
             for (var i = -2; i < 4; i = i + 1) {
                 if i >= 0 && i < 2 && j >= 0 && j < 2 {
@@ -155,7 +189,13 @@ fn sky_cloud(uv: vec2<f32>, depth_dims: vec2<u32>) -> vec4<f32> {
                 let tap_uv = (clamped + 0.5) * comp.inv_low_size;
                 let tap = textureSampleLevel(cloud_tex, cloud_samp, tap_uv, 0.0);
                 let tap_depth = textureLoad(comp_depth, vec2<i32>(tap_uv * vec2<f32>(depth_dims)), 0);
-                if tap_depth > 0.0 && tap_depth < 1.0 && tap.a >= 0.9999 && dot(tap.rgb, vec3<f32>(1.0)) <= 0.0 {
+                let on_land = tap_depth > 0.0 && tap_depth < 1.0;
+                if on_land && tap.a >= 0.9999 && dot(tap.rgb, vec3<f32>(1.0)) <= 0.0 {
+                    continue;
+                }
+                ring_marched += tap;
+                found_marched += 1.0;
+                if on_land && !texel_saw_sky(clamped, depth_dims) {
                     continue;
                 }
                 ring += tap;
@@ -165,6 +205,16 @@ fn sky_cloud(uv: vec2<f32>, depth_dims: vec2<u32>) -> vec4<f32> {
         if found > 0.0 {
             return ring / found;
         }
+        // No texel near this pixel saw sky (a pinhole in a canopy, a sliver of horizon far from open sky): the read
+        // is the 11 Nov one, where a texel clamped at the ground keeps its part of the cloud and only the texels
+        // nothing was marched for stay out (else they diluted it toward the bare sky: the e84 review, item 7).
+        if weight_marched >= 0.01 {
+            return colour_marched / weight_marched;
+        }
+        if found_marched > 0.0 {
+            return ring_marched / found_marched;
+        }
+        return colour_marched / max(weight_marched, 1e-6);
     }
     return colour / max(weight_sum, 1e-6);
 }

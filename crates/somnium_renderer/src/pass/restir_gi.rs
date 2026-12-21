@@ -527,6 +527,11 @@ impl RestirGiPass {
                 "gi_cache_surfaces",
                 f64::from(u32::from(pass.cache_surfaces)),
             ),
+            // GI by the interpolated vertex normal (restir_gi.wgsl `gi_shading_normal`); "0" gives the face's back.
+            (
+                "gi_shading_normal",
+                f64::from(u32::from(std::env::var("SOMNIUM_GI_SHADING_NORMAL").as_deref() != Ok("0"))),
+            ),
         ];
         let make = |entry: &str, label: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

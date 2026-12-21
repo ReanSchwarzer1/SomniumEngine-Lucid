@@ -147,6 +147,7 @@ impl Shaders {
             "tone_curves.wgsl",
             "snow.wgsl",
             "standing_water.wgsl",
+            "ground_blend.wgsl",
             "game_highlight.wgsl",
             "game_highlight_mask.wgsl",
             "editor_glow.wgsl",
@@ -510,6 +511,7 @@ mod tests {
             terrain_morph_fix: true,
             fog_traced_far: true,
             sun_clip: true,
+            impostor_leaf_fresnel: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {
@@ -583,6 +585,8 @@ mod tests {
             // 19 Nov 2026: GPU grass blades rebuilt from the pool (no bindings of their own).
             "grass_pool.wgsl",
             "grass_blade.wgsl",
+            // 11 Nov 2026: meshes blending into the ground (the live terrains at binding 36; off unless asked for).
+            "ground_blend.wgsl",
         ];
         expected.sort_unstable();
         assert_eq!(

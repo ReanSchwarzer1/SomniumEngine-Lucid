@@ -653,6 +653,16 @@ pub struct CellStreamer {
     pub(crate) logged: Option<((u32, u32, u32), std::time::Instant)>,
     /// The near field's counts last written to the log (done, near: [`near_counts`]), and when.
     pub(crate) near_logged: Option<((u32, u32), std::time::Instant)>,
+    /// The near field has been all in since the first fill, as a hold counts it ([`Self::settled`]): until then the
+    /// fill's readers read on ([`fill_readers`]).
+    pub(crate) near_settled: bool,
+    /// The near field has been all in since the first fill, as a capture counts it ([`Self::in_view`]): its log line
+    /// is written.
+    pub(crate) near_in: bool,
+    /// When the first fill began, and the renderer's upload counters and the prepared-texture counts then: the log
+    /// line once the near field is in says where the time went.
+    pub(crate) fill_started: Option<std::time::Instant>,
+    pub(crate) fill_counts: (somnium_renderer::renderer::TextureUploadStats, [u32; 3]),
 }
 
 /// The readers' turnstile: a cell's sources are read side by side, and this bounds how many are being read at once
@@ -878,9 +888,14 @@ impl CellStreamer {
     /// Whether a hold counts cell `index` as in: loaded, or failed for good, so a broken file never strands it. A cell
     /// whose ground is to be read again is not in until [`GROUND_TRIES`] reads of it have failed in a row.
     pub(crate) fn settled(&self, index: usize) -> bool {
-        self.loaded.contains_key(&index)
-            || self.failed.contains_key(&index)
-            || self.ground_retries.get(&index).is_some_and(|retry| retry.failures >= GROUND_TRIES)
+        self.in_view(index) || self.ground_retries.get(&index).is_some_and(|retry| retry.failures >= GROUND_TRIES)
+    }
+
+    /// Whether cell `index` is in for a frame capture and the near field's log lines: loaded, or failed for good. A cell
+    /// whose ground is read again is a hole until it loads, however often it failed ([`Self::settled`] counts it in
+    /// after [`GROUND_TRIES`], for holds and the fill's readers: the lead's 17 Dec second review, regress-1).
+    pub(crate) fn in_view(&self, index: usize) -> bool {
+        self.loaded.contains_key(&index) || self.failed.contains_key(&index)
     }
 
     /// Whether renderer terrain `id` is a streamed tile's slot, live or retired, as of the renderer's `resets`
@@ -1315,6 +1330,7 @@ mod tests {
         // Four in a row: a missing sidecar must not strand a hold, but the reads go on, at most 30 s apart.
         streamer.ground_failed(1, "again".into(), at(7));
         assert!(streamer.settled(1) && streamer.may_read(1, at(15)));
+        assert!(!streamer.in_view(1), "a capture still waits: the tile is a hole until its ground reads");
         for failed_at in [15, 31, 61] {
             streamer.ground_failed(1, "again".into(), at(failed_at));
         }
@@ -1382,6 +1398,9 @@ mod tests {
         let schedule = method(source, "schedule_cells");
         assert!(schedule.contains("may_read(index"), "a cell waiting out a ground retry is read again every frame");
         assert!(schedule.contains("streamer.settled(index)"), "a hold is ready over a tile whose ground is retried");
+        let counts = method(source, "log_cell_counts");
+        assert!(counts.contains("streamer.in_view(i)"), "a capture would fire over a tile whose ground is retried");
+        assert!(counts.contains("held == near"), "a missing sidecar would hold the fill's readers open for good");
     }
 
     #[test]

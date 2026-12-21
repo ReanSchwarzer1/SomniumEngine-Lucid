@@ -103,7 +103,7 @@ impl EntityClipboard {
     }
 }
 
-fn has_selected_ancestor(world: &World, entity: Entity, selection: &[Entity]) -> bool {
+pub(crate) fn has_selected_ancestor(world: &World, entity: Entity, selection: &[Entity]) -> bool {
     let mut cursor = parent_of(world, entity);
     while let Some(current) = cursor {
         if selection.contains(&current) {
@@ -392,6 +392,21 @@ mod tests {
     use super::*;
     use crate::editor_commands::UndoStack;
     use crate::{MeshComponent, Name, Transform, WorldTransform};
+
+    /// A model and one of its parts selected, the part primary (a Ctrl+click): the copy is the model's alone, so the
+    /// part's handle has no copy of its own to drag, and Alt+drag refuses it (`copy_for_drag`; review of 17 Dec 15:15).
+    #[test]
+    fn a_part_under_its_selected_model_is_no_copy_root_so_alt_drag_refuses_its_handle() {
+        let mut world = World::new();
+        let model = world.spawn((Name::new("model"), Transform::default()));
+        let part = world.spawn((Name::new("part"), Transform::from_translation(glam::Vec3::X), Parent { entity: model }));
+        let selection = [model, part];
+        assert!(has_selected_ancestor(&world, part, &selection), "the part's handle is refused");
+        assert!(!has_selected_ancestor(&world, model, &selection), "the model's own handle copies");
+        assert!(!has_selected_ancestor(&world, part, &[part]), "a part selected alone copies");
+        let roots: Vec<Entity> = EntityClipboard::copy(&world, &selection).roots.iter().map(|node| node.source).collect();
+        assert_eq!(roots, vec![model], "the copy is the model's, with the part inside it");
+    }
 
     #[test]
     fn copy_remaps_generic_and_script_targets_with_distinct_redo_stable_attachments() {

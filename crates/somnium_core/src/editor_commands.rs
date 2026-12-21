@@ -858,6 +858,7 @@ impl EntitySnapshot {
     pub fn respawn(self, world: &mut World) -> Entity {
         let reflected = self.reflected.clone();
         let parent = self.parent;
+        let children = self.children;
         let spline = self.spline.clone();
         let blockout = self.blockout;
         let prefab = self.prefab.clone();
@@ -877,6 +878,14 @@ impl EntitySnapshot {
         }
         if let Some(parent) = parent {
             let _ = world.insert_component(entity, parent);
+        }
+        // The snapshot's Children, on every kind of entity as its Parent: `respawn_core` spawns them with the audio and
+        // terrain kinds only, so a plain root (a dropped model, a house) came back from a Delete's undo without the
+        // list its parts are pushed onto, and the selection glow, and all else that walks Children, missed them.
+        if let Some(children) = children
+            && world.get::<Children>(entity).is_none()
+        {
+            let _ = world.insert_component(entity, children);
         }
         if let Some(spline) = spline {
             let _ = world.insert_component(entity, spline);
@@ -1254,37 +1263,55 @@ impl EditorCommand for CreateLandscapeCmd {
 pub struct CreateModelCmd {
     root: EntitySnapshot,
     parts: Vec<EntitySnapshot>,
-    spawned: Vec<u32>,
 }
 
 impl CreateModelCmd {
     pub fn new(root: EntitySnapshot, parts: Vec<EntitySnapshot>) -> Self {
-        Self { root, parts, spawned: Vec::new() }
+        Self { root, parts }
     }
 }
 
 impl EditorCommand for CreateModelCmd {
     fn execute(&mut self, world: &mut World, selected: &mut Option<Entity>) {
-        let root = self.root.clone().respawn(world);
-        // `respawn` keeps a snapshot's Children on only a few kinds of entity, so the root is given its own here, as
-        // the clipboard's paste does. Without it the parts point at the root, but the root does not list them.
-        let _ = world.insert_component(root, Children::empty());
-        self.spawned = vec![root.index()];
+        // An empty list for the parts to be pushed onto, as a Delete's undo gives its roots.
+        let root = EntitySnapshot { children: Some(Children::empty()), ..self.root.clone() }.respawn(world);
+        // The root keeps one persistent id from its first drop on: undo finds the model by it, not by entity indices
+        // another spawn may hold by then (cell streaming), and a Delete redone after this redo finds the root again.
+        if self.root.persistent_id.is_none() {
+            self.root.persistent_id = world.ensure_persistent_id(root).ok();
+        }
         for part in &self.parts {
             let mut part = part.clone();
             part.parent = Some(Parent { entity: root });
             let part = part.respawn(world);
+            // Sixteen at most: the rest are under the root by `Parent`, which the glow, Delete and the outliner read.
             if let Some(children) = world.get_mut::<Children>(root) {
-                children.push(part);
+                let _ = children.push(part);
             }
-            self.spawned.push(part.index());
         }
         *selected = Some(root);
     }
 
     fn undo(&mut self, world: &mut World, selected: &mut Option<Entity>) {
-        for index in self.spawned.drain(..).rev() {
-            if let Some(entity) = world.find_entity_by_index(index) {
+        // The root by its id, and everything under it by `Parent`, as a Delete takes it.
+        if let Some(root) = self.root.persistent_id.and_then(|id| world.entity_by_persistent_id(id)) {
+            let mut under: std::collections::HashMap<Entity, Vec<Entity>> = std::collections::HashMap::new();
+            for (entity, parent) in world.iter_with::<Parent>() {
+                under.entry(parent.entity).or_default().push(entity);
+            }
+            let mut doomed = vec![root];
+            let mut seen: std::collections::HashSet<Entity> = doomed.iter().copied().collect();
+            let mut next = 0;
+            while next < doomed.len() {
+                let owner = doomed[next];
+                for &kid in under.get(&owner).map(Vec::as_slice).unwrap_or_default() {
+                    if seen.insert(kid) {
+                        doomed.push(kid);
+                    }
+                }
+                next += 1;
+            }
+            for entity in doomed.into_iter().rev() {
                 world.despawn(entity);
             }
         }
@@ -2487,6 +2514,59 @@ mod landscape_tests {
         assert!(undo.redo(&mut world, &mut selected));
         assert_eq!(world.entities().count(), before + 4);
         one_object(&world, selected);
+    }
+
+    /// Delete takes a dropped model whole, and its undo brings it back as one object: the root lists its parts again,
+    /// so the selection glows on all of them (17 Dec: after Delete and Ctrl+Z the bottles' root listed none).
+    #[test]
+    fn a_deleted_model_comes_back_from_undo_with_its_parts_listed() {
+        let mut world = World::new();
+        let mut selected = None;
+        let mut undo = UndoStack::new(8);
+        let before = world.entities().count();
+        let snapshot = |name: &str| EntitySnapshot { name: Some(Name::new(name)), ..EntitySnapshot::default() };
+        let parts = (0..3).map(|i| snapshot(&format!("part{i}"))).collect();
+        undo.push(Box::new(CreateModelCmd::new(snapshot("Bottles"), parts)), &mut world, &mut selected);
+        let root = selected.expect("the dropped model is selected");
+        undo.push(Box::new(DeleteSubtreesCmd::new(&mut world, &[root])), &mut world, &mut selected);
+        assert_eq!(world.entities().count(), before, "Delete takes the root and every part");
+
+        assert!(undo.undo(&mut world, &mut selected));
+        assert_eq!(world.entities().count(), before + 4);
+        let root = selected.expect("the undo selects the model again");
+        let children = world.get::<Children>(root).expect("the root lists its parts again");
+        assert_eq!(children.as_slice().len(), 3);
+        for part in children.as_slice() {
+            assert_eq!(world.get::<Parent>(*part).map(|p| p.entity), Some(root), "each part is under the root");
+        }
+    }
+
+    /// Undo and redo find a dropped model by its root's persistent id (the e84 review's #1): an undo never takes what
+    /// another spawn put in the entity indices a Delete freed (cell streaming), and Ctrl+Z twice then Ctrl+Y twice ends
+    /// with the model deleted, as the history says.
+    #[test]
+    fn a_dropped_model_is_found_by_its_id_through_undo_and_redo() {
+        let mut world = World::new();
+        let mut selected = None;
+        let mut undo = UndoStack::new(8);
+        let before = world.entities().count();
+        let snapshot = |name: &str| EntitySnapshot { name: Some(Name::new(name)), ..EntitySnapshot::default() };
+        let parts = (0..3).map(|i| snapshot(&format!("part{i}"))).collect();
+        undo.push(Box::new(CreateModelCmd::new(snapshot("Bottles"), parts)), &mut world, &mut selected);
+        let root = selected.expect("the dropped model is selected");
+        undo.push(Box::new(DeleteSubtreesCmd::new(&mut world, &[root])), &mut world, &mut selected);
+        // Streaming takes the indices the Delete freed.
+        let streamed: Vec<Entity> = (0..4).map(|i| snapshot(&format!("streamed{i}")).respawn(&mut world)).collect();
+
+        assert!(undo.undo(&mut world, &mut selected));
+        assert!(undo.undo(&mut world, &mut selected));
+        assert!(streamed.iter().all(|e| world.is_alive(*e)), "undoing the drop leaves what streaming spawned");
+        assert_eq!(world.entities().count(), before + 4, "and takes the whole model");
+
+        assert!(undo.redo(&mut world, &mut selected));
+        assert!(undo.redo(&mut world, &mut selected));
+        assert_eq!(world.entities().count(), before + 4, "the redone Delete takes the model again");
+        assert!(streamed.iter().all(|e| world.is_alive(*e)));
     }
 
     /// An empty group is a no-op, so a drop that resolved to nothing cannot

@@ -277,7 +277,9 @@ pub(crate) fn command_popup_items(
             let btn = ButtonBuilder::new(
                 WidgetBuilder::new()
                     .with_height(theme::active().density.row_tree)
-                    .with_background(theme::TRANSPARENT),
+                    .with_background(theme::TRANSPARENT)
+                    // What the row does, on hover; a row that cannot run says why instead (`refresh_menu_rows`).
+                    .with_tooltip(command.help),
             )
             .build();
             let bh = ui.add_node(btn, stack_h);
@@ -302,7 +304,7 @@ pub(crate) fn command_popup_items(
             .with_text(command.label)
             .with_font_size(12.0)
             .with_font_id(font_id)
-            .with_color(theme::active().semantic.text.primary.bytes())
+            // No colour of its own: the row's ink, which greys when the row cannot run (`refresh_menu_rows`).
             .build();
             ui.add_node(lbl, bh);
             if let Some(chord) = command.default_binding {

@@ -40,9 +40,10 @@ use winit::window::Window;
 /// per-cluster culling can ever recover.
 const MAX_INSTANCES_FOR_CLUSTERING: u32 = 8;
 
-/// Imported texture uploads since the counters were last read: BC7 chains read
-/// from the cache, encoded during the upload (slow: a level not warmed with
+/// Imported texture uploads this renderer has made: BC7 chains read from the
+/// cache, encoded during the upload (slow: a level not warmed with
 /// `examples/warm_texture_cache.rs`), kept RGBA8, and the time the upload took.
+/// They only grow; a log takes the difference over what it measures (`-`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextureUploadStats {
     pub cached: u32,
@@ -54,6 +55,30 @@ pub struct TextureUploadStats {
     pub key_ms: f64,
     /// Meshes uploaded by `upload_scene_for`: meshlets, geometry pool, BLAS.
     pub mesh_ms: f64,
+    /// Of `mesh_ms`, the BLAS each mesh is given for ray tracing (made here, built on the GPU later).
+    pub blas_ms: f64,
+    /// Chains read here, on the thread that draws, for textures whose reader left the chain unread as held and which
+    /// were let go before this upload (the held/evict race of the 17 Dec review).
+    pub late_chains: u32,
+}
+
+impl std::ops::Sub for TextureUploadStats {
+    type Output = Self;
+
+    /// What the uploads since `before` added.
+    fn sub(self, before: Self) -> Self {
+        Self {
+            cached: self.cached.saturating_sub(before.cached),
+            encoded: self.encoded.saturating_sub(before.encoded),
+            uncompressed: self.uncompressed.saturating_sub(before.uncompressed),
+            encode_ms: self.encode_ms - before.encode_ms,
+            upload_ms: self.upload_ms - before.upload_ms,
+            key_ms: self.key_ms - before.key_ms,
+            mesh_ms: self.mesh_ms - before.mesh_ms,
+            blas_ms: self.blas_ms - before.blas_ms,
+            late_chains: self.late_chains.saturating_sub(before.late_chains),
+        }
+    }
 }
 
 /// Everything the ECS layer needs to spawn one entity from an uploaded scene node.
@@ -124,11 +149,49 @@ struct FrameViewState {
     overlays: bool,
 }
 
-/// `SOMNIUM_SURFACES_AB=captures` (proof stills): photoreal's surface changes on the ground, the macro tier fading with
-/// distance and steep ground wearing its own bed's rock, are off until the run's first capture is written, then on,
-/// off, ... by each one written. A walk naming every view twice shoots each pair, before and after, in one launch (one
-/// launch per turn at Sunscar's window lock, 11 Nov 2026). `=1` (cost) turns them off in the frame=120, 360, ... blocks
-/// of a run with SOMNIUM_PROFILE_EVERY=120, as SOMNIUM_SNOW_AB.
+/// How far a blended band's occlusion and traced share of the sky open toward the open sky (`ground_blend.wgsl`
+/// `ground_blend_open`). A quarter: with the band's albedo right (no mesh wetness on it, step 1) the wall face's own
+/// traced sky at its foot is about the ground's there, and opening it fully gave the band 2.6 times the soil's sky
+/// light, bluer (step 0's ambient view at the piazza, 12 Nov). The city's proofs check it (MESH_BLENDING.md 6).
+const GROUND_BLEND_OPEN: f32 = 0.25;
+
+/// The band's top line (`ground_blend.wgsl` `GroundBlendList::edge`), each as a share of the band's reach: how much
+/// of it the fade takes, how far the noise moves the line (1 is half the reach either way), how much higher the soil
+/// lies in the mesh's own joints, and how much of the reach an upright face takes (soil does not climb a wall: a
+/// third of a wall's 0.3 m is a hand high). Soil is opaque, so the fade is short; a proof tries others by pair of
+/// captures (SOMNIUM_GROUND_BLEND_EDGES, _RAGGED, _JOINTS, _UPRIGHT, as SOMNIUM_GROUND_BLEND_OPENS).
+const GROUND_BLEND_EDGE: [f32; 4] = [0.12, 1.0, 0.3, 0.33];
+
+/// How the band's ground is filtered (`ground_blend.wgsl` `GroundBlendList::foot.x`): 1 with the ground's own texture
+/// footprint at the fold point, as the ground beside the foot is filtered; 0 with the fold's, the wall's pixel laid on
+/// the ground, which let the gravel's stones through sharper than the soil beside it shows them (20 Nov). A proof
+/// tries both by pair of captures (SOMNIUM_GROUND_BLEND_FOOTPRINTS=0,1).
+const GROUND_BLEND_FOOTPRINT: f32 = 1.0;
+
+/// How far along the face the band's ground is taken, in metres (`GroundBlendList::foot.y`), at the same distance out:
+/// folded straight out, the band was the mirror image of the strip of ground in front of the foot, each pebble twice
+/// at 2 m (20 Nov). A proof tries others by pair of captures (SOMNIUM_GROUND_BLEND_SIDES=0,0.6).
+const GROUND_BLEND_SIDE: f32 = 0.6;
+
+/// `SOMNIUM_SHADING_DEBUG_CYCLE=0,2,3`: the shading debug view for this pair of captures (proof stills, as
+/// SOMNIUM_GROUND_BLEND_OPENS), the list wrapping round; `None` when it is unset.
+fn debug_cycle_view() -> Option<f32> {
+    static DEBUGS: std::sync::LazyLock<Option<Vec<f32>>> =
+        std::sync::LazyLock::new(|| env_floats("SOMNIUM_SHADING_DEBUG_CYCLE"));
+    DEBUGS.as_ref().map(|views| views[(crate::capture::captures_written() / 2) % views.len()])
+}
+
+/// A comma list of numbers from the environment, or `None` when it is unset or holds none.
+fn env_floats(name: &str) -> Option<Vec<f32>> {
+    let list: Vec<f32> = std::env::var(name).ok()?.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// `SOMNIUM_SURFACES_AB=captures` (proof stills): photoreal's surface changes, meshes blending into the ground, the
+/// macro tier fading with distance and steep ground wearing its own bed's rock, are off until the run's first capture is
+/// written, then on, off, ... by each one written. A walk naming every view twice shoots each pair, before and after, in
+/// one launch (one launch per turn at Sunscar's window lock, 11 Nov 2026). `=1` (cost) turns them off in the frame=120,
+/// 360, ... blocks of a run with SOMNIUM_PROFILE_EVERY=120, as SOMNIUM_SNOW_AB.
 fn surfaces_ab_off(frame: u64) -> bool {
     static AB: std::sync::LazyLock<u8> =
         std::sync::LazyLock::new(|| match std::env::var("SOMNIUM_SURFACES_AB").as_deref() {
@@ -414,6 +477,9 @@ pub struct SomniumRenderer {
     /// (all zero is none), and its project path as last asked for.
     pub snow_map_params: [f32; 8],
     pub snow_map_source: String,
+    /// The scene's height, in metres, within which meshes blend into the ground where their material says nothing
+    /// (`ground_blend.wgsl`, PostProcess `ground_blend_m`); 0 is off.
+    pub ground_blend_default: f32,
     /// Last frame's [`surfaces_ab_off`], so a clipmap regenerates when its fade flips.
     surfaces_ab_was_off: bool,
     /// Radial vignette strength (0 = off, 1 = default, higher = stronger).
@@ -1764,6 +1830,7 @@ impl SomniumRenderer {
             aerosol_asked: 1.0,
             snow_map_params: [0.0; 8],
             snow_map_source: String::new(),
+            ground_blend_default: 0.0,
             surfaces_ab_was_off: false,
             vignette_strength: 0.0,
             chromatic_aberration: 0.0,
@@ -2179,7 +2246,7 @@ impl SomniumRenderer {
             .filter(|&index| crate::imported_bc::compressible(scene.textures[index].width, scene.textures[index].height))
             .map(|index| {
                 let tex = &scene.textures[index];
-                (index, imported_texture_key(tex, colour[index]), crate::imported_bc::has_alpha(&tex.data))
+                (index, imported_texture_key(tex, colour[index]), crate::imported_bc::has_alpha(&texels(tex).0))
             })
             .collect();
         // One job per key: two threads storing the same key would share its temporary file.
@@ -2197,8 +2264,11 @@ impl SomniumRenderer {
         }
         jobs.par_iter().for_each(|&(index, key, alpha)| {
             let tex = &scene.textures[index];
-            let blocks = crate::imported_bc::encode(&build_mip_chain(&tex.data, tex.width, tex.height), alpha);
-            crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+            let (pixels, stand_in) = texels(tex);
+            if !stand_in {
+                let blocks = crate::imported_bc::encode(&build_mip_chain(&pixels, tex.width, tex.height), alpha);
+                crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+            }
         });
         (jobs.len(), cached)
     }
@@ -2230,20 +2300,45 @@ impl SomniumRenderer {
             .par_iter()
             .map(|&index| {
                 let tex = &scene.textures[index];
-                let key = imported_texture_key(tex, is_colour[index]);
-                let chain = (compressing && crate::imported_bc::compressible(tex.width, tex.height)).then(|| {
-                    let alpha = crate::imported_bc::has_alpha(&tex.data);
+                let colour = is_colour[index];
+                let compress = compressing && crate::imported_bc::compressible(tex.width, tex.height);
+                // An image file this run has keyed: its key and alpha are known, and its chain is read only if no
+                // texture holds it yet ([`crate::imported_bc::known`]). A streamed load did not even decode it.
+                if let Some(file) = tex.file.as_ref().filter(|_| compress)
+                    && let Some((key, alpha)) = crate::imported_bc::known(file, colour)
+                {
+                    if crate::imported_bc::held(&key) {
+                        crate::imported_bc::count_prepared(true, true);
+                        return (index, key, Some((alpha, None)));
+                    }
+                    if let Some(blocks) = crate::imported_bc::load(&key, tex.width, tex.height, alpha) {
+                        crate::imported_bc::count_prepared(true, false);
+                        return (index, key, Some((alpha, Some(blocks))));
+                    }
+                    // Gone from the cache: keyed and compressed again below.
+                }
+                crate::imported_bc::count_prepared(false, false);
+                let (texels, stand_in) = texels(tex);
+                let key = content_key(tex.width, tex.height, colour, &texels);
+                let chain = compress.then(|| {
+                    let alpha = crate::imported_bc::has_alpha(&texels);
                     // A texture the cache has never seen is compressed here, on the thread that prepares it, and
                     // kept. Left to the upload it stalled the thread that draws for most of a second a texture: a
                     // start after sessions had changed 74 of Monargent's spent 58 s of its fill on them, and each
                     // new texture met on a walk was a frozen frame (Sunscar, 12 Nov 2026).
                     let blocks = crate::imported_bc::load(&key, tex.width, tex.height, alpha).unwrap_or_else(|| {
-                        let blocks = crate::imported_bc::encode(&build_mip_chain(&tex.data, tex.width, tex.height), alpha);
-                        crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+                        let blocks = crate::imported_bc::encode(&build_mip_chain(&texels, tex.width, tex.height), alpha);
+                        if !stand_in {
+                            crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+                        }
                         blocks
                     });
                     (alpha, Some(blocks))
                 });
+                // A stand-in for a file that no longer decodes is never known as that file's pixels.
+                if !stand_in && let (Some(file), Some((alpha, _))) = (&tex.file, &chain) {
+                    crate::imported_bc::know(file, colour, key, *alpha, (tex.width, tex.height));
+                }
                 (index, key, chain)
             })
             .collect()
@@ -2416,7 +2511,7 @@ impl SomniumRenderer {
                         detile: if mat.detile { 1.0 } else { 0.0 },
                         wind: [mat.wind_bend, mat.wind_flutter],
                         subsurface: mat.subsurface,
-                        reserved: 0.0,
+                        reserved: mat.ground_blend,
                     },
                 );
                 // Phase 17D: remember double-sidedness so the visibility pass can
@@ -2492,7 +2587,13 @@ impl SomniumRenderer {
                     continue;
                 }
                 self.imported_texture_refs.remove(&slot);
-                self.imported_texture_slots.retain(|_, live| *live != slot);
+                self.imported_texture_slots.retain(|key, live| {
+                    let keep = *live != slot;
+                    if !keep {
+                        crate::imported_bc::let_go(key);
+                    }
+                    keep
+                });
                 if self.texture_pool.release(slot as u32) {
                     self.global_pool.clear_slot(slot as usize);
                     textures += 1;
@@ -2556,10 +2657,18 @@ impl SomniumRenderer {
             && crate::imported_bc::compressible(tex.width, tex.height);
         // (width, height, bytes) per level: BC7 blocks, or RGBA8 texels.
         let levels: Vec<(u32, u32, Vec<u8>)> = if compressed {
-            let (alpha, cached) = chain.unwrap_or_else(|| {
-                let alpha = crate::imported_bc::has_alpha(&tex.data);
-                (alpha, crate::imported_bc::load(&key, tex.width, tex.height, alpha))
-            });
+            let (alpha, cached) = match chain {
+                Some((alpha, Some(blocks))) => (alpha, Some(blocks)),
+                // Left unread by its reader as held: let go since, so read here.
+                Some((alpha, None)) => {
+                    self.texture_upload_stats.late_chains += 1;
+                    (alpha, crate::imported_bc::load(&key, tex.width, tex.height, alpha))
+                }
+                None => {
+                    let alpha = crate::imported_bc::has_alpha(&texels(tex).0);
+                    (alpha, crate::imported_bc::load(&key, tex.width, tex.height, alpha))
+                }
+            };
             let blocks = match cached {
                 Some(blocks) => {
                     self.texture_upload_stats.cached += 1;
@@ -2570,8 +2679,14 @@ impl SomniumRenderer {
                     // the sampler asks for trilinear filtering but a single level
                     // leaves nothing to filter between.
                     let encoding = std::time::Instant::now();
-                    let blocks = crate::imported_bc::encode(&build_mip_chain(&tex.data, tex.width, tex.height), alpha);
-                    crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+                    let (pixels, stand_in) = texels(tex);
+                    let blocks = crate::imported_bc::encode(&build_mip_chain(&pixels, tex.width, tex.height), alpha);
+                    // Kept only under the key of the pixels it was made from. A reader that left the chain unread took
+                    // the key from the file it named: changed since, or no longer decoding (magenta), it would put
+                    // another image under that key for every later run (the 17 Dec review, key-identity-2).
+                    if !stand_in && content_key(tex.width, tex.height, colour, &pixels) == key {
+                        crate::imported_bc::store(&key, tex.width, tex.height, alpha, &blocks);
+                    }
                     self.texture_upload_stats.encoded += 1;
                     self.texture_upload_stats.encode_ms += encoding.elapsed().as_secs_f64() * 1000.0;
                     blocks
@@ -2588,7 +2703,7 @@ impl SomniumRenderer {
                 .collect()
         } else {
             self.texture_upload_stats.uncompressed += 1;
-            build_mip_chain(&tex.data, tex.width, tex.height)
+            build_mip_chain(&texels(tex).0, tex.width, tex.height)
         };
         let format = match (compressed, colour) {
             (true, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
@@ -2649,6 +2764,7 @@ impl SomniumRenderer {
         let view = wgpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let slot = self.add_texture(ctx, view) as i32;
         self.imported_texture_slots.insert(key, slot);
+        crate::imported_bc::hold(key);
         self.texture_upload_stats.upload_ms += started.elapsed().as_secs_f64() * 1000.0;
         slot
     }
@@ -2752,6 +2868,7 @@ impl SomniumRenderer {
                 // instances place it in the world. Not for an ordered mesh (a tree hierarchy holds every level of
                 // the tree at once: `geometry::prepare_mesh_ordered`).
                 if !ordered {
+                    let registering = std::time::Instant::now();
                     self.raytrace_pass.register_mesh(
                         &ctx.device,
                         alloc.vertex_offset,
@@ -2759,6 +2876,7 @@ impl SomniumRenderer {
                         alloc.index_offset,
                         alloc.index_count,
                     );
+                    self.texture_upload_stats.blas_ms += registering.elapsed().as_secs_f64() * 1000.0;
                 }
                 alloc
             })
@@ -3820,7 +3938,7 @@ impl SomniumRenderer {
             // Flat parts (litter, floor cards) and opaque copies the top level traces: with the traced sun the
             // cascades skip them (`flat_caster`, `rays_shade_opaque`). Marked by casts = 2 (`GpuSlot::shadow[1]`).
             let flat = bounds.is_some_and(|(min, max)| {
-                part.local.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < FLAT_CASTER_M
+                part.local.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < flat_caster_m()
             });
             if flat {
                 for slot in &mut slots[first..] {
@@ -3896,7 +4014,7 @@ impl SomniumRenderer {
             // A run draws every copy at once: the cascades may skip it if it is flat, or if the top level traces all
             // of its copies (casts = 2, `GpuSlot::shadow[1]`).
             let flat = bounds.is_some_and(|(min, max)| {
-                part.local.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < FLAT_CASTER_M
+                part.local.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < flat_caster_m()
             });
             if flat
                 || (!cutout && traced.iter().filter(|c| c.slot as usize >= start).count() == batch.placements.len())
@@ -3942,6 +4060,12 @@ impl SomniumRenderer {
     /// set, or the tree renderer is off.
     pub fn set_tree_cell(&mut self, id: u64, variant: u32, placements: &[glam::Mat4]) -> bool {
         self.tree_pass.as_mut().is_some_and(|trees| trees.set_cell(id, variant, placements))
+    }
+
+    /// Set forest patch `index` (`pass/tree.rs` `set_patch`): model `variant` at `at` stands for the `cooked` trees
+    /// of the square `key`. False when that model is not set, the square has a patch, or the tree renderer is off.
+    pub fn set_tree_patch(&mut self, index: u32, variant: u32, at: glam::Vec3, key: (i32, i32), cooked: u32) -> bool {
+        self.tree_pass.as_mut().is_some_and(|trees| trees.set_patch(index, variant, at, key, cooked))
     }
 
     /// Remove tree cell `id`. Returns whether there was one.
@@ -4259,6 +4383,10 @@ impl SomniumRenderer {
         ids.relief_normal = self.add_terrain_texture(ctx, terrain.relief_gpu.view.clone()) as i32;
         ids.strata = terrain
             .strata_gpu
+            .as_ref()
+            .map_or(-1, |(_, view)| self.add_terrain_texture(ctx, view.clone()) as i32);
+        ids.height = terrain
+            .height_gpu
             .as_ref()
             .map_or(-1, |(_, view)| self.add_terrain_texture(ctx, view.clone()) as i32);
         let hero = crate::terrain::textures::TERRAIN_HERO_LAYERS;
@@ -5436,6 +5564,10 @@ impl SomniumRenderer {
         if let Some(debug_view) = view.debug_view {
             self.shading_debug = debug_view as f32;
         }
+        // After the view's own, which would put it back every frame.
+        if let Some(debug_view) = debug_cycle_view() {
+            self.shading_debug = debug_view;
+        }
         self.editor_overlays_enabled = self.frame_view_state.overlays && view.overlays;
     }
 
@@ -5507,6 +5639,10 @@ impl SomniumRenderer {
         // already wrote the sun. `active()` is the CPU's "this frame's vis
         // target is live" flag.
         let mut shading_mode = self.shading_mode;
+        // `SOMNIUM_VERTEX_TANGENTS=1`: a normal map's frame from the corners' own tangents (geometry.rs).
+        if crate::geometry::vertex_tangents_on() {
+            shading_mode |= 2048;
+        }
         if self.restir_pass.active() && self.raytrace_pass.tlas().is_some() {
             shading_mode |= 16;
         }
@@ -5534,6 +5670,14 @@ impl SomniumRenderer {
         }
         if self.brdf_micro_shadow {
             shading_mode |= 256;
+        }
+        // What the cascades still shadow under the traced sun takes the sun's penumbra (`cascade_penumbra_shadow`).
+        if shading_mode & 16 != 0 && cascade_penumbra() {
+            shading_mode |= 1024;
+        }
+        // Far ground wears the tiles' far detail (`apply_far_ground_detail`).
+        if far_ground_detail() {
+            shading_mode |= 4096;
         }
         shading_mode |= ((self.light_ramp.clamp(0.0, 1.0) * 255.0).round() as u32) << 24;
         crate::cluster::keep_most_seen(&mut self.local_lights, self.camera_pos);
@@ -5695,7 +5839,9 @@ impl SomniumRenderer {
         }
         let gpu_light = GpuDirectionalLight {
             direction: self.light_direction.to_array(),
-            _pad0: 0.0,
+            // The cascades' depth epsilon in metres, under the traced sun only (`shadow_bias_m`, shading.wgsl): there
+            // they hold the small casters whose contact the constant epsilon swallowed. 0 keeps the constant.
+            _pad0: if self.restir_pass.active() && self.raytrace_pass.tlas().is_some() { cascade_bias_m() } else { 0.0 },
             color: self.light_color.to_array(),
             sky_above_air: f32::from(u8::from(self.sky_above_air)),
             view_proj: std::array::from_fn(|i| cascades[i].view_proj.to_cols_array_2d()),
@@ -5970,6 +6116,96 @@ impl SomniumRenderer {
             self.terrain_materials
                 .write(&ctx.queue, terrain_index, &mat);
         }
+        // Meshes blending into the ground (ground_blend.wgsl): the live terrains' rectangles, heights and indices.
+        // ponytail: a terrain's model is a translation (Sunscar's tiles); a turned or scaled one needs its inverse.
+        const HEAD: usize = 12;
+        let mut ground = [0.0f32; crate::pass::shading::GROUND_BLEND_FLOATS];
+        let mut count = 0;
+        for &(id, model) in &self.terrain_queue {
+            let Some(terrain) = self.terrains.get(id as usize) else {
+                continue;
+            };
+            if terrain.texture_ids.height < 0 || count == 32 {
+                continue;
+            }
+            let [wx, wz] = terrain.desc.world_size();
+            let o = model.w_axis;
+            ground[HEAD + count * 12..HEAD + (count + 1) * 12].copy_from_slice(&[
+                o.x,
+                o.z,
+                1.0 / wx,
+                1.0 / wz,
+                o.y,
+                terrain.texture_ids.height as f32,
+                terrain.terrain_index as f32,
+                terrain.desc.total_vertices_x() as f32,
+                terrain.desc.total_vertices_z() as f32,
+                0.0,
+                0.0,
+                0.0,
+            ]);
+            count += 1;
+        }
+        // SOMNIUM_GROUND_BLEND_AB=1 (measuring its cost), as SOMNIUM_SNOW_AB: no blending in the frame=120, 360, ...
+        // blocks of a run with SOMNIUM_PROFILE_EVERY=120. `=captures` (proof stills): off until the run's first capture
+        // is written, then on, off, ... by each one written, so a walk naming every view twice shoots each pair, before
+        // and after, in one launch.
+        static GROUND_AB: std::sync::LazyLock<u8> =
+            std::sync::LazyLock::new(|| match std::env::var("SOMNIUM_GROUND_BLEND_AB").as_deref() {
+                Ok("1") => 1,
+                Ok("captures") => 2,
+                _ => 0,
+            });
+        let ab_off = match *GROUND_AB {
+            1 => (self.profiler.frame_index() + 60) / 120 % 2 == 1,
+            2 => crate::capture::captures_written() % 2 == 0,
+            _ => false,
+        };
+        // SOMNIUM_GROUND_BLEND=1 turns the blend on. Unset, the list is empty and every mesh shades as it did without
+        // it, whatever its material or the scene asks: 668 of Sunscar's rock models carry a blend height already, so
+        // the blend stays out of a world until its pairs are won there.
+        static GROUND_ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("SOMNIUM_GROUND_BLEND").as_deref() == Ok("1"));
+        ground[0] = if ab_off || surfaces_off || !*GROUND_ON { 0.0 } else { count as f32 };
+        ground[1] = self.ground_blend_default;
+        // SOMNIUM_GROUND_BLEND_SCALE=0.5 (tuning stills): every blend height, the materials' own and the scene's, times
+        // this, so a proof can show 0.3 m against 0.6 m without anyone's assets changing. 1 by default.
+        static GROUND_SCALE: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+            std::env::var("SOMNIUM_GROUND_BLEND_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0f32).max(0.0)
+        });
+        // SOMNIUM_GROUND_BLEND_SCALES=0,1,1 (proofs): the same by pair of captures, so one launch shows a view with the
+        // blend off beside its variants (0 is off); the list wraps round.
+        static SCALES: std::sync::LazyLock<Vec<f32>> =
+            std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_SCALES").unwrap_or_else(|| vec![1.0]));
+        ground[2] = *GROUND_SCALE * SCALES[crate::capture::captures_written() / 2 % SCALES.len()].max(0.0);
+        // Proof schedules by pair of captures (SOMNIUM_SURFACES_AB=captures shoots each view off, then on): pair k takes
+        // the k-th of SOMNIUM_GROUND_BLEND_OPENS (how far the band's occlusion and traced sky open toward the ground's)
+        // and of SOMNIUM_SHADING_DEBUG_CYCLE (a debug view), each list wrapping round.
+        static OPENS: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| {
+            env_floats("SOMNIUM_GROUND_BLEND_OPENS").unwrap_or_else(|| vec![GROUND_BLEND_OPEN])
+        });
+        let pair = crate::capture::captures_written() / 2;
+        ground[3] = OPENS[pair % OPENS.len()];
+        static EDGES: std::sync::LazyLock<[Vec<f32>; 4]> = std::sync::LazyLock::new(|| {
+            let list = |name: &str, i: usize| env_floats(name).unwrap_or_else(|| vec![GROUND_BLEND_EDGE[i]]);
+            [
+                list("SOMNIUM_GROUND_BLEND_EDGES", 0),
+                list("SOMNIUM_GROUND_BLEND_RAGGED", 1),
+                list("SOMNIUM_GROUND_BLEND_JOINTS", 2),
+                list("SOMNIUM_GROUND_BLEND_UPRIGHT", 3),
+            ]
+        });
+        for (i, values) in EDGES.iter().enumerate() {
+            ground[4 + i] = values[pair % values.len()];
+        }
+        static FOOTPRINTS: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| {
+            env_floats("SOMNIUM_GROUND_BLEND_FOOTPRINTS").unwrap_or_else(|| vec![GROUND_BLEND_FOOTPRINT])
+        });
+        ground[8] = FOOTPRINTS[pair % FOOTPRINTS.len()];
+        static SIDES: std::sync::LazyLock<Vec<f32>> =
+            std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_SIDES").unwrap_or_else(|| vec![GROUND_BLEND_SIDE]));
+        ground[9] = SIDES[pair % SIDES.len()];
+        self.shading_pass.set_ground_blend(&ctx.queue, &ground);
 
         self.profiler.cpu_end();
         self.profiler.cpu_begin("Draw sort");
@@ -6140,6 +6376,9 @@ impl SomniumRenderer {
         self.record_motion(ctx);
         self.profiler.cpu_end();
         self.upload_vertex_paint(ctx);
+        if self.geometry.sync_tangents(&ctx.device, &ctx.queue) {
+            self.shading_pass.set_vertex_tangents(&ctx.device, &self.geometry.tangent_buffer);
+        }
         self.profiler.cpu_end();
         let highlight_frame = self.game_highlight_style.map(|style| {
             let (members, transparent) = crate::pass::game_highlight::frame_members(
@@ -8547,7 +8786,7 @@ impl SomniumRenderer {
     /// ground only shadow themselves through a cascade's bias, as hard-edged dark rectangles (Sunscar, 6 Nov 2026).
     fn flat_caster(&self, cmd: &DrawCommand) -> bool {
         self.geometry.mesh_aabb(cmd.vertex_offset).is_some_and(|(min, max)| {
-            cmd.transform.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < FLAT_CASTER_M
+            cmd.transform.transform_vector3(glam::Vec3::new(0.0, max[1] - min[1], 0.0)).length() < flat_caster_m()
         })
     }
 
@@ -9228,6 +9467,45 @@ fn tlas_min_radius() -> f32 {
 /// With the traced sun, the cascades skip casters lower than this (`flat_caster`); grass blades stand above it.
 const FLAT_CASTER_M: f32 = 0.12;
 
+/// The height under which a caster stays out of the cascades: `FLAT_CASTER_M`, or the cascades' metric epsilon
+/// (`SOMNIUM_CASCADE_BIAS_M`) where that is lower. Under the old epsilon of 0.4 m nothing so low could shadow the
+/// ground beside it; with 0.05 m a 10 cm stone can, and it was the stones that still threw nothing (the 22:42 pair
+/// of 17 Dec 2026).
+fn flat_caster_m() -> f32 {
+    let bias = cascade_bias_m();
+    if bias > 0.0 { bias.min(FLAT_CASTER_M) } else { FLAT_CASTER_M }
+}
+
+/// `SOMNIUM_CASCADE_PENUMBRA=1` (17 Dec 2026): under the traced sun, the shadows the cascades still draw (cut-out
+/// cards, casters under a metre, posed bodies) take the sun's penumbra, as the traced ones beside them do. Off unless
+/// set, until it wins its blind pair.
+fn cascade_penumbra() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_CASCADE_PENUMBRA").as_deref() == Ok("1"));
+    *ON
+}
+
+/// `SOMNIUM_FAR_GROUND_DETAIL=1` (17 Dec 2026): the stand-ins and backdrop past the tiles wear the tiles' far detail
+/// (shading.wgsl `apply_far_ground_detail`), so its grain does not stop at the tiles' edge. It needs the terrain's
+/// own rail at 2 (`SOMNIUM_TERRAIN_FAR_DETAIL=2`). Off unless set, until it wins its blind pair.
+fn far_ground_detail() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_FAR_GROUND_DETAIL").as_deref() == Ok("1"));
+    *ON
+}
+
+/// `SOMNIUM_CASCADE_BIAS_M=<metres>` (17 Dec 2026): the cascades' depth epsilon under the traced sun, in metres (0.05
+/// is the value to try). Unset or 0 keeps the constant, 0.0002 of a box two kilometres deep and more: 0.4 m at the
+/// least, within which nothing in a cascade shadows its receiver.
+fn cascade_bias_m() -> f32 {
+    static BIAS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| parse_cascade_bias(std::env::var("SOMNIUM_CASCADE_BIAS_M").ok().as_deref()));
+    *BIAS
+}
+
+fn parse_cascade_bias(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0)
+}
+
 /// Horizontal metres from the eye within which instance batches' copies are traced (`instance_batch.rs`), and how
 /// many at most: near foliage shadows traced lights and shows in reflections; beyond, a copy is raster-only.
 const BATCH_RT_REACH: f32 = 60.0;
@@ -9267,13 +9545,37 @@ pub struct PreparedScene {
 }
 
 fn imported_texture_key(texture: &somnium_asset::LoadedTexture, colour: bool) -> [u8; 32] {
+    content_key(texture.width, texture.height, colour, &texels(texture).0)
+}
+
+fn content_key(width: u32, height: u32, colour: bool, texels: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(texture.width.to_le_bytes());
-    hash.update(texture.height.to_le_bytes());
+    hash.update(width.to_le_bytes());
+    hash.update(height.to_le_bytes());
     hash.update([u8::from(colour)]);
-    hash.update(&texture.data);
+    hash.update(texels);
     hash.finalize().into()
+}
+
+/// A texture's RGBA8 texels, and whether they are a stand-in: its own, or for one a streamed load left undecoded
+/// (`somnium_asset::load_gltf_streamed`) its file's, decoded now. One whose file no longer decodes to its size is
+/// magenta, with a warning: a stand-in, drawn but never kept as the file's pixels (not known for the file, not stored
+/// in the texture cache; the 17 Dec review, key-identity-2).
+fn texels(texture: &somnium_asset::LoadedTexture) -> (std::borrow::Cow<'_, [u8]>, bool) {
+    let Some(file) = texture.file.as_ref().filter(|_| texture.data.is_empty()) else {
+        return (std::borrow::Cow::Borrowed(texture.data.as_slice()), false);
+    };
+    match somnium_asset::decode_image_file(file) {
+        Ok(decoded) if (decoded.width, decoded.height) == (texture.width, texture.height) => {
+            (std::borrow::Cow::Owned(decoded.data), false)
+        }
+        other => {
+            let why = other.err().unwrap_or_else(|| "it is another size now".to_owned());
+            tracing::warn!("{}: a remembered image did not decode again ({why}); magenta", file.path.display());
+            (std::borrow::Cow::Owned([255, 0, 255, 255].repeat(texture.width as usize * texture.height as usize)), true)
+        }
+    }
 }
 
 /// Build a full mip chain by repeated 2×2 box filtering.
@@ -9419,6 +9721,18 @@ fn follow_aerosol(held: f32, asked: f32, last: f32) -> f32 {
         asked
     } else {
         held
+    }
+}
+
+#[cfg(test)]
+mod cascade_bias_tests {
+    #[test]
+    fn the_cascade_bias_is_metres_or_the_old_constant() {
+        assert_eq!(super::parse_cascade_bias(None), 0.0);
+        assert_eq!(super::parse_cascade_bias(Some(" 0.05 ")), 0.05);
+        for bad in ["", "x", "-1", "0", "nan", "inf"] {
+            assert_eq!(super::parse_cascade_bias(Some(bad)), 0.0, "{bad}");
+        }
     }
 }
 
@@ -9615,9 +9929,21 @@ mod mip_tests {
             width: 2,
             height: 1,
             data: vec![128; 8],
+            file: None,
         };
         let original = super::imported_texture_key(&image, true);
         assert_eq!(original, super::imported_texture_key(&image, true));
+        // A texture a streamed load left undecoded keys as its file's pixels.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/foliage/fir_sapling/fir_sapling_2k.gltf");
+        let scene = somnium_asset::load_gltf(&path).unwrap();
+        let decoded = scene.textures.iter().find(|t| t.file.is_some()).unwrap();
+        let undecoded = somnium_asset::LoadedTexture {
+            data: Vec::new(),
+            width: decoded.width,
+            height: decoded.height,
+            file: decoded.file.clone(),
+        };
+        assert_eq!(super::imported_texture_key(&undecoded, true), super::imported_texture_key(decoded, true));
         assert_ne!(original, super::imported_texture_key(&image, false));
         image.width = 1;
         image.height = 2;
