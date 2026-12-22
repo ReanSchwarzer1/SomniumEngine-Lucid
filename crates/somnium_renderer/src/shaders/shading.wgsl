@@ -3470,12 +3470,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         {
             let tm_e = terrain_materials[tm_idx];
             if tm_e.relief_map >= 0 {
-                let splat_ddx = world_ddx * tm_e.inv_world_size;
-                let splat_ddy = world_ddy * tm_e.inv_world_size;
-                let relief = terrain_relief_normal(tm_e, uv, splat_ddx, splat_ddy);
                 let d = distance(hit_point, view.camera_pos);
                 let w = smoothstep(tm_e.relief_takeover * 0.5, tm_e.relief_takeover, d);
+                // Read only where it shows: near ground has no use for it.
                 if w > 0.0 {
+                    let splat_ddx = world_ddx * tm_e.inv_world_size;
+                    let splat_ddy = world_ddy * tm_e.inv_world_size;
+                    let relief = terrain_relief_normal(tm_e, uv, splat_ddx, splat_ddy);
                     // Blend the *shading* normal only. `resolve_surfgrad` has
                     // already resolved the layer normal maps against
                     // `geo_normal`, and the geometric normal itself still
@@ -3518,11 +3519,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // better — they see meshes, and the horizon map only ever sees
         // terrain, so a rock casting onto the ground exists in one and not
         // the other. Past it they see nothing at all.
-        let horizon = terrain_horizon_shadow(
-            tm, uv, normalize(light.direction), light.sun_angular_radius);
         let horizon_takeover = smoothstep(70.0, 100.0, distance(hit_point, view.camera_pos));
-        terrain_parallax_shadow_factor =
-            terrain_parallax_shadow_factor * mix(1.0, horizon, horizon_takeover);
+        if horizon_takeover > 0.0 {
+            let horizon = terrain_horizon_shadow(
+                tm, uv, normalize(light.direction), light.sun_angular_radius);
+            terrain_parallax_shadow_factor =
+                terrain_parallax_shadow_factor * mix(1.0, horizon, horizon_takeover);
+        }
 
         // C. A **product** against the occlusion already accumulated, not a
         // `min`.

@@ -220,21 +220,29 @@ fn terrain_perturb_weights(
 ) {
     let amount = tm.weight_noise_strength;
     let scale = max(tm.weight_noise_scale, 1.0e-4);
+    // Splat weights are sparse: two or three layers meet at any texel and the rest are exactly zero. The layers that
+    // move are gathered first and then visited one a turn, so neighbouring pixels do their first, second and third
+    // layer together. With the noise inside the scan each slot was its own turn for whichever pixels held that layer:
+    // 1.7 ms of the shading pass on a meadow (22 Dec 2026, ground_a).
     var total = 0.0;
+    var moving = 0u;
     for (var i = 0u; i < terrain_scan; i = i + 1u) {
         if !terrain_layer_is_active(i) { continue; }
-        var w = (*weight)[i];
-        // Splat weights are sparse — two or three layers meet at any texel and
-        // the rest are exactly zero. Skipping those is what keeps this from
-        // costing 32 two-octave evaluations a pixel, and the branch is coherent
-        // across a warp because neighbouring texels agree about which layers
-        // are painted there.
+        let w = (*weight)[i];
         if w > 0.0 && w < 1.0 {
-            w = saturate(
-                w + terrain_weight_noise(local_xz, i, scale) * amount * w * (1.0 - w) * 4.0);
-            (*weight)[i] = w;
+            moving |= 1u << i;
+        } else {
+            total += w;
         }
-        total += w;
+    }
+    while moving != 0u {
+        let i = firstTrailingBit(moving);
+        moving &= moving - 1u;
+        let w = (*weight)[i];
+        let moved = saturate(
+            w + terrain_weight_noise(local_xz, i, scale) * amount * w * (1.0 - w) * 4.0);
+        (*weight)[i] = moved;
+        total += moved;
     }
     let inv = 1.0 / max(total, 0.0001);
     for (var i = 0u; i < terrain_scan; i = i + 1u) {
