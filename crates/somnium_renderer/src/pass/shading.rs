@@ -89,7 +89,7 @@ impl ShadingSpec {
         ablate: ablate::OFF,
     };
 
-    fn constants(self) -> [(&'static str, f64); 19] {
+    fn constants(self) -> [(&'static str, f64); 14] {
         static BRANCHLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let branchless = *BRANCHLESS.get_or_init(|| {
             std::env::var("SOMNIUM_TERRAIN_BRANCHLESS_SELECT").as_deref() == Ok("1")
@@ -112,7 +112,6 @@ impl ShadingSpec {
             // explicit reference opt-out for regression diagnosis.
             std::env::var("SOMNIUM_TERRAIN_STORAGE_READS").as_deref() != Ok("0")
         });
-        let on = |switch: bool| f64::from(u32::from(switch));
         [
             ("enable_hex", f64::from(u32::from(self.hex))),
             ("enable_pom", f64::from(u32::from(self.pom))),
@@ -131,13 +130,6 @@ impl ShadingSpec {
             ("terrain_storage_reads", f64::from(u32::from(storage_reads))),
             ("snow_far_ground", f64::from(u32::from(far_snow))),
             ("snow_bury", snow_bury),
-            // Read once from the environment by the functions the frame's own runtime tests read, so a pipeline never
-            // lacks code a frame asks for.
-            ("enable_ground_blend", on(crate::renderer::ground_blend_on())),
-            ("enable_cascade_penumbra", on(crate::renderer::cascade_penumbra())),
-            ("enable_vertex_tangents", on(crate::geometry::vertex_tangents_on())),
-            ("enable_far_ground_detail", on(crate::renderer::far_ground_detail())),
-            ("enable_terrain_far_detail", on(crate::terrain::far_detail() > 0.0)),
         ]
     }
 }
@@ -838,7 +830,7 @@ impl ShadingPass {
 
         // MORROWIND-C: composition is declared in `shading.wgsl` and
         // resolved by `somnium_shader`; this site no longer knows the order.
-        let mut defines = crate::shaders::define::DREAMS_STF;
+        let mut defines = crate::shaders::define::DREAMS_STF.with(crate::shaders::define::surface());
         if local_shadow_tlas.is_some() {
             defines = defines.with(crate::shaders::define::LOCAL_SHADOWS);
         }
@@ -2008,29 +2000,6 @@ mod tests {
         // The live path stays compiled by default. Deleting it is only safe
         // once the CPU has confirmed every terrain shades from its clipmap.
         assert_eq!(c[7], ("enable_live_terrain", 1.0));
-    }
-
-    /// Work behind an unset switch is out of the pipeline, not skipped in it (18 Dec 2026: skipped, it cost up to
-    /// 4 ms a frame), and each constant is an override the shader has, or the pipeline is refused at start.
-    #[test]
-    fn unset_switches_leave_their_code_out_of_the_pipeline() {
-        let text = crate::shaders::Shaders::new().source_or_panic("shading.wgsl");
-        let c = ShadingSpec::COMPACT.constants();
-        for (name, _) in c {
-            assert!(text.contains(&format!("override {name}:")), "{name} is no override of shading.wgsl");
-        }
-        for (name, switch) in [
-            ("enable_ground_blend", "SOMNIUM_GROUND_BLEND"),
-            ("enable_cascade_penumbra", "SOMNIUM_CASCADE_PENUMBRA"),
-            ("enable_vertex_tangents", "SOMNIUM_VERTEX_TANGENTS"),
-            ("enable_far_ground_detail", "SOMNIUM_FAR_GROUND_DETAIL"),
-            ("enable_terrain_far_detail", "SOMNIUM_TERRAIN_FAR_DETAIL"),
-        ] {
-            if std::env::var_os(switch).is_none() {
-                assert!(c.contains(&(name, 0.0)), "{name} is compiled in with {switch} unset");
-            }
-            assert!(text.contains(&format!("if {name} && ")), "{name} gates nothing");
-        }
     }
 
     #[test]

@@ -54,7 +54,7 @@ fn check(label: &str, source: &str) {
 
 /// Resolve a composed root through the same registry the renderer uses.
 fn composed(name: &str) -> String {
-    Shaders::new().source_or_panic(name)
+    Shaders::new().source(name, define::ALL_SURFACE).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 /// **Every composed root validates.**
@@ -127,7 +127,7 @@ fn every_composed_root_validates() {
 fn the_dreams_stochastic_filter_variant_validates() {
     let shaders = Shaders::new();
     let source = shaders
-        .source("shading.wgsl", define::DREAMS_STF)
+        .source("shading.wgsl", define::DREAMS_STF.with(define::ALL_SURFACE))
         .expect("DREAMS_STF must be a registered variant");
     check("shading.wgsl+DREAMS_STF", &source);
 }
@@ -224,7 +224,7 @@ fn the_restir_gi_module_validates() {
 #[test]
 fn practical_shadows_compile_only_for_the_ray_query_variant() {
     let shaders = Shaders::new();
-    let flags = somnium_renderer::shaders::define::DREAMS_STF
+    let flags = define::ALL_SURFACE.with(define::DREAMS_STF)
         .with(somnium_renderer::shaders::define::LOCAL_SHADOWS);
     check("shading+local-shadows", &shaders.source("shading.wgsl", flags).unwrap());
     let portable = shaders.source_or_panic("shading.wgsl");
@@ -1325,7 +1325,7 @@ fn cascade_shadows_take_a_metric_epsilon_and_the_suns_penumbra_behind_switches()
     assert!(lookup.contains("let flip = light.shadow_bias_m > 0.0 && cascade_receiver_thin && sun_ward < 0.0;"));
     assert!(shading.contains("cascade_receiver_thin = (material.flags & 1u) != 0u;"));
     // The penumbra is behind its uniform bit and comes before the PCSS switch, which the traced sun compiles out.
-    let bit = lookup.find("if enable_cascade_penumbra && (cluster_params.shading_mode & 1024u) != 0u {").expect("the penumbra's bit");
+    let bit = lookup.find("if (cluster_params.shading_mode & 1024u) != 0u {").expect("the penumbra's bit");
     assert!(bit < lookup.find("if !enable_pcss").expect("the PCSS switch"));
     let penumbra = &shading[shading.find("fn cascade_penumbra_shadow(").expect("the penumbra")..start];
     // Its width is the gap in metres times the sun's own angle, and its filter reads an explicit level.
@@ -1346,8 +1346,8 @@ fn cascade_shadows_take_a_metric_epsilon_and_the_suns_penumbra_behind_switches()
 fn a_normal_map_takes_its_frame_from_the_corners_tangents_behind_a_switch() {
     let shading = include_str!("../src/shaders/shading.wgsl");
     assert!(shading.contains("@group(1) @binding(37) var<storage, read> vertex_tangents: array<u32>;"));
-    assert!(shading.contains("if enable_vertex_tangents && (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {"));
-    let at = shading.find("if enable_vertex_tangents && (cluster_params.shading_mode & 2048u) != 0u").unwrap();
+    assert!(shading.contains("if (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {"));
+    let at = shading.find("if (cluster_params.shading_mode & 2048u) != 0u").unwrap();
     let block = &shading[at..at + shading[at..].find("// Handedness, from the sign of the UV determinant.").unwrap()];
     for line in [
         "let held = arrayLength(&vertex_tangents);",
@@ -1376,7 +1376,7 @@ fn far_ground_wears_the_tiles_far_detail_behind_a_switch_and_both_fade_on_steep_
     let terrain = include_str!("../src/shaders/terrain_material.wgsl");
     // Behind the switch, after the far ground's own noise, from the colour it had before that noise.
     let own = shading.find("apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal,").unwrap();
-    let switch = shading.find("if enable_far_ground_detail && (cluster_params.shading_mode & 4096u) != 0u {").unwrap();
+    let switch = shading.find("if (cluster_params.shading_mode & 4096u) != 0u {").unwrap();
     let call = shading.find("apply_far_ground_detail(&surface, far_base, far_xz, dpdx(far_xz), dpdy(far_xz),").unwrap();
     assert!(shading.find("let far_base = surface.albedo;").unwrap() < own && own < switch && switch < call);
     // The tiles' coordinates, so the scan lies where the tile beside it laid it.
@@ -1400,7 +1400,7 @@ fn far_ground_wears_the_tiles_far_detail_behind_a_switch_and_both_fade_on_steep_
 /// the engine stopped at start with every test green (18 Dec 2026): the fullest shading variant stays under the ask.
 #[test]
 fn the_shading_pass_binds_no_more_buffers_a_stage_than_the_device_is_asked_for() {
-    let flags = somnium_renderer::shaders::define::DREAMS_STF.with(somnium_renderer::shaders::define::LOCAL_SHADOWS);
+    let flags = define::ALL_SURFACE.with(define::DREAMS_STF).with(somnium_renderer::shaders::define::LOCAL_SHADOWS);
     let source = Shaders::new().source("shading.wgsl", flags).unwrap();
     let module = naga::front::wgsl::parse_str(&source).expect("shading parses");
     let bound = module
@@ -1415,4 +1415,28 @@ fn the_shading_pass_binds_no_more_buffers_a_stage_than_the_device_is_asked_for()
     // What the shader declares (31 by its text on 18 Dec); wgpu counted the 29 the layout shows the fragment stage.
     println!("shading declares {bound} buffers and acceleration structures");
     assert!(bound <= somnium_renderer::context::STAGE_BUFFERS_ASKED, "{bound}");
+}
+
+/// Surface work whose switch is unset is not in the shader's text: tested at run time or by an `override` it still cost
+/// the shading pass up to 4 ms a frame (18 and 22 Dec 2026, split_e89 and split_e90).
+#[test]
+fn surface_work_that_is_off_is_not_in_the_text() {
+    let shaders = Shaders::new();
+    let marks = ["ground_blend_w", "far_grad", "far_detail_level", "cascade_penumbra_shadow", "vertex_tangents: array"];
+    let raster = define::DREAMS_STF.with(define::LOCAL_SHADOWS);
+    for (root, defines) in [("shading.wgsl", raster), ("clipmap_gen.wgsl", somnium_shader::Defines::NONE)] {
+        let off = shaders.source(root, defines).unwrap();
+        check(root, &off);
+        for mark in marks {
+            assert!(!off.contains(mark), "{root} still holds {mark} with its switch off");
+        }
+    }
+    let on = composed("shading.wgsl");
+    for mark in marks {
+        assert!(on.contains(mark), "{mark} is gone from the full shader");
+    }
+    // Each switch alone composes and validates.
+    for bit in 3..7 {
+        check("one switch", &shaders.source("shading.wgsl", somnium_shader::Defines::bit(bit)).unwrap());
+    }
 }

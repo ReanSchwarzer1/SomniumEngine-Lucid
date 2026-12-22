@@ -55,7 +55,25 @@ pub mod define {
     use somnium_shader::Defines;
 
     /// Bit index and name pairs, registered at startup.
-    pub const ALL: &[(u32, &str)] = &[(SKINNED_BIT, "SKINNED"), (DREAMS_STF_BIT, "DREAMS_STF"), (2, "LOCAL_SHADOWS")];
+    pub const ALL: &[(u32, &str)] = &[(SKINNED_BIT, "SKINNED"), (DREAMS_STF_BIT, "DREAMS_STF"), (2, "LOCAL_SHADOWS"), (3, "GROUND_BLEND"),
+        (4, "TERRAIN_FAR_DETAIL"), (5, "CASCADE_SUN"), (6, "VERTEX_TANGENTS")];
+    /// The 17 Dec 2026 surface work, all of it, for the tests; [`surface`] is what a run composes with.
+    pub const ALL_SURFACE: Defines =
+        Defines::bit(3).with(Defines::bit(4)).with(Defines::bit(5)).with(Defines::bit(6));
+
+    /// The surface work this run's environment switches on. What is off is not in the shader's text at all.
+    pub fn surface() -> Defines {
+        [
+            (3, crate::renderer::ground_blend_on()),
+            // Far ground wears the tiles' far detail, so its own switch needs the terrain's.
+            (4, crate::terrain::far_detail() > 0.0),
+            (5, crate::renderer::cascade_penumbra() || crate::renderer::cascade_bias_m() > 0.0),
+            (6, crate::geometry::vertex_tangents_on()),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .fold(Defines::NONE, |set, (bit, _)| set.with(Defines::bit(bit)))
+    }
     /// Optional hardware ray queries for practical-light occlusion.
     pub const LOCAL_SHADOWS: Defines = Defines::bit(2);
 
@@ -590,7 +608,7 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(
-            shaders.dependency_names("shading.wgsl", Defines::NONE),
+            shaders.dependency_names("shading.wgsl", define::ALL_SURFACE),
             expected,
             "raster shading must keep the full terrain material and its shared core"
         );

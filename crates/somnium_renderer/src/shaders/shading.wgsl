@@ -1,7 +1,9 @@
 //!include "spot_cookie.wgsl"
 //!include "snow.wgsl"
 //!include "standing_water.wgsl"
+//!if GROUND_BLEND
 //!include "ground_blend.wgsl"
+//!endif
 // MORROWIND-C: composition is declared here rather than assembled by a
 // `format!` of `include_str!` calls at this pass's construction site. The
 // resolver (`somnium_shader`) emits each module once, in this order, and
@@ -315,6 +317,7 @@ struct VirtualShadowParams {
 // the built-in weathering (R dirt, G rust, B wetness, A blood).
 @group(1) @binding(30) var<storage, read> vertex_paint: array<u32>;
 
+//!if VERTEX_TANGENTS
 // A tangent word a vertex of the geometry pool (geometry.rs `vertex_tangents`): bit 31 says the vertex has one,
 // bits 0-29 hold it. One zero word in all unless SOMNIUM_VERTEX_TANGENTS=1, and then only as far as the static
 // meshes reach in the pool: a vertex past the buffer has none.
@@ -327,6 +330,7 @@ fn decode_vertex_tangent(word: u32) -> vec3<f32> {
     let fold = max(-z, 0.0);
     return normalize(vec3<f32>(e.x + select(fold, -fold, e.x >= 0.0), e.y + select(fold, -fold, e.y >= 0.0), z));
 }
+//!endif
 
 // While the path tracer runs (path mode bit, 29 Oct 2026): each pixel's finished surface, so it traces the bounced
 // light from exactly the material lit here (path_tracer.wgsl `pt_raster_surface`). Albedo and metallic; the shading
@@ -889,13 +893,6 @@ const IMPOSTOR_LEAF_FRESNEL: bool = false;
 // sets these false so DXC deletes PCSS/contact/clipmap/debug from the
 // shader. Runtime `shading_mode` bits cannot do that.
 override enable_pcss: bool = true;
-/// The 17 Dec 2026 surface work, each false unless its environment switch is set (`ShadingSpec::constants`). Their
-/// runtime tests alone left every loop and texture read in the module: with all of them off, the shading pass still
-/// cost 1.5 to 4 ms more a frame than the build without them (18 Dec, `split_e89`).
-override enable_ground_blend: bool = true;
-override enable_cascade_penumbra: bool = true;
-override enable_vertex_tangents: bool = true;
-override enable_far_ground_detail: bool = true;
 override enable_contact: bool = true;
 override enable_clipmap: bool = true;
 
@@ -1400,6 +1397,7 @@ fn far_ground_steep(geo_normal: vec3<f32>) -> f32 {
     return smoothstep(0.4, 0.7, 1.0 - abs(geo_normal.y));
 }
 
+//!if TERRAIN_FAR_DETAIL
 /// `SOMNIUM_FAR_GROUND_DETAIL=1` (`shading_mode` bit 4096; 17 Dec 2026), with the terrain's far-detail rail at 2:
 /// far ground wears the tiles' second band of far detail (`terrain_far_detail_band`), so the grain the tiles carry
 /// to their edge at 800 m does not stop at a line there. A stand-in has no splat: of the first terrain material's
@@ -1456,6 +1454,7 @@ fn apply_far_ground_detail(
     (*surface).normal = resolve_surfgrad((*surface).normal, band.grad);
 }
 
+//!endif
 fn apply_weathering(
     surface: ptr<function, Surface>,
     amount: f32,
@@ -1772,14 +1771,22 @@ fn gathered_light(surface: Surface, traced: TracedLight, sky: vec3<f32>) -> vec3
         return untraced;
     }
     let fine = surface.occlusion / (max(screen_occlusion, 0.004) * max(baked_sky_vis, 0.05));
+//!if GROUND_BLEND
     // A blended mesh's band shades as the ground: its share of the sky, for the light it gathers and the sky it
     // reflects, opens toward the ground's (ground_blend.wgsl).
     gi_sky_seen = mix(1.0, saturate(mix(traced.sky, 1.0, ground_blend_open) / max(baked_sky_vis, 0.05)), traced.trust);
+//!else
+    gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
+//!endif
     var bounce = traced.bounce;
     if GI_CONTACT_BOUNCE {
         bounce *= mix(1.0, traced.contact, 0.5);
     }
+//!if GROUND_BLEND
     var gathered = sky * mix(min(traced.sky, traced.contact), 1.0, ground_blend_open) + bounce;
+//!else
+    var gathered = sky * min(traced.sky, traced.contact) + bounce;
+//!endif
     if traced.through > 0.0 {
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
             * (light.ibl_intensity * traced.through);
@@ -2086,6 +2093,7 @@ fn blocker_search(
     return blocker_sum / blocker_count;
 }
 
+//!if CASCADE_SUN
 /// How many taps look for a caster above a point (the first on the point itself), and how many weigh its shadow
 /// (`cascade_penumbra_shadow`).
 const CASCADE_PENUMBRA_BLOCKER_SAMPLES: i32 = 9;
@@ -2170,6 +2178,7 @@ fn cascade_penumbra_shadow(
     return lit / f32(CASCADE_PENUMBRA_FILTER_SAMPLES);
 }
 
+//!endif
 /// Percentage-closer soft shadows for one cascade.
 fn sample_shadow_cascade(
     world_pos: vec3<f32>,
@@ -2218,6 +2227,7 @@ fn sample_shadow_cascade(
     // half the atlas dimension, spanning 2 NDC units.
     let texel_world = 2.0 * world_per_ndc / (light.shadow_map_size * 0.5);
 
+//!if CASCADE_SUN
     // A thin card lit from behind is offset to its sun side (with the epsilon in metres below): its frame faces the
     // eye, so the offset put the sample behind the card, in the card's own shadow, and the light through a leaf
     // went out. The old epsilon is deeper than any card, which is the only reason it never showed.
@@ -2225,6 +2235,10 @@ fn sample_shadow_cascade(
     let flip = light.shadow_bias_m > 0.0 && cascade_receiver_thin && sun_ward < 0.0;
     let offset_normal = select(normal, -normal, flip);
     let n_dot_l = saturate(select(sun_ward, -sun_ward, flip));
+//!else
+    let offset_normal = normal;
+    let n_dot_l = saturate(dot(normal, normalize(light.direction)));
+//!endif
     // Offset along the surface normal, widened at grazing angles where one
     // texel spans more depth. Offsetting in the plane of the surface rather
     // than along depth is what avoids the acne/peter-panning trade entirely.
@@ -2252,10 +2266,14 @@ fn sample_shadow_cascade(
     // hide it; under the traced sun the march is off and the cascades hold exactly the small things. The caster
     // side's slope-scaled raster bias and the normal offset above are what stop acne; the epsilon left over is
     // for what they do not see, never less than a texel of this cascade and never more than the old constant.
+//!if CASCADE_SUN
     var compare_depth = ndc.z - 0.0002;
     if light.shadow_bias_m > 0.0 {
         compare_depth = ndc.z - min(max(light.shadow_bias_m, texel_world) / cascade_depth_metres(cascade), 0.0002);
     }
+//!else
+    let compare_depth = ndc.z - 0.0002;
+//!endif
 
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || compare_depth > 1.0 {
         return 1.0;
@@ -2265,11 +2283,13 @@ fn sample_shadow_cascade(
     let rotation = interleaved_gradient_noise(pixel, u32(light.shadow_map_size) % 64u)
         * 6.28318530;
 
+//!if CASCADE_SUN
     // Bit 10 of shading_mode: the shadow takes the sun's penumbra. A uniform bit, so the frame without it runs the
     // one compare below and none of this.
-    if enable_cascade_penumbra && (cluster_params.shading_mode & 1024u) != 0u {
+    if (cluster_params.shading_mode & 1024u) != 0u {
         return cascade_penumbra_shadow(atlas_coord, cascade, compare_depth, texel_world, rotation);
     }
+//!endif
 
     // Bit 1 of shading_mode: PCSS. Off is a single comparison so shadows still
     // exist without the 16+24 tap filter. `enable_pcss` is the compile-time
@@ -2990,7 +3010,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         geo_normal = -geo_normal;
         shadow_normal = -shadow_normal;
     }
+//!if CASCADE_SUN
     cascade_receiver_thin = (material.flags & 1u) != 0u;
+//!endif
 
     // TBN matrix (derived from edge vectors + UV deltas, no vertex tangents)
     let edge0 = p1 - p0;
@@ -3040,13 +3062,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         );
         tangent = normalize(cross(up, geo_normal));
     }
+//!if VERTEX_TANGENTS
     // Per-vertex tangents (SOMNIUM_VERTEX_TANGENTS=1, `shading_mode` bit 2048). The frame above is the triangle's
     // own, so it turns at every edge inside a UV island (1 to 4 degrees at the median on the cliff scans, 20 and
     // more at the worst edges) and a grazing sun draws the triangles on the rock; the map was baked against a
     // tangent that varies across the surface. Where all three corners carry one, the tangent is theirs,
     // interpolated like the normal. A corner without (a mirror line, terrain, grass, a posed body) keeps the
     // triangle's frame for the whole triangle, and so does far ground below.
-    if enable_vertex_tangents && (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {
+    if (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {
         let held = arrayLength(&vertex_tangents);
         let corner = vec3<u32>(i0, i1, i2) + vec3<u32>(instance.vertex_offset);
         if all(corner < vec3<u32>(held)) {
@@ -3064,6 +3087,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     }
+//!endif
     // Handedness, from the sign of the UV determinant.
     //
     // A mirrored UV island has the opposite determinant to its neighbours, and
@@ -3291,16 +3315,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Far ground; see `apply_far_ground`.
     if (material.flags & 64u) != 0u {
+//!if TERRAIN_FAR_DETAIL
         let far_base = surface.albedo;
+//!endif
         // The same test as the normal map's own read above: a map that was not read gives no relief.
         apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal,
             material.normal_map >= 0 && tbn_valid && ((cluster_params.shading_mode >> 16u) & 255u) < 128u);
-        if enable_far_ground_detail && (cluster_params.shading_mode & 4096u) != 0u {
+//!if TERRAIN_FAR_DETAIL
+        if (cluster_params.shading_mode & 4096u) != 0u {
             // In the tiles' own coordinates (`terrain_xz`), so a scan lies where the tile beside it laid it.
             let far_xz = hit_point.xz - terrain_materials[0].terrain_origin;
             apply_far_ground_detail(&surface, far_base, far_xz, dpdx(far_xz), dpdy(far_xz),
                 length(hit_point - view.camera_pos), geo_normal);
         }
+//!endif
     }
 
     // ── Foliage: curved card normals (Phase 17E, re-gated in TSUSHIMA-J) ─────
@@ -3463,12 +3491,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
 
+//!if TERRAIN_FAR_DETAIL
         // The far detail's normal (`terrain_far_detail_band`) rides on whichever normal won above: past
         // `relief_takeover` that is the relief normal, which knows nothing under a metre. Skipped whole with the
         // rail off, so the old path's normal is not even renormalised.
-        if enable_terrain_far_detail && terrain_materials[tm_idx].strata.w > 0.0 {
+        if terrain_materials[tm_idx].strata.w > 0.0 {
             surface.normal = resolve_surfgrad(surface.normal, terrain.far_grad);
         }
+//!endif
 
         // ── Baked terrain visibility (Phases TSUSHIMA-B, TSUSHIMA-C) ────────
         //
@@ -3556,10 +3586,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // made of. Both are true, but stacking two full-strength darkenings on
         // the same pixels would read as a painted-on shadow.
         surface.albedo = surface.albedo * mix(vec3(1.0), vec3(0.88, 0.97, 0.78), sheltered);
-        if enable_ground_blend {
-            ground_blend_debug = vec3<f32>(sheltered,
-                log2(max(max(length(world_ddx), length(world_ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
-        }
+//!if GROUND_BLEND
+        ground_blend_debug = vec3<f32>(sheltered,
+            log2(max(max(length(world_ddx), length(world_ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
+//!endif
 
         surface.occlusion = surface.occlusion * sky_vis;
         baked_sky_vis = sky_vis;
@@ -3642,6 +3672,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         apply_decals(&surface, hit_point, decal_froxel);
     }
 
+//!if GROUND_BLEND
     // Meshes blending into the ground under them (ground_blend.wgsl; sunscar-photoreal, 11 Nov 2026): after paint and
     // decals, before f0, wetness and snow. Off unless the material or the scene gives a blend height; never for cut-outs,
     // foliage, hair, far ground (flags 2, 4, 16, 32, 64) or skin. The scene's height skips whatever sways: a plant's
@@ -3649,7 +3680,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // own height still applies. ponytail: instances carry no moving/static flag, so the scene's default suits a world
     // of static meshes; anything that moves near the ground (first-person arms, a carried lamp) sets
     // somnium_ground_blend -1.
-    if enable_ground_blend && material.terrain_index < 0 && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
+    if material.terrain_index < 0 && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
         && (material.flags & 118u) == 0u && material.subsurface <= 0.0 {
         let scene_m = select(ground_blend.params.y, 0.0, material.wind_bend > 0.0);
         let blend_m = select(scene_m, material.ground_blend, material.ground_blend != 0.0)
@@ -3658,6 +3689,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             surface = apply_ground_blend(surface, hit_point, geo_normal, blend_m);
         }
     }
+//!endif
     surface.f0       = mix(vec3<f32>(0.04), surface.albedo, surface.metallic);
     if material.terrain_index >= 0 {
         surface.f0 = surface.f0 + vec3<f32>(terrain_wet_f0);
@@ -3665,10 +3697,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // CONTROL-N. Meshes only: terrain already has XV-H's own wetness
         // path, driven by the same weather state one level up, and applying
         // both would darken the ground twice.
+//!if GROUND_BLEND
         // A blended band's share is the ground's, whose albedo comes wet from the terrain's own material: the mesh's
         // wetness on top darkened it twice, a third darker than the ground beside it in a dry noon (the looks keep
         // the ground damp: MESH_BLENDING.md, step 0's albedo view).
         apply_wetness(&surface, material.porosity * (1.0 - ground_blend_w));
+//!else
+        apply_wetness(&surface, material.porosity);
+//!endif
     }
 
     // Water standing on level ground, and rain's rings on it (standing_water.wgsl; Sunscar weather, 11 Nov 2026):
@@ -3757,13 +3793,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var sun_depth = view_depth;
     var sun_pixel = in.clip_pos.xy;
     var traced = textureLoad(restir_vis, pixel_coords, 0);
-    if enable_ground_blend && ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
+//!if GROUND_BLEND
+    if ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
         sun_at = ground_blend_point;
         sun_normal = ground_blend_normal;
         sun_depth = -(view.view * vec4<f32>(ground_blend_point, 1.0)).z;
         sun_pixel = ground_blend_pixel;
         traced = textureLoad(restir_vis, vec2<i32>(ground_blend_pixel), 0);
     }
+//!endif
     var shadow_factor: f32;
     if (cluster_params.shading_mode & 16u) != 0u {
         // Hybrid (Sunscar, 6 Nov 2026): the traced sun covers opaque casters (TLAS mask 0x1); the cascades hold only
@@ -4142,14 +4180,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let thin_leaf = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0;
         var gi_texel = gi_upsample(in.clip_pos.xy, length(hit_point - view.camera_pos),
             select(screen_occlusion, 1.0, thin_leaf), select(0.0, material.transmission, thin_leaf));
+//!if GROUND_BLEND
         // A blended band gathers what its ground point's own pixel gathered (ground_blend.wgsl): the face's rays saw
         // the sky and the bounce of a wall, not of the ground at its foot.
-        if enable_ground_blend && ground_blend_seen > 0.0 {
+        if ground_blend_seen > 0.0 {
             let g = gi_upsample(ground_blend_pixel, ground_blend_dist, ground_blend_contact, 0.0);
             gi_texel = TracedLight(mix(gi_texel.bounce, g.bounce, ground_blend_w), mix(gi_texel.sky, g.sky, ground_blend_w),
                 mix(gi_texel.trust, g.trust, ground_blend_w), mix(gi_texel.contact, g.contact, ground_blend_w),
                 gi_texel.through);
         }
+//!endif
         var ambient = evaluate_ibl(surface, gi_texel);
         if (material.flags & 8u) != 0u {
             ambient += eye_glint(surface, ambient);
@@ -4191,8 +4231,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if (extra_flags & 2u) != 0u {
             let aux_uv = (vec2<f32>(pixel_coords) + 0.5) / vec2<f32>(textureDimensions(vis_buffer));
             let spec_gi = textureSampleLevel(lighting_aux, default_sampler, aux_uv, 0.0);
+//!if GROUND_BLEND
             // A blended band reflects the sky along its own normal, not the face's traced mirror (ground_blend.wgsl).
             let spec_w = spec_gi.a * saturate(1.0 - surface.roughness) * (1.0 - ground_blend_w);
+//!else
+            let spec_w = spec_gi.a * saturate(1.0 - surface.roughness);
+//!endif
             let n_dot_v = max(dot(surface.normal, surface.view_dir), 1e-4);
             let traced_spec = spec_gi.rgb
                 * env_brdf_approx(surface.f0, surface.roughness, n_dot_v)
@@ -4438,6 +4482,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(material.transmission, select(0.0, 1.0, leaf), gi.through, 1.0);
     }
 
+//!if GROUND_BLEND
     // 58 (38 until e85, where 38 and 39 became the traced sun's ray modes): the blended band, as numbers for a linear capture (`.somcap`): red its weight w, green how far its sky and
     // occlusion opened toward the ground's (ground_blend.wgsl; 0 off the band, and 0 where the ground point is seen),
     // blue 1 where its ground point shows on screen and lends it its light.
@@ -4449,6 +4494,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if dbg > 58.5 && dbg < 59.5 {
         return vec4<f32>(ground_blend_debug, 1.0);
     }
+//!else
+    if dbg > 57.5 && dbg < 59.5 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+//!endif
     // 47: the tree renderer's levels (pass/tree.rs with SOMNIUM_TREE_DEBUG=1; the tag is bits 1..3 of the instance's
     // share word): stored levels red (the coarsest), orange, yellow, green, cyan, blue; a walked tree's far-mesh
     // pieces magenta, its full mesh white. Everything the tree pass did not draw stays as lit.

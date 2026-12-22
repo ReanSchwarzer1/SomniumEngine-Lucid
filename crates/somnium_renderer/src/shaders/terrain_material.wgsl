@@ -25,8 +25,6 @@
 // never moved Shading ms.
 override enable_hex: bool = true;
 override enable_pom: bool = true;
-/// False unless `SOMNIUM_TERRAIN_FAR_DETAIL` is above 0: the far detail's two bands (`terrain_far_detail_band`).
-override enable_terrain_far_detail: bool = true;
 /// False when every terrain queued this frame shades through the clipmap
 /// (Phase DF). The cache already holds strongest-four + hex + height-blend, so
 /// `evaluate_terrain_material` becomes unreachable and the backend drops it —
@@ -833,10 +831,12 @@ struct TerrainSurface {
     /// Phase 25K: real per-material ambient occlusion, packed alongside the
     /// normal. Terrain has never had this — it hardcoded a fully-open 1.0.
     occlusion: f32,
+//!if TERRAIN_FAR_DETAIL
     /// The far detail's surface gradient (`terrain_far_detail_band`), already weighted; zero with the rail off.
     /// Apart from `normal` because the relief normal replaces that one past `relief_takeover`, and this rides on
     /// whichever won.
     far_grad: vec3<f32>,
+//!endif
 }
 
 struct TerrainLayerSample {
@@ -1678,6 +1678,7 @@ fn terrain_generate_texel(
 // skips the reads; up to 1 scales the first band; 1 to 2 brings in the second.
 
 /// Each band's UV scale against the layer's own tiling: a scan that repeats every 4 m repeats every 15 m, then 55 m.
+//!if TERRAIN_FAR_DETAIL
 const FAR_DETAIL_SCALE: vec2<f32> = vec2<f32>(0.27, 0.073);
 /// Metres from the eye where each band starts and where it is whole.
 const FAR_DETAIL_START: vec2<f32> = vec2<f32>(40.0, 350.0);
@@ -1727,6 +1728,7 @@ fn terrain_far_detail_band(
     out.grad = ts_to_surfgrad(s.normal_ts, tangent, bitangent) * weight;
     return out;
 }
+//!endif
 
 fn evaluate_terrain_material(
     terrain_index: u32,
@@ -1909,8 +1911,9 @@ fn evaluate_terrain_material(
     albedo = albedo * terrain_macro_octaves(local_xz, tm.macro_octave_strength.xyz);
     // Far detail, in the same space and after the far colour, so it is the far colour that keeps its grain. The rail
     // is tested first and is uniform, as hex and POM are: off skips the reads.
+//!if TERRAIN_FAR_DETAIL
     var far_grad = vec3<f32>(0.0);
-    if enable_terrain_far_detail && tm.strata.w > 0.0 {
+    if tm.strata.w > 0.0 {
         let far_level = far_detail_level(geo_normal);
         let near_band = terrain_far_detail_band(
             tm, terrain_index, selected[0], local_xz, world_ddx, world_ddy, hex, tangent, bitangent,
@@ -1932,6 +1935,7 @@ fn evaluate_terrain_material(
             far_grad += far_band.grad;
         }
     }
+//!endif
     albedo = albedo * albedo;
 
     // The wall's two strongest beds by the splat's own weights (`terrain_wall_pbr`).
@@ -2007,7 +2011,9 @@ fn evaluate_terrain_material(
     out.occlusion = occlusion;
     out.normal = resolve_surfgrad(geo_normal, surfgrad);
     // A wall wears its own projected rock, which the far colour never replaced.
+//!if TERRAIN_FAR_DETAIL
     out.far_grad = far_grad * (1.0 - cliff_blend);
+//!endif
     return out;
 }
 

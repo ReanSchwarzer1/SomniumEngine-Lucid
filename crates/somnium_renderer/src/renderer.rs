@@ -9502,7 +9502,7 @@ pub(crate) fn far_ground_detail() -> bool {
 /// `SOMNIUM_CASCADE_BIAS_M=<metres>` (17 Dec 2026): the cascades' depth epsilon under the traced sun, in metres (0.05
 /// is the value to try). Unset or 0 keeps the constant, 0.0002 of a box two kilometres deep and more: 0.4 m at the
 /// least, within which nothing in a cascade shadows its receiver.
-fn cascade_bias_m() -> f32 {
+pub(crate) fn cascade_bias_m() -> f32 {
     static BIAS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| parse_cascade_bias(std::env::var("SOMNIUM_CASCADE_BIAS_M").ok().as_deref()));
     *BIAS
 }
