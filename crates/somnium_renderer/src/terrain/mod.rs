@@ -86,7 +86,7 @@ fn far_detail_rail(value: Option<&str>) -> f32 {
 }
 
 /// [`far_detail_rail`] of the environment, read once: `gpu_material` runs per terrain per frame.
-fn far_detail() -> f32 {
+pub(crate) fn far_detail() -> f32 {
     static RAIL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *RAIL.get_or_init(|| far_detail_rail(std::env::var("SOMNIUM_TERRAIN_FAR_DETAIL").ok().as_deref()))
 }

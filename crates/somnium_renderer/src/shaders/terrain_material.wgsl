@@ -25,6 +25,8 @@
 // never moved Shading ms.
 override enable_hex: bool = true;
 override enable_pom: bool = true;
+/// False unless `SOMNIUM_TERRAIN_FAR_DETAIL` is above 0: the far detail's two bands (`terrain_far_detail_band`).
+override enable_terrain_far_detail: bool = true;
 /// False when every terrain queued this frame shades through the clipmap
 /// (Phase DF). The cache already holds strongest-four + hex + height-blend, so
 /// `evaluate_terrain_material` becomes unreachable and the backend drops it —
@@ -1908,7 +1910,7 @@ fn evaluate_terrain_material(
     // Far detail, in the same space and after the far colour, so it is the far colour that keeps its grain. The rail
     // is tested first and is uniform, as hex and POM are: off skips the reads.
     var far_grad = vec3<f32>(0.0);
-    if tm.strata.w > 0.0 {
+    if enable_terrain_far_detail && tm.strata.w > 0.0 {
         let far_level = far_detail_level(geo_normal);
         let near_band = terrain_far_detail_band(
             tm, terrain_index, selected[0], local_xz, world_ddx, world_ddy, hex, tangent, bitangent,

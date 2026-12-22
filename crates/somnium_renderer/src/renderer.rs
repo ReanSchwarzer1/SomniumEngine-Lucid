@@ -6164,9 +6164,7 @@ impl SomniumRenderer {
         // SOMNIUM_GROUND_BLEND=1 turns the blend on. Unset, the list is empty and every mesh shades as it did without
         // it, whatever its material or the scene asks: 668 of Sunscar's rock models carry a blend height already, so
         // the blend stays out of a world until its pairs are won there.
-        static GROUND_ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("SOMNIUM_GROUND_BLEND").as_deref() == Ok("1"));
-        ground[0] = if ab_off || surfaces_off || !*GROUND_ON { 0.0 } else { count as f32 };
+        ground[0] = if ab_off || surfaces_off || !ground_blend_on() { 0.0 } else { count as f32 };
         ground[1] = self.ground_blend_default;
         // SOMNIUM_GROUND_BLEND_SCALE=0.5 (tuning stills): every blend height, the materials' own and the scene's, times
         // this, so a proof can show 0.3 m against 0.6 m without anyone's assets changing. 1 by default.
@@ -9476,10 +9474,17 @@ fn flat_caster_m() -> f32 {
     if bias > 0.0 { bias.min(FLAT_CASTER_M) } else { FLAT_CASTER_M }
 }
 
+/// `SOMNIUM_GROUND_BLEND=1`: meshes blend into the ground (ground_blend.wgsl). Off unless set.
+pub(crate) fn ground_blend_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_GROUND_BLEND").as_deref() == Ok("1"));
+    *ON
+}
+
 /// `SOMNIUM_CASCADE_PENUMBRA=1` (17 Dec 2026): under the traced sun, the shadows the cascades still draw (cut-out
 /// cards, casters under a metre, posed bodies) take the sun's penumbra, as the traced ones beside them do. Off unless
 /// set, until it wins its blind pair.
-fn cascade_penumbra() -> bool {
+pub(crate) fn cascade_penumbra() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("SOMNIUM_CASCADE_PENUMBRA").as_deref() == Ok("1"));
     *ON
@@ -9488,7 +9493,7 @@ fn cascade_penumbra() -> bool {
 /// `SOMNIUM_FAR_GROUND_DETAIL=1` (17 Dec 2026): the stand-ins and backdrop past the tiles wear the tiles' far detail
 /// (shading.wgsl `apply_far_ground_detail`), so its grain does not stop at the tiles' edge. It needs the terrain's
 /// own rail at 2 (`SOMNIUM_TERRAIN_FAR_DETAIL=2`). Off unless set, until it wins its blind pair.
-fn far_ground_detail() -> bool {
+pub(crate) fn far_ground_detail() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("SOMNIUM_FAR_GROUND_DETAIL").as_deref() == Ok("1"));
     *ON

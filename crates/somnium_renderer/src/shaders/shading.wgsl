@@ -889,6 +889,13 @@ const IMPOSTOR_LEAF_FRESNEL: bool = false;
 // sets these false so DXC deletes PCSS/contact/clipmap/debug from the
 // shader. Runtime `shading_mode` bits cannot do that.
 override enable_pcss: bool = true;
+/// The 17 Dec 2026 surface work, each false unless its environment switch is set (`ShadingSpec::constants`). Their
+/// runtime tests alone left every loop and texture read in the module: with all of them off, the shading pass still
+/// cost 1.5 to 4 ms more a frame than the build without them (18 Dec, `split_e89`).
+override enable_ground_blend: bool = true;
+override enable_cascade_penumbra: bool = true;
+override enable_vertex_tangents: bool = true;
+override enable_far_ground_detail: bool = true;
 override enable_contact: bool = true;
 override enable_clipmap: bool = true;
 
@@ -2260,7 +2267,7 @@ fn sample_shadow_cascade(
 
     // Bit 10 of shading_mode: the shadow takes the sun's penumbra. A uniform bit, so the frame without it runs the
     // one compare below and none of this.
-    if (cluster_params.shading_mode & 1024u) != 0u {
+    if enable_cascade_penumbra && (cluster_params.shading_mode & 1024u) != 0u {
         return cascade_penumbra_shadow(atlas_coord, cascade, compare_depth, texel_world, rotation);
     }
 
@@ -3039,7 +3046,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // tangent that varies across the surface. Where all three corners carry one, the tangent is theirs,
     // interpolated like the normal. A corner without (a mirror line, terrain, grass, a posed body) keeps the
     // triangle's frame for the whole triangle, and so does far ground below.
-    if (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {
+    if enable_vertex_tangents && (cluster_params.shading_mode & 2048u) != 0u && tbn_valid && !is_grass {
         let held = arrayLength(&vertex_tangents);
         let corner = vec3<u32>(i0, i1, i2) + vec3<u32>(instance.vertex_offset);
         if all(corner < vec3<u32>(held)) {
@@ -3288,7 +3295,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // The same test as the normal map's own read above: a map that was not read gives no relief.
         apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal,
             material.normal_map >= 0 && tbn_valid && ((cluster_params.shading_mode >> 16u) & 255u) < 128u);
-        if (cluster_params.shading_mode & 4096u) != 0u {
+        if enable_far_ground_detail && (cluster_params.shading_mode & 4096u) != 0u {
             // In the tiles' own coordinates (`terrain_xz`), so a scan lies where the tile beside it laid it.
             let far_xz = hit_point.xz - terrain_materials[0].terrain_origin;
             apply_far_ground_detail(&surface, far_base, far_xz, dpdx(far_xz), dpdy(far_xz),
@@ -3459,7 +3466,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // The far detail's normal (`terrain_far_detail_band`) rides on whichever normal won above: past
         // `relief_takeover` that is the relief normal, which knows nothing under a metre. Skipped whole with the
         // rail off, so the old path's normal is not even renormalised.
-        if terrain_materials[tm_idx].strata.w > 0.0 {
+        if enable_terrain_far_detail && terrain_materials[tm_idx].strata.w > 0.0 {
             surface.normal = resolve_surfgrad(surface.normal, terrain.far_grad);
         }
 
@@ -3549,8 +3556,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // made of. Both are true, but stacking two full-strength darkenings on
         // the same pixels would read as a painted-on shadow.
         surface.albedo = surface.albedo * mix(vec3(1.0), vec3(0.88, 0.97, 0.78), sheltered);
-        ground_blend_debug = vec3<f32>(sheltered,
-            log2(max(max(length(world_ddx), length(world_ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
+        if enable_ground_blend {
+            ground_blend_debug = vec3<f32>(sheltered,
+                log2(max(max(length(world_ddx), length(world_ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
+        }
 
         surface.occlusion = surface.occlusion * sky_vis;
         baked_sky_vis = sky_vis;
@@ -3640,7 +3649,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // own height still applies. ponytail: instances carry no moving/static flag, so the scene's default suits a world
     // of static meshes; anything that moves near the ground (first-person arms, a carried lamp) sets
     // somnium_ground_blend -1.
-    if material.terrain_index < 0 && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
+    if enable_ground_blend && material.terrain_index < 0 && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
         && (material.flags & 118u) == 0u && material.subsurface <= 0.0 {
         let scene_m = select(ground_blend.params.y, 0.0, material.wind_bend > 0.0);
         let blend_m = select(scene_m, material.ground_blend, material.ground_blend != 0.0)
@@ -3748,7 +3757,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var sun_depth = view_depth;
     var sun_pixel = in.clip_pos.xy;
     var traced = textureLoad(restir_vis, pixel_coords, 0);
-    if ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
+    if enable_ground_blend && ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
         sun_at = ground_blend_point;
         sun_normal = ground_blend_normal;
         sun_depth = -(view.view * vec4<f32>(ground_blend_point, 1.0)).z;
@@ -4135,7 +4144,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             select(screen_occlusion, 1.0, thin_leaf), select(0.0, material.transmission, thin_leaf));
         // A blended band gathers what its ground point's own pixel gathered (ground_blend.wgsl): the face's rays saw
         // the sky and the bounce of a wall, not of the ground at its foot.
-        if ground_blend_seen > 0.0 {
+        if enable_ground_blend && ground_blend_seen > 0.0 {
             let g = gi_upsample(ground_blend_pixel, ground_blend_dist, ground_blend_contact, 0.0);
             gi_texel = TracedLight(mix(gi_texel.bounce, g.bounce, ground_blend_w), mix(gi_texel.sky, g.sky, ground_blend_w),
                 mix(gi_texel.trust, g.trust, ground_blend_w), mix(gi_texel.contact, g.contact, ground_blend_w),
