@@ -196,95 +196,65 @@ fn terrain_weight_noise(world_xz: vec2<f32>, layer: u32, scale: f32) -> f32 {
     return (n0 - 0.5) + (n1 - 0.5) * 0.5;
 }
 
-/// Perturb normalised splat weights, in place, before strongest-four runs.
-///
-/// **Before** selection is the whole point: a perturbation applied afterwards
-/// can only wobble an edge the four winners already drew, where one applied
-/// beforehand can change *which* four win. That is the difference between a
-/// wobbly oval and an interlocked one.
-///
-/// Scaled by `4·w·(1−w)`, which is zero at both ends and one at w = 0.5, so a
-/// fully-painted area and a bare area both stay exactly put and only the
-/// transition band moves. Without the envelope, noise punches holes in the
-/// middle of solid ground: an author who painted a road gets gravel in it.
-///
-/// Renormalises afterwards. The envelope is symmetric but the noise sample is
-/// not, so the perturbed weights do not sum to one on their own, and
-/// `discarded` downstream is defined as the weight the strongest-four
-/// selection threw away. Letting that drift makes a debug channel lie about
-/// the selection it exists to report.
-fn terrain_perturb_weights(
-    tm: TerrainMaterial,
-    weight: ptr<function, array<f32, 32>>,
-    local_xz: vec2<f32>,
-) {
-    let amount = tm.weight_noise_strength;
-    let scale = max(tm.weight_noise_scale, 1.0e-4);
-    // Splat weights are sparse: two or three layers meet at any texel and the rest are exactly zero. The layers that
-    // move are gathered first and then visited one a turn, so neighbouring pixels do their first, second and third
-    // layer together. With the noise inside the scan each slot was its own turn for whichever pixels held that layer:
-    // 1.7 ms of the shading pass on a meadow (22 Dec 2026, ground_a).
-    var total = 0.0;
-    var moving = 0u;
-    for (var i = 0u; i < terrain_scan; i = i + 1u) {
-        if !terrain_layer_is_active(i) { continue; }
-        let w = (*weight)[i];
-        if w > 0.0 && w < 1.0 {
-            moving |= 1u << i;
-        } else {
-            total += w;
-        }
-    }
-    while moving != 0u {
-        let i = firstTrailingBit(moving);
-        moving &= moving - 1u;
-        let w = (*weight)[i];
-        let moved = saturate(
-            w + terrain_weight_noise(local_xz, i, scale) * amount * w * (1.0 - w) * 4.0);
-        (*weight)[i] = moved;
-        total += moved;
-    }
-    let inv = 1.0 / max(total, 0.0001);
-    for (var i = 0u; i < terrain_scan; i = i + 1u) {
-        if !terrain_layer_is_active(i) { continue; }
-        (*weight)[i] = (*weight)[i] * inv;
-    }
+/// The four strongest layers at a point and their weights, strongest first; the weights of all layers sum to one.
+struct TerrainPick {
+    layer: vec4<u32>,
+    weight: vec4<f32>,
 }
 
-/// The same weights with TSUSHIMA-G's boundary perturbation applied.
+/// Splat samples to the four strongest layers, each weight moved by the painted-edge noise **before** it competes.
 ///
-/// # Why this is a separate function and not a flag
+/// Before the choice is the whole point: a perturbation applied afterwards can only wobble an edge the four winners
+/// already drew, where one applied beforehand can change *which* four win. That is the difference between a wobbly
+/// oval and an interlocked one.
 ///
-/// `terrain_perturb_weights` is a `terrain_scan`-iteration loop containing two
-/// value-noise evaluations, and `terrain_scan` is an `override` — a
-/// compile-time constant. A backend can therefore fully unroll it: 32
-/// iterations times two octaves times four lattice hashes permits 256 inlined
-/// hash bodies in whatever calls this.
+/// Scaled by `4·w·(1−w)`, which is zero at both ends and one at w = 0.5, so a fully-painted area and a bare area both
+/// stay exactly put and only the transition band moves. Without the envelope, noise punches holes in the middle of
+/// solid ground: an author who painted a road gets gravel in it. Strength 0 is the exact identity.
 ///
-/// In the raster shading pass that is affordable and was measured to be.
-/// Inlined into a **ray-query** pipeline it is not: `rt_hit.wgsl` is composed
-/// into `restir_gi.wgsl`, `lighting_extra.wgsl` and `water_reflection.wgsl`, and
-/// NVIDIA's Vulkan driver compiling ReSTIR-GI's `initial_and_temporal` with
-/// this in the hit path reached **47 GB of private memory** and never finished
-/// startup. Guarding one pipeline just moved the explosion to the next
-/// ray-query root that composes this file.
+/// The weights are divided by their sum afterwards: the envelope is symmetric but the noise is not, and `discarded`
+/// downstream is the weight the choice threw away.
 ///
-/// So the split is not stylistic. The traced paths call the plain unpack. This
-/// can make a painted boundary slightly less irregular in secondary lighting,
-/// but the raster path keeps the authored perturbation and startup compilation
-/// remains bounded.
-fn terrain_unpack_splats_painted(
-    s: array<vec4<f32>, 8>,
-    tm: TerrainMaterial,
-    local_xz: vec2<f32>,
-) -> array<f32, 32> {
-    var w = terrain_unpack_splats(s);
-    // Strength 0 is the exact identity — not "noise scaled to nothing", the
-    // original weights untouched and two loops not run.
-    if tm.weight_noise_strength > 0.0 {
-        terrain_perturb_weights(tm, &w, local_xz);
+/// Four or five layers meet at a texel, so only those are visited, one a turn, and nothing is kept but the best four.
+/// The version before wrote, rescaled and scanned a 32-slot array for every pixel (about 30% of the ground's shading,
+/// 22 Dec 2026, noise2). The loop's length is data, so no backend can unroll it. Raster paths only all the same: the
+/// ray-query roots compose `terrain_splat_core.wgsl` and its plain unpack (`rt_hit.wgsl`), because the unrolled noise
+/// once took NVIDIA's compiler to 47 GB there.
+fn terrain_pick_painted(splats: array<vec4<f32>, 8>, tm: TerrainMaterial, local_xz: vec2<f32>) -> TerrainPick {
+    var s = splats;
+    var present = 0u;
+    var sum = 0.0;
+    for (var g = 0u; g < terrain_splat_groups(); g = g + 1u) {
+        let v = s[g];
+        let bits = select(vec4<u32>(0u), vec4<u32>(1u, 2u, 4u, 8u), v > vec4<f32>(0.0));
+        present |= (bits.x | bits.y | bits.z | bits.w) << (g * 4u);
+        sum += v.x + v.y + v.z + v.w;
     }
-    return w;
+    present &= terrain_active_layers;
+    let inv = 1.0 / max(sum, 0.0001);
+    let amount = tm.weight_noise_strength;
+    let scale = max(tm.weight_noise_scale, 1.0e-4);
+
+    var pick: TerrainPick;
+    pick.layer = vec4<u32>(0u);
+    pick.weight = vec4<f32>(0.0);
+    var total = 0.0;
+    while present != 0u {
+        let i = firstTrailingBit(present);
+        present &= present - 1u;
+        var w = s[i / 4u][i % 4u] * inv;
+        if amount > 0.0 && w < 1.0 {
+            w = saturate(w + terrain_weight_noise(local_xz, i, scale) * amount * w * (1.0 - w) * 4.0);
+        }
+        total += w;
+        // Into its place among the four; the lower index keeps a tie.
+        let enters = vec4<f32>(w) > pick.weight;
+        let shifts = vec4<bool>(false, enters.x, enters.y, enters.z);
+        pick.weight = select(pick.weight, select(vec4<f32>(w), vec4<f32>(0.0, pick.weight.xyz), shifts), enters);
+        pick.layer = select(pick.layer, select(vec4<u32>(i), vec4<u32>(0u, pick.layer.xyz), shifts), enters);
+    }
+    pick.weight = pick.weight / max(total, 0.0001);
+    return pick;
 }
 
 fn ts_to_surfgrad(n_ts: vec3<f32>, tangent: vec3<f32>, bitangent: vec3<f32>) -> vec3<f32> {
@@ -1565,22 +1535,15 @@ fn terrain_generate_texel(
     let splat_ddy = world_ddy * tm.inv_world_size;
     let local_xz = world_xz - tm.terrain_origin;
     var splat_s = terrain_fetch_splats(tm, terrain_index, splat_uv, splat_ddx, splat_ddy);
-    var weight = terrain_unpack_splats_painted(splat_s, tm, local_xz);
-    let selected = terrain_strongest_four(&weight);
-    var kept = 0.0;
-    for (var s = 0u; s < 4u; s = s + 1u) {
-        kept += weight[selected[s]];
-    }
+    let pick = terrain_pick_painted(splat_s, tm, local_xz);
+    var selected = array<u32, 4>(pick.layer.x, pick.layer.y, pick.layer.z, pick.layer.w);
+    var kept = pick.weight.x + pick.weight.y + pick.weight.z + pick.weight.w;
     kept = max(kept, 0.0001);
     // Renormalise the four survivors and nothing else. The old form built a
     // second `array<f32, 32>`, wrote all 32 slots, and then only ever read the
     // four selected indices back out.
     var sel_w = array<f32, 4>(
-        weight[selected[0]] / kept,
-        weight[selected[1]] / kept,
-        weight[selected[2]] / kept,
-        weight[selected[3]] / kept,
-    );
+        pick.weight.x / kept, pick.weight.y / kept, pick.weight.z / kept, pick.weight.w / kept);
     let geo_normal = vec3<f32>(0.0, 1.0, 0.0);
     let tangent = vec3<f32>(1.0, 0.0, 0.0);
     let bitangent = vec3<f32>(0.0, 0.0, 1.0);
@@ -1756,28 +1719,20 @@ fn evaluate_terrain_material(
     // world position and runs inside it.
     let local_xz = terrain_xz;
     var splat_s = terrain_fetch_splats(tm, terrain_index, splat_uv, splat_ddx, splat_ddy);
-    var weight = terrain_unpack_splats_painted(splat_s, tm, local_xz);
-    let selected = terrain_strongest_four(&weight);
-    var kept = 0.0;
-    for (var s = 0u; s < 4u; s = s + 1u) {
-        kept += weight[selected[s]];
-    }
+    let pick = terrain_pick_painted(splat_s, tm, local_xz);
+    var selected = array<u32, 4>(pick.layer.x, pick.layer.y, pick.layer.z, pick.layer.w);
+    var kept = pick.weight.x + pick.weight.y + pick.weight.z + pick.weight.w;
     let discarded = 1.0 - kept;
     let selected_rgb = vec3<f32>(
         f32(selected[0]), f32(selected[1]), f32(selected[2])) / 31.0;
-    let weight_rgb = vec3<f32>(
-        weight[selected[0]], weight[selected[1]], weight[selected[2]]);
+    let weight_rgb = pick.weight.xyz;
     kept = max(kept, 0.0001);
     // Renormalise the four survivors and nothing else — see the same change in
     // `terrain_generate_texel`. Everything below reads `weight` only at the
     // selected indices, so the 32-slot `gated` array and its 32-iteration
     // rewrite were pure scratch traffic on every terrain pixel.
     var sel_w = array<f32, 4>(
-        weight[selected[0]] / kept,
-        weight[selected[1]] / kept,
-        weight[selected[2]] / kept,
-        weight[selected[3]] / kept,
-    );
+        pick.weight.x / kept, pick.weight.y / kept, pick.weight.z / kept, pick.weight.w / kept);
 
     let view_distance = distance(world_pos, view.camera_pos);
     let fade = terrain_detail_fade(tm, view_distance);

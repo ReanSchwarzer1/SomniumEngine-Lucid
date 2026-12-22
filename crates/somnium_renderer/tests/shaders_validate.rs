@@ -883,7 +883,7 @@ fn the_specular_bound_covers_every_light_and_spares_diffuse() {
 
 /// TSUSHIMA-G's perturbation is worth nothing unless it runs before selection.
 ///
-/// A perturbation applied after `terrain_strongest_four` can only wobble an
+/// A perturbation applied after the choice of four can only wobble an
 /// edge the four winners have already drawn. Applied before, it can change
 /// *which* four win, which is what turns an oval into an interlocked boundary.
 /// Both are one line apart in the source and produce pictures that differ only
@@ -893,38 +893,15 @@ fn the_specular_bound_covers_every_light_and_spares_diffuse() {
 fn weight_noise_is_applied_before_strongest_four() {
     let source = composed("shading.wgsl");
 
-    // Inside the painted unpack, not at the call sites: two call sites means
-    // two chances for one to be missed.
-    let unpack = source
-        .find("fn terrain_unpack_splats_painted(")
-        .expect("terrain_unpack_splats_painted is still there");
-    let perturb = source
-        .find("terrain_perturb_weights(tm, &w, local_xz);")
-        .expect("the perturbation call is still inside the painted unpack");
-    let unpack_end = source[unpack..]
-        .find("\n}")
-        .expect("terrain_unpack_splats_painted has a closing brace")
-        + unpack;
-    assert!(
-        perturb > unpack && perturb < unpack_end,
-        "the perturbation left the painted unpack, so a call site can now miss it"
-    );
-
-    // And every caller unpacks before it selects.
-    let mut sites = 0usize;
-    for (at, _) in source.match_indices("terrain_unpack_splats_painted(splat_s, tm, local_xz)") {
-        let select = source[at..]
-            .find("terrain_strongest_four(&weight)")
-            .map(|o| o + at)
-            .expect("a call site that unpacks but never selects");
-        assert!(
-            at < select,
-            "weights are selected before they are perturbed"
-        );
-        sites += 1;
-    }
+    // One function does both, so no call site can choose first: the noise, then the place among the four.
+    let start = source.find("fn terrain_pick_painted(").expect("terrain_pick_painted is still there");
+    let pick = &source[start..start + source[start..].find("\n}").expect("it has a closing brace")];
+    let noise = pick.find("terrain_weight_noise(local_xz, i, scale)").expect("the pick perturbs the weights");
+    let choose = pick.find("let enters = ").expect("the pick chooses the strongest four");
+    assert!(noise < choose, "weights are selected before they are perturbed");
     assert_eq!(
-        sites, 2,
+        source.matches("terrain_pick_painted(splat_s, tm, local_xz)").count(),
+        2,
         "shading.wgsl composes the live and clipmap-generate paths; \
          a third or a missing one means a path changed shape"
     );
@@ -935,7 +912,7 @@ fn weight_noise_is_applied_before_strongest_four() {
 /// This is a memory guard, not a correctness one, and it is worth a test
 /// because the failure is invisible in source and catastrophic at runtime.
 ///
-/// `terrain_perturb_weights` is a `terrain_scan`-iteration loop holding two
+/// The perturbation was a `terrain_scan`-iteration loop holding two
 /// value-noise evaluations, and `terrain_scan` is a compile-time `override`.
 /// Routing `rt_hit.wgsl` through it took NVIDIA's Vulkan driver to **47 GB of
 /// private memory** compiling ReSTIR-GI's `initial_and_temporal`, and the engine
@@ -954,7 +931,7 @@ fn ray_query_terrain_hit_uses_the_bounded_splat_unpack() {
     ] {
         let source = composed(root);
         assert!(
-            !source.contains("fn terrain_perturb_weights("),
+            !source.contains("fn terrain_pick_painted("),
             "{root} still composes the full painted terrain material"
         );
         let start = source
@@ -974,7 +951,7 @@ fn ray_query_terrain_hit_uses_the_bounded_splat_unpack() {
             .join("\n");
         let terrain_hit = terrain_hit.as_str();
         assert!(
-            !terrain_hit.contains("terrain_unpack_splats_painted("),
+            !terrain_hit.contains("terrain_pick_painted("),
             "{root}'s terrain hit calls the perturbing unpack, recreating the \
              47 GB startup compilation."
         );

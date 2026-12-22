@@ -2965,12 +2965,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let splats = terrain_fetch_splats(tm, terrain_index, uv,
                 dpdx(hit_point.xz) * tm.inv_world_size,
                 dpdy(hit_point.xz) * tm.inv_world_size);
-            var weights = terrain_unpack_splats_painted(splats, tm, hit_point.xz - tm.terrain_origin);
-            let dominant = terrain_strongest_four(&weights)[0];
-            let map = terrain_layer_albedo_map(tm, terrain_index, dominant);
-            if map >= 0 && weights[dominant] > 0.0 {
+            let pick = terrain_pick_painted(splats, tm, hit_point.xz - tm.terrain_origin);
+            let map = terrain_layer_albedo_map(tm, terrain_index, pick.layer.x);
+            if map >= 0 && pick.weight.x > 0.0 {
                 let dims = vec2<f32>(textureDimensions(textures[map], 0));
-                density = sqrt(dims.x * dims.y) * abs(terrain_layer_tiling(tm, terrain_index, dominant));
+                density = sqrt(dims.x * dims.y) * abs(terrain_layer_tiling(tm, terrain_index, pick.layer.x));
             }
         } else if material.albedo_map >= 0 {
             let world_area = length(face_cross);
