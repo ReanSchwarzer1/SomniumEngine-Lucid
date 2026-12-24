@@ -136,6 +136,14 @@ pub struct SceneTarget<'a> {
 /// The slot the editor overlays read from, after every view has been recorded.
 const OVERLAY_VIEW_SLOT: u64 = VIEW_SLOTS - 1;
 
+/// Whether the scene draws with FSR's sub-pixel offset. `SOMNIUM_SCENE_JITTER=0` puts back the frame before
+/// 24 Dec 2026 (never jittered, FSR told that it was), to compare the two in one program.
+fn scene_jitter() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_SCENE_JITTER").as_deref() != Ok("0"));
+    *ON
+}
+
 /// What a frame's per-view overrides are overriding.
 ///
 /// MORROWIND-J step 3. A view may turn TAA off or select a debug
@@ -2953,6 +2961,9 @@ impl SomniumRenderer {
         jittered.z_axis.x += jitter.x;
         jittered.z_axis.y += jitter.y;
 
+        if !scene_jitter() {
+            jittered = proj;
+        }
         self.view_proj = jittered * view;
         // Built from small numbers only: `jittered * view` holds a translation of camera x 10^1..10^5, and taking
         // it back out in f32 cancels to the same 2^-6 steps this exists to avoid (Sunscar, 5 Nov 2026).
@@ -5150,9 +5161,11 @@ impl SomniumRenderer {
         // Overlays draw onto the reconstructed image. The scene used a jittered
         // view_proj; FSR/TAA already undid that. Feeding the jittered matrix
         // here makes gizmos and outlines swim by a pixel every frame.
-        // The same rule as the scene's upload above: one view keeps the plain
-        // write it has always used.
-        if self.views.len() > 1 {
+        // Through the encoder whenever the scene is jittered (24 Dec 2026): a
+        // plain write here lands at the top of the submit and wins over the
+        // scene's own, so every frame drew unjittered while FSR was told of an
+        // offset, and thin edges never got their anti-aliasing.
+        if self.views.len() > 1 || scene_jitter() {
             self.stage_view_buffer(
                 &ctx.queue,
                 &mut encoder,
@@ -5718,6 +5731,8 @@ impl SomniumRenderer {
         //
         // Through the encoder, not `write_buffer`: see `stage_view_buffer`.
         //
+        // (24 Dec 2026: one view now draws jittered, see the overlays' upload and
+        // `scene_jitter`; what follows is why it did not before.)
         // **Unjittered, and deliberately.** `self.view_proj` carries the TAA /
         // FSR sub-pixel offset, and before the staging fix below it never
         // reached a shader: the editor overlays upload the unjittered matrix
