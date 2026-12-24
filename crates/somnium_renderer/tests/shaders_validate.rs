@@ -1419,11 +1419,16 @@ fn surface_work_that_is_off_is_not_in_the_text() {
 }
 
 /// `default_sampler` repeats, so a map spanning one terrain tile read at a bare
-/// `splat_uv` blends in the far side of the tile: a pale line at every border.
+/// `splat_uv` blends in the far side of the tile. And the ground's footprint
+/// must not jump by a tile where a pixel quad straddles a border.
 #[test]
 fn whole_tile_maps_are_read_inside_their_own_tile() {
     let terrain = include_str!("../src/shaders/terrain_material.wgsl");
     let flat: String = terrain.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!flat.contains("default_sampler, splat_uv"), "a whole-tile map is read across its rim");
     assert_eq!(flat.matches("default_sampler, terrain_tile_uv(").count(), 6);
+    let shading = include_str!("../src/shaders/shading.wgsl");
+    for d in ["dpdx", "dpdy"] {
+        assert!(shading.contains(&format!("{d}(terrain_xz) + {d}(terrain_materials[tm_idx].terrain_origin)")));
+    }
 }

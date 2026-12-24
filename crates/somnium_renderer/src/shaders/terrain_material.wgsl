@@ -1272,7 +1272,7 @@ fn terrain_macro_weight(tm: TerrainMaterial, alpha: f32, world_pos: vec3<f32>) -
 /// The splat, macro, relief, horizon and sky maps each span one terrain tile,
 /// and `default_sampler` repeats (the layer textures need that). At the rim the
 /// filter therefore took half its weight from the opposite side of the tile, a
-/// kilometre off: a pixel-wide pale line along every tile border. The margin is
+/// kilometre off, over the last half texel (about half a metre). The margin is
 /// half the sampled footprint, long axis plus the trilinear texel, so it holds
 /// at every mip and is never wider on screen than the pixel it serves.
 fn terrain_tile_uv(map: i32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec2<f32> {

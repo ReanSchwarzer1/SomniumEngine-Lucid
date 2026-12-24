@@ -3419,8 +3419,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // those digits back (Sunscar, 31 Oct 2026: blocky texels at the feet on every layer).
         let terrain_xz = (instance.model * vec4<f32>(local_hit, 0.0)).xz
             + (instance.model[3].xz - terrain_materials[tm_idx].terrain_origin);
-        let world_ddx = dpdx(terrain_xz);
-        let world_ddy = dpdy(terrain_xz);
+        // Plus the step of the origin: `terrain_xz` starts again at every tile, so a 2x2 quad across a border read a
+        // footprint a kilometre wide and drew the tile's mean colour, a pale line along every border. Inside a tile
+        // the origin's step is exactly zero and costs no digit.
+        let world_ddx = dpdx(terrain_xz) + dpdx(terrain_materials[tm_idx].terrain_origin);
+        let world_ddy = dpdy(terrain_xz) + dpdy(terrain_materials[tm_idx].terrain_origin);
         var terrain: TerrainSurface;
         // `enable_live_terrain` is checked first and is a pipeline override, so
         // when the clipmap owns every queued terrain the live branch is
