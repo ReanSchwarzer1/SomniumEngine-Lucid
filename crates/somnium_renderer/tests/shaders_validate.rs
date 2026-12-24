@@ -1417,3 +1417,13 @@ fn surface_work_that_is_off_is_not_in_the_text() {
         check("one switch", &shaders.source("shading.wgsl", somnium_shader::Defines::bit(bit)).unwrap());
     }
 }
+
+/// `default_sampler` repeats, so a map spanning one terrain tile read at a bare
+/// `splat_uv` blends in the far side of the tile: a pale line at every border.
+#[test]
+fn whole_tile_maps_are_read_inside_their_own_tile() {
+    let terrain = include_str!("../src/shaders/terrain_material.wgsl");
+    let flat: String = terrain.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!flat.contains("default_sampler, splat_uv"), "a whole-tile map is read across its rim");
+    assert_eq!(flat.matches("default_sampler, terrain_tile_uv(").count(), 6);
+}

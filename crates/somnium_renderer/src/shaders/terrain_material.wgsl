@@ -691,8 +691,12 @@ fn terrain_horizon_shadow(
     // Bindless *indices* cross the function boundary, never the textures:
     // pulling a texture out of a binding array and passing it segfaults naga's
     // SPIR-V backend during pipeline creation, with no diagnostic.
-    let lo = textureSampleLevel(textures[tm.horizon_map_a], default_sampler, splat_uv, 0.0);
-    let hi = textureSampleLevel(textures[tm.horizon_map_b], default_sampler, splat_uv, 0.0);
+    let lo = textureSampleLevel(
+        textures[tm.horizon_map_a], default_sampler,
+        terrain_tile_uv(tm.horizon_map_a, splat_uv, vec2<f32>(0.0), vec2<f32>(0.0)), 0.0);
+    let hi = textureSampleLevel(
+        textures[tm.horizon_map_b], default_sampler,
+        terrain_tile_uv(tm.horizon_map_b, splat_uv, vec2<f32>(0.0), vec2<f32>(0.0)), 0.0);
     let packed = array<f32, 8>(lo.r, lo.g, lo.b, lo.a, hi.r, hi.g, hi.b, hi.a);
     let angle = mix(packed[b0], packed[b1], f) * (TERRAIN_PI * 0.5);
 
@@ -726,7 +730,8 @@ fn terrain_relief_normal(
         return vec4<f32>(0.0, 1.0, 0.0, 1.0);
     }
     let s = textureSampleGrad(
-        textures[tm.relief_map], default_sampler, splat_uv, splat_ddx, splat_ddy);
+        textures[tm.relief_map], default_sampler,
+        terrain_tile_uv(tm.relief_map, splat_uv, splat_ddx, splat_ddy), splat_ddx, splat_ddy);
     let xz = s.rg * 2.0 - 1.0;
     // Y is reconstructed rather than stored. On a heightfield the normal's Y
     // is always positive, so the sign is never in question and the channel is
@@ -772,7 +777,9 @@ fn terrain_sky_visibility(tm: TerrainMaterial, splat_uv: vec2<f32>) -> f32 {
     if tm.skyvis_map < 0 {
         return 1.0;
     }
-    let sv = textureSampleLevel(textures[tm.skyvis_map], default_sampler, splat_uv, 0.0);
+    let sv = textureSampleLevel(
+        textures[tm.skyvis_map], default_sampler,
+        terrain_tile_uv(tm.skyvis_map, splat_uv, vec2<f32>(0.0), vec2<f32>(0.0)), 0.0);
     let bent = sv.rgb * 2.0 - 1.0;
     if dot(bent, bent) > 1e-4 {
         terrain_sky_bent = normalize(bent);
@@ -1260,6 +1267,22 @@ fn terrain_macro_weight(tm: TerrainMaterial, alpha: f32, world_pos: vec3<f32>) -
     return alpha * top * terrain_macro_fade(world_pos);
 }
 
+/// A tile's own UV, kept off its rim so a whole-tile map never reads across it.
+///
+/// The splat, macro, relief, horizon and sky maps each span one terrain tile,
+/// and `default_sampler` repeats (the layer textures need that). At the rim the
+/// filter therefore took half its weight from the opposite side of the tile, a
+/// kilometre off: a pixel-wide pale line along every tile border. The margin is
+/// half the sampled footprint, long axis plus the trilinear texel, so it holds
+/// at every mip and is never wider on screen than the pixel it serves.
+fn terrain_tile_uv(map: i32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec2<f32> {
+    let dims = vec2<f32>(textureDimensions(textures[map]));
+    let a = length(ddx * dims);
+    let b = length(ddy * dims);
+    let margin = min(vec2<f32>(0.5 * max(a, b) + max(0.5, min(a, b))) / dims, vec2<f32>(0.5));
+    return clamp(uv, margin, 1.0 - margin);
+}
+
 /// Sample the macro map at a terrain-global UV, returning colour and the
 /// per-texel strength its alpha carries.
 ///
@@ -1275,7 +1298,9 @@ fn terrain_macro_sample(
         return vec4<f32>(0.5, 0.5, 0.5, 0.0);
     }
     // The texel's own alpha: callers weigh it (`terrain_macro_weight`).
-    return textureSampleGrad(textures[tm.macro_map], default_sampler, splat_uv, splat_ddx, splat_ddy);
+    return textureSampleGrad(
+        textures[tm.macro_map], default_sampler,
+        terrain_tile_uv(tm.macro_map, splat_uv, splat_ddx, splat_ddy), splat_ddx, splat_ddy);
 }
 
 /// Low-frequency value variance at the scales between the tile and the terrain
@@ -1516,7 +1541,8 @@ fn terrain_fetch_splats(
         let id = terrain_splat_map(tm, terrain_index, g);
         if id >= 0 {
             splat_s[g] = textureSampleGrad(
-                textures[id], default_sampler, splat_uv, splat_ddx, splat_ddy);
+                textures[id], default_sampler,
+                terrain_tile_uv(id, splat_uv, splat_ddx, splat_ddy), splat_ddx, splat_ddy);
         }
     }
     return splat_s;
