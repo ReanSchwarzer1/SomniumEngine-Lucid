@@ -1,5 +1,8 @@
 // Meshes blending into the ground they stand on (sunscar-photoreal, 11 Nov 2026). Included by shading.wgsl, which calls
-// `apply_ground_blend` once per opaque mesh surface (never terrain) whose blend height is above zero: the material's own
+// `ground_blend_prepare` once per opaque mesh surface (never terrain) whose blend height is above zero, reads the ground
+// it asks for (`ground_band`) through the one call that shades the terrain itself, and mixes it in with
+// `ground_blend_mix`. A second call here held the whole ground material twice in the shader, and every pixel of every
+// frame paid for its size: 1.5 ms in the city, where next to nothing blends (26 Dec 2026). The blend height: the material's own
 // (`Material::ground_blend`, glTF extra `somnium_ground_blend`, metres; negative never blends) or, where it says
 // nothing and the mesh does not sway, the scene's (`ground_blend.params.y`, PostProcess `ground_blend_m`; 0 is off),
 // times the instance's scale.
@@ -13,7 +16,7 @@
 struct GroundTerrain {
     rect: vec4<f32>,  // world x, z of its corner, 1 / its size along x, z
     info: vec4<f32>,  // its origin's height, heights' texture id, terrain index, vertices along x
-    grid: vec4<f32>,  // vertices along z, unused
+    grid: vec4<f32>,  // vertices along z, the blend height of whatever sways (m; trees), unused
 }
 struct GroundBlendList {
     params: vec4<f32>,  // live terrains in the list, the scene's blend height m, every height's scale, open
@@ -90,9 +93,27 @@ fn ground_height(t: GroundTerrain, uv: vec2<f32>) -> f32 {
     return t.info.x + textureSampleLevel(textures[i32(t.info.y)], default_sampler, st, 0.0).r;
 }
 
-/// Cross-fade a finished mesh surface to the terrain's within `blend_m` of the ground.
-fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, blend_m: f32) -> Surface {
+/// The ground one pixel's band is made of, for shading.wgsl to read, and what `ground_blend_mix` needs of it.
+struct GroundBand {
+    terrain: i32,  // -1: no band on this pixel
+    pos: vec3<f32>,
+    xz: vec2<f32>,
+    uv: vec2<f32>,
+    ddx: vec2<f32>,
+    ddy: vec2<f32>,
+    n: vec3<f32>,
+    allowed: f32,
+    line: f32,
+    half_fade: f32,
+    stain: f32,
+}
+var<private> ground_band: GroundBand;
+
+/// Find the band of a mesh surface within `blend_m` of the ground: `ground_band` where there is one. A face that takes
+/// no soil but the rain's splash comes back with it already on.
+fn ground_blend_prepare(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, blend_m: f32) -> Surface {
     var s = surface_in;
+    ground_band.terrain = -1;
     // Taken before any pixel of the quad leaves, so the ground's texture footprint stays defined at the band's edge.
     let dwx = dpdx(world);
     let dwy = dpdy(world);
@@ -278,31 +299,32 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
             ground_dy = p2.xz - p0.xz;
         }
     }
-    if w <= 0.0 && tm.macro_map >= 0 && (tm.macro_mode & MACRO_FADES) != 0u {
+    if w <= 0.0 {
+        ground_blend_seen = 0.0;
+        if tm.macro_map < 0 || (tm.macro_mode & MACRO_FADES) == 0u {
+            return s;
+        }
         // The stain alone takes the ground's mean colour, which its far-colour map holds: one read, not the material's.
         let mean = terrain_macro_sample(tm, splat_uv, vec2<f32>(0.5, 0.0) * tm.inv_world_size,
             vec2<f32>(0.0, 0.5) * tm.inv_world_size).rgb * terrain_macro_octaves(terrain_xz, tm.macro_octave_strength.xyz);
         s.albedo = mix(s.albedo, mean * mean, stain);
-        ground_blend_seen = 0.0;
         return s;
     }
-    if w <= 0.0 {
-        // Without that map, the material itself, read as wide as half a metre: its mean, not its pebbles.
-        ground_dx = vec2<f32>(0.5, 0.0);
-        ground_dy = vec2<f32>(0.0, 0.5);
-    }
-    var ground: TerrainSurface;
-    if !enable_live_terrain || (enable_clipmap && tm.clipmap_enabled != 0u) {
-        ground = evaluate_clipmap_material(tm, tm_idx, tex_pos, ground_n, splat_uv, ground_dx, ground_dy);
-    } else {
-        ground = evaluate_terrain_material(tm_idx, tex_pos, terrain_xz, ground_n, splat_uv, ground_dx, ground_dy);
-    }
+    ground_band = GroundBand(
+        i32(tm_idx), tex_pos, terrain_xz, splat_uv, ground_dx, ground_dy, ground_n, allowed, line, half_fade, stain);
+    return s;
+}
+
+/// Cross-fade a finished mesh surface to the terrain's: `ground` is what `ground_band` names, just evaluated.
+fn ground_blend_mix(surface_in: Surface, ground: TerrainSurface) -> Surface {
+    var s = surface_in;
+    let band = ground_band;
+    let tm_idx = u32(band.terrain);
+    let tm = terrain_materials[tm_idx];
     // Pebbles and clods climb the foot first and the gaps between them stay the mesh's own.
-    if relief_most > 0.0 && w > 0.0 {
-        let relief = (terrain_relief_seen - 0.5) * ground_blend.foot.w;
-        w = allowed * (1.0 - smoothstep(0.8 - half_fade, 0.8 + half_fade, line - relief));
-    }
-    s.albedo = mix(s.albedo, ground.albedo, max(w, stain));
+    let relief = (terrain_relief_seen - 0.5) * ground_blend.foot.w;
+    let w = band.allowed * (1.0 - smoothstep(0.8 - band.half_fade, 0.8 + band.half_fade, band.line - relief));
+    s.albedo = mix(s.albedo, ground.albedo, max(w, band.stain));
     if w <= 0.0 {
         ground_blend_seen = 0.0;
         return s;
@@ -310,19 +332,19 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
     // The ground's sky as the terrain's own path gives it (shading.wgsl's terrain branch): its baked sky visibility
     // at the fold point, and the hue of sheltered ground there. Without them the band was bluer than the ground
     // beside it in every weather (MESH_BLENDING.md 2.3).
-    let sky_vis = terrain_sky_visibility(tm, splat_uv);
+    let sky_vis = terrain_sky_visibility(tm, band.uv);
     let sheltered = smoothstep(1.0, 0.88, sky_vis) * tm.macro_octave_strength.w;
     s.albedo = s.albedo * mix(vec3<f32>(1.0), vec3<f32>(0.88, 0.97, 0.78), sheltered * w);
     if w > 0.5 {
         ground_blend_debug = vec3<f32>(sheltered,
-            log2(max(max(length(ground_dx), length(ground_dy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
+            log2(max(max(length(band.ddx), length(band.ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
     }
     s.roughness = mix(s.roughness, ground.roughness, w);
     s.metallic = mix(s.metallic, 0.0, w);
     // Lit as the ground where it is the ground, so the foot meets the terrain without a step in the light; the sky is
     // gathered along the ground's normal there too.
     s.normal = normalize(mix(s.normal, ground.normal, w));
-    s.bent_normal = normalize(mix(s.bent_normal, select(ground_n, ground_blend_bent, ground_blend_seen > 0.0), w));
+    s.bent_normal = normalize(mix(s.bent_normal, select(band.n, ground_blend_bent, ground_blend_seen > 0.0), w));
     // The ground's own occlusion in place of the mesh's, the screen's term kept, as paint swaps it: a scan's baked
     // contact shadow at its foot is the shadow of the ground it was scanned on. Multiplied together, the two put the
     // band below both sides (the lead, 11 Nov: 0.043 between a wall at 0.213 and ground at 0.090).

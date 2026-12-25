@@ -6175,6 +6175,11 @@ impl SomniumRenderer {
         // Meshes blending into the ground (ground_blend.wgsl): the live terrains' rectangles, heights and indices.
         // ponytail: a terrain's model is a translation (Sunscar's tiles); a turned or scaled one needs its inverse.
         const HEAD: usize = 12;
+        // SOMNIUM_GROUND_BLEND_TREES=0.2 (26 Dec 2026): the blend height, in metres, of opaque meshes that sway (a tree's
+        // trunk) and name none of their own; 0, the default, leaves them as they are.
+        static TREES: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+            std::env::var("SOMNIUM_GROUND_BLEND_TREES").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0f32).max(0.0)
+        });
         let mut ground = [0.0f32; crate::pass::shading::GROUND_BLEND_FLOATS];
         let mut count = 0;
         for &(id, model) in &self.terrain_queue {
@@ -6196,7 +6201,7 @@ impl SomniumRenderer {
                 terrain.terrain_index as f32,
                 terrain.desc.total_vertices_x() as f32,
                 terrain.desc.total_vertices_z() as f32,
-                0.0,
+                *TREES,
                 0.0,
                 0.0,
             ]);
