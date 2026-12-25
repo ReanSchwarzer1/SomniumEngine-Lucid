@@ -67,6 +67,8 @@ pub struct WaterPass {
     body_buffers: crate::fast_hash::FastMap<u32, (wgpu::Buffer, wgpu::Buffer)>,
     pub prepass_pipeline: wgpu::RenderPipeline,
     pub shade_pipeline: wgpu::RenderPipeline,
+    /// The banks (water.wgsl `fs_shore`), and the layout of the traced sun it reads: made only when a switch asks.
+    shore: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     pub view_bind_group_layout: wgpu::BindGroupLayout,
     pub mat_bind_group_layout: wgpu::BindGroupLayout,
     pub inst_bind_group_layout: wgpu::BindGroupLayout,
@@ -708,6 +710,10 @@ impl WaterPass {
             cache: None,
         });
 
+        let shore = crate::light_switches::get().shore().then(|| {
+            Self::make_shore(device, &shader, target_format, &view_bind_group_layout, &mat_bind_group_layout, &inst_bind_group_layout)
+        });
+
         let (surface_texture, surface_view) = Self::allocate_surface(device, width, height);
         let (roughness_texture, roughness_view) = Self::allocate_roughness(device, width, height);
         let dummy_reflection = create_dummy_reflection_view(device);
@@ -761,6 +767,7 @@ impl WaterPass {
         Self {
             prepass_pipeline,
             shade_pipeline,
+            shore,
             view_bind_group_layout,
             mat_bind_group_layout,
             inst_bind_group_layout,
@@ -1009,6 +1016,126 @@ impl WaterPass {
         }
 
         self.pending_view_proj = Some((current_view_proj, current_time));
+    }
+
+    /// The banks' pipeline: the water's mesh with no depth test, its result laid over the scene as `scene * a + rgb`.
+    fn make_shore(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        target_format: wgpu::TextureFormat,
+        view_layout: &wgpu::BindGroupLayout,
+        mat_layout: &wgpu::BindGroupLayout,
+        inst_layout: &wgpu::BindGroupLayout,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        let sun_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Water shore sun"),
+            entries: &[spectral_texture_layout(10, wgpu::ShaderStages::FRAGMENT)],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Water shore"),
+            bind_group_layouts: &[Some(view_layout), Some(mat_layout), Some(inst_layout), Some(&sun_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Water shore"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_shore"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 32,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_shore"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::SrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        (pipeline, sun_layout)
+    }
+
+    /// Wet ground at the waterline and light nets on the bed (water.wgsl `fs_shore`), into the lit scene before it is
+    /// copied for refraction. Nothing without its switches. `sun_seen`: the traced sun's visibility.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_shore(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        global_view_proj_buffer: &wgpu::Buffer,
+        depth_view: &wgpu::TextureView,
+        light_buffer: &wgpu::Buffer,
+        shadow_atlas_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        env_view: &wgpu::TextureView,
+        env_sampler: &wgpu::Sampler,
+        scene_copy_view: &wgpu::TextureView,
+        sun_seen: &wgpu::TextureView,
+        geometry_vertex_buffer: &wgpu::Buffer,
+        geometry_index_buffer: &wgpu::Buffer,
+        water_bodies: &crate::water_body::WaterBodyRegistry,
+        water_queue: &[(u32, glam::Mat4, WaterMaterialData, u32, u32, u32)],
+    ) {
+        let Some((pipeline, sun_layout)) = self.shore.clone() else { return };
+        let view_bind_group = self.view_bind_group(
+            device, global_view_proj_buffer, depth_view, light_buffer, shadow_atlas_view, shadow_sampler, env_view, env_sampler,
+            scene_copy_view, &self.dummy_reflection,
+        );
+        let sun = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Water shore sun"),
+            layout: &sun_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(sun_seen) }],
+        });
+        let bodies = self.bind_bodies(device, queue, water_bodies, water_queue, self.last_simulation);
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Water shore"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&pipeline);
+        rpass.set_bind_group(0, &view_bind_group, &[]);
+        rpass.set_bind_group(3, &sun, &[]);
+        rpass.set_vertex_buffer(0, geometry_vertex_buffer.slice(..));
+        rpass.set_index_buffer(geometry_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        for (mat_bg, inst_bg, v_off, i_off, i_cnt) in &bodies {
+            rpass.set_bind_group(1, mat_bg, &[]);
+            rpass.set_bind_group(2, inst_bg, &[]);
+            rpass.draw_indexed(*i_off..(*i_off + *i_cnt), *v_off as i32, 0..1);
+        }
     }
 
     pub fn record_shade(

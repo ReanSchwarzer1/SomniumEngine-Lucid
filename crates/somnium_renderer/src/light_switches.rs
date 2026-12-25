@@ -25,6 +25,8 @@
 //! | `SOMNIUM_GI_SCALE` | 2 | The GI grid step in pixels, 1 for full resolution: read in `pass/restir_gi.rs`, listed so the table is whole. |
 //! | `SOMNIUM_CLOUD_HAZE` | 0 | 1: the air past the froxel volume lies over a far cloud as it lies over the ground (`clouds.wgsl` `cloud_air_beyond`). |
 //! | `SOMNIUM_HEAP_UNDERSIDE` | 0 | 1: a heap's underside darkens by the heap's own height and only where the cloud is thick (a wisp keeps the sky's fill), and under the planet's diffused light too (`clouds.wgsl`). |
+//! | `SOMNIUM_WET_SHORE` | 0 | 0 to 1: a dark, shining band where ground, quay or hull meets water (`water.wgsl` `fs_shore`). |
+//! | `SOMNIUM_WATER_NETS` | 0 | 0 to 1: the sun through ripples on a clear bed (`water.wgsl` `light_net`). |
 //!
 //! The aerosol finding behind the first switch is lucid/sky-aerosol 5291071 (sunscar-photoreal and sunscar-sky, 19 Nov
 //! 2026): Hillaire's published Mie is a very clean day, an aerosol optical depth of about 0.005 at 550 nm, against 0.1
@@ -79,6 +81,12 @@ pub struct LightSwitches {
     pub cloud_haze: bool,
     /// `SOMNIUM_HEAP_UNDERSIDE=1` (sunscar-weather, 17 Dec 2026, the e85 review): see clouds.wgsl `HEAP_UNDERSIDE`.
     pub heap_underside: bool,
+    /// `SOMNIUM_WET_SHORE=<0..1>` (lane engine, 25 Dec 2026): ground, quays and hulls are wet where they meet water; see
+    /// water.wgsl `WET_SHORE`. 0: off, and nothing of it is built or drawn.
+    pub wet_shore: f32,
+    /// `SOMNIUM_WATER_NETS=<0..1>` (lane engine, 25 Dec 2026): sunlight through ripples on a clear bed; see water.wgsl
+    /// `WATER_NETS`. 0: off, and nothing of it is built or drawn.
+    pub water_nets: f32,
 }
 
 impl Default for LightSwitches {
@@ -89,7 +97,7 @@ impl Default for LightSwitches {
             gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false,
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
             impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false,
-            cloud_haze: false, heap_underside: false }
+            cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0 }
     }
 }
 
@@ -117,6 +125,8 @@ const IMPOSTOR_CROWN_SHADE: &str = "const IMPOSTOR_CROWN_SHADE: f32 = 0.0;";
 const STEADY_STREAKS: &str = "const STEADY_STREAKS: bool = false;";
 const CLOUD_HAZE: &str = "const CLOUD_HAZE: bool = false;";
 const HEAP_UNDERSIDE: &str = "const HEAP_UNDERSIDE: bool = false;";
+const WET_SHORE: &str = "const WET_SHORE: f32 = 0.0;";
+const WATER_NETS: &str = "const WATER_NETS: f32 = 0.0;";
 
 impl LightSwitches {
     fn from_env() -> Self {
@@ -176,7 +186,14 @@ impl LightSwitches {
             steady_streaks: on("SOMNIUM_STEADY_STREAKS"),
             cloud_haze: on("SOMNIUM_CLOUD_HAZE"),
             heap_underside: on("SOMNIUM_HEAP_UNDERSIDE"),
+            wet_shore: float("SOMNIUM_WET_SHORE", d.wet_shore, |v| (0.0..=1.0).contains(&v)),
+            water_nets: float("SOMNIUM_WATER_NETS", d.water_nets, |v| (0.0..=1.0).contains(&v)),
         }
+    }
+
+    /// True when the water draws its banks (water.wgsl `fs_shore`).
+    pub fn shore(&self) -> bool {
+        self.wet_shore > 0.0 || self.water_nets > 0.0
     }
 
     /// True when some shader's text differs from the default's (the format and the cube change only textures).
@@ -187,13 +204,14 @@ impl LightSwitches {
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
             || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.cloud_haze || self.heap_underside
+            || self.shore()
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -218,7 +236,9 @@ impl LightSwitches {
             self.impostor_crown_shade,
             self.steady_streaks,
             self.cloud_haze,
-            self.heap_underside
+            self.heap_underside,
+            self.wet_shore,
+            self.water_nets
         )
     }
 
@@ -266,6 +286,11 @@ impl LightSwitches {
         if self.impostor_crown_shade != d.impostor_crown_shade {
             out = out.replace(IMPOSTOR_CROWN_SHADE, &format!("const IMPOSTOR_CROWN_SHADE: f32 = {:?};", self.impostor_crown_shade));
         }
+        for (value, name, line) in [(self.wet_shore, "WET_SHORE", WET_SHORE), (self.water_nets, "WATER_NETS", WATER_NETS)] {
+            if value > 0.0 {
+                out = out.replace(line, &format!("const {name}: f32 = {value:?};"));
+            }
+        }
         if self.gi_speck_step != d.gi_speck_step {
             out = out.replace(SPECK_STEP, &format!("const SPECK_STEP: i32 = {};", self.gi_speck_step));
         }
@@ -305,6 +330,7 @@ mod tests {
     const TERRAIN_MORPH: &str = include_str!("shaders/terrain_morph.wgsl");
     const POSTPROCESS: &str = include_str!("shaders/postprocess.wgsl");
     const CLOUDS: &str = include_str!("shaders/clouds.wgsl");
+    const WATER: &str = include_str!("shaders/water.wgsl");
 
     #[test]
     fn each_replaced_line_is_in_its_shader() {
@@ -330,6 +356,8 @@ mod tests {
         assert_eq!(SHADING.matches(STEADY_STREAKS).count(), 1);
         assert_eq!(CLOUDS.matches(CLOUD_HAZE).count(), 1);
         assert_eq!(CLOUDS.matches(HEAP_UNDERSIDE).count(), 1);
+        assert_eq!(WATER.matches(WET_SHORE).count(), 1);
+        assert_eq!(WATER.matches(WATER_NETS).count(), 1);
     }
 
     #[test]
@@ -365,8 +393,12 @@ mod tests {
             steady_streaks: true,
             cloud_haze: true,
             heap_underside: true,
+            wet_shore: 0.8,
+            water_nets: 1.0,
             ..Default::default()
         };
+        let water = lit.tune("water.wgsl", WATER);
+        assert!(water.contains("const WET_SHORE: f32 = 0.8;") && water.contains("const WATER_NETS: f32 = 1.0;"));
         assert!(lit.changes_shaders());
         let clouds = lit.tune("clouds.wgsl", CLOUDS);
         assert!(clouds.contains("const CLOUD_HAZE: bool = true;") && clouds.contains("const HEAP_UNDERSIDE: bool = true;"));

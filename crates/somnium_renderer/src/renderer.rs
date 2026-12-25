@@ -214,6 +214,21 @@ fn surfaces_ab_off(frame: u64) -> bool {
     }
 }
 
+/// `SOMNIUM_SHORE_AB`: the water's banks and nets off and on in one launch, as `SOMNIUM_SURFACES_AB`.
+fn shore_ab_off(frame: u64) -> bool {
+    static AB: std::sync::LazyLock<u8> =
+        std::sync::LazyLock::new(|| match std::env::var("SOMNIUM_SHORE_AB").as_deref() {
+            Ok("1") => 1,
+            Ok("captures") => 2,
+            _ => 0,
+        });
+    match *AB {
+        1 => (frame + 60) / 120 % 2 == 1,
+        2 => crate::capture::captures_written() % 2 == 0,
+        _ => false,
+    }
+}
+
 pub struct SomniumRenderer {
     /// Global descriptor pool (bindless arrays, includes light buffer at binding 6).
     pub global_pool: GlobalResourcePool,
@@ -7852,6 +7867,32 @@ impl SomniumRenderer {
         // ── 7.5 Water Pass → HDR texture ─────────────────────────────────────
         self.water_pass.clear_surface(&mut encoder);
         if !self.water_queue.is_empty() {
+            // The banks, wet, and the sun's nets on the bed: into the scene before it is copied, so the water refracts them.
+            if crate::light_switches::get().shore() && !shore_ab_off(self.profiler.frame_index()) {
+                self.profiler.begin(&mut encoder, "Water shore");
+                self.water_pass.record_shore(
+                    &ctx.device,
+                    &ctx.queue,
+                    &mut encoder,
+                    &self.postprocess_pass.hdr_view,
+                    &self.global_pool.view_proj_buffer,
+                    &self.vis_pass.depth_view,
+                    &self.global_pool.light_buffer,
+                    &self.shadow_resources.atlas_depth_view,
+                    &self.shadow_resources.comparison_sampler,
+                    &self.ibl_pass.cube_view,
+                    &self.ibl_pass.sampler,
+                    &self.postprocess_pass.scene_copy_view,
+                    self.restir_pass
+                        .visibility_view()
+                        .expect("ReSTIR always allocates its visibility target"),
+                    &self.geometry.vertex_buffer,
+                    &self.geometry.index_buffer,
+                    &self.water_bodies,
+                    &self.water_queue,
+                );
+                self.profiler.end(&mut encoder);
+            }
             // Phase 22: water refracts what is behind it, so it needs the scene
             // colour as a texture. A pass cannot sample its own render target,
             // hence the copy — taken here so it holds opaque geometry, terrain

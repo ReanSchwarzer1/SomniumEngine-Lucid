@@ -534,6 +534,8 @@ mod tests {
             steady_streaks: true,
             cloud_haze: true,
             heap_underside: true,
+            wet_shore: 0.8,
+            water_nets: 1.0,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {
