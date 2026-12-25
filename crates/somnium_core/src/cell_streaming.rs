@@ -99,6 +99,15 @@ pub struct TerrainStreamingComponent {
 }
 
 impl TerrainStreamingComponent {
+    /// `SOMNIUM_TILE_OWN_EDGE=1`: the area past which the tile's drawn ground dips under its neighbours'
+    /// (`TerrainData::own_area`). `None` unless it is set and the tile names its own area.
+    #[must_use]
+    pub fn drawn_area(&self) -> Option<glam::Vec4> {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("SOMNIUM_TILE_OWN_EDGE").as_deref() == Ok("1"));
+        (*ON && self.own_area != glam::Vec4::ZERO).then_some(self.own_area)
+    }
+
     /// The folder this terrain's ground layers load from, under `terrain_root` (the content root's `terrain`): its
     /// [`layer_set_dir`]. A set name that would reach outside the sets folder is logged and the project's own layers
     /// are used.

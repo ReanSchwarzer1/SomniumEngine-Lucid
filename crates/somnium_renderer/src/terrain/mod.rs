@@ -596,6 +596,9 @@ pub struct TerrainData {
     stale_hole_blocks: Vec<u32>,
     /// See [`TerrainData::stream_geometry`]; 0 keeps the geometry resident.
     pub geometry_stream_distance: f32,
+    /// The part of the terrain that is its own where neighbours overlap it (x0, z0, x1, z1, terrain-local metres): past
+    /// it the drawn ground dips under theirs ([`mesh::sink_past_own_area`]). `None`, the default, draws it as it is.
+    pub own_area: Option<glam::Vec4>,
 
     /// Vertices reserved per chunk — `(chunk_cells + 1)²`, fixed for life.
     chunk_vertex_capacity: u32,
@@ -1063,6 +1066,7 @@ impl TerrainData {
             hole_blocks: HashMap::new(),
             stale_hole_blocks: Vec::new(),
             geometry_stream_distance: 0.0,
+            own_area: None,
             chunk_vertex_capacity: verts_per_chunk,
             texture_ids: TerrainTextureIds::default(),
             material_id: 0,
@@ -2033,12 +2037,13 @@ impl TerrainData {
         }
 
         let desc = self.desc;
+        let own_area = self.own_area;
         for chunk in &mut self.chunks {
             if !chunk.dirty || chunk.vertex_offset == UNALLOCATED {
                 continue;
             }
             rewritten.push(chunk.vertex_offset);
-            let vertices = mesh::build_chunk_vertices(
+            let mut vertices = mesh::build_chunk_vertices(
                 &self.heightmap,
                 desc.total_vertices_x(),
                 desc.total_vertices_z(),
@@ -2047,6 +2052,9 @@ impl TerrainData {
                 desc.cell_size,
                 desc.height_scale,
             );
+            if let Some(own) = own_area {
+                mesh::sink_past_own_area(&mut vertices, own);
+            }
             pool.write_vertices(queue, chunk.vertex_offset, &vertices);
 
             let mut min_h = f32::MAX;

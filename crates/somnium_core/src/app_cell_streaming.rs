@@ -680,6 +680,7 @@ impl<G: GameApp> Engine<G> {
         let streaming = self.world.get::<cells::TerrainStreamingComponent>(entity);
         // Always streamed: a retired slot takes its chunks back only through `stream_geometry`.
         let distance = streaming.map(|s| s.geometry_distance).filter(|distance| *distance > 0.0).unwrap_or(800.0);
+        let own_area = streaming.and_then(cells::TerrainStreamingComponent::drawn_area);
         // A region's own ground layers (WS1-24), else the project's. A retired slot wearing them is taken first, else
         // one wearing another region's, re-dressed in these, though not the one keeping the region left last.
         let layers = streaming.map_or_else(|| asset_dir.to_path_buf(), |s| s.layer_dir(asset_dir));
@@ -719,7 +720,10 @@ impl<G: GameApp> Engine<G> {
             }
         };
         let adopted = match renderer.terrain_mut(slot.id) {
-            Some(terrain) => terrain.adopt_sidecar(&ctx.queue, sidecar, model, distance),
+            Some(terrain) => {
+                terrain.own_area = own_area;
+                terrain.adopt_sidecar(&ctx.queue, sidecar, model, distance)
+            }
             None => Err(format!("the renderer has no terrain {}", slot.id)),
         };
         if let Err(error) = adopted {
