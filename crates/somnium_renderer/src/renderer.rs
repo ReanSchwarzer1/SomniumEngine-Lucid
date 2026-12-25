@@ -735,6 +735,8 @@ pub struct SomniumRenderer {
     pub grass: Option<crate::pass::grass::GrassPass>,
     /// The snowline map, kept for the grass while SOMNIUM_DEEP_SNOW is on; none otherwise.
     deep_snow: Option<crate::snow_map::SnowMap>,
+    /// The land from above, for that snow; none while SOMNIUM_DEEP_SNOW is off or the card casts no rays.
+    snow_top_pass: Option<crate::pass::snow_top::SnowTopPass>,
     grass_tried: bool,
     /// The tree renderer (`pass/tree.rs`), made in the first frame when `SOMNIUM_TREE_HIER=1`.
     tree_pass: Option<crate::pass::tree::TreePass>,
@@ -1150,13 +1152,19 @@ impl SomniumRenderer {
         self.deep_snow = map.filter(|_| crate::snow_map::deep_on()).cloned();
         match map {
             Some(m) => {
-                self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, m.width, m.height, &m.metres);
-                self.snow_map_params = [m.x0, m.z0, 1.0 / m.cell, 1.0, m.width as f32, m.height as f32, 0.0, 0.0];
+                let spare = if self.snow_top_pass.is_some() { crate::pass::snow_top::CELLS } else { 0 };
+                self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, m.width, m.height, &m.metres, spare);
+                // Where the picture from above begins; whether there is one is said frame by frame.
+                let begins = m.metres.len() as f32;
+                self.snow_map_params = [m.x0, m.z0, 1.0 / m.cell, 1.0, m.width as f32, m.height as f32, begins, 0.0];
             }
             None => {
-                self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, 1, 1, &[0.0]);
+                self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, 1, 1, &[0.0], 0);
                 self.snow_map_params = [0.0; 8];
             }
+        }
+        if let Some(pass) = self.snow_top_pass.as_mut() {
+            pass.forget();
         }
     }
 
@@ -1377,6 +1385,9 @@ impl SomniumRenderer {
             &ctx.device,
             ctx.features.contains(crate::context::RAY_TRACING_FEATURES),
         );
+
+        let snow_top_pass = (raytrace_pass.supported() && crate::snow_map::deep_on())
+            .then(|| crate::pass::snow_top::SnowTopPass::new(&ctx.device, &shaders));
 
         // Phase 24K: reservoir-based direct lighting, on top of 24J.
         let restir_pass = crate::pass::restir::RestirPass::new(
@@ -1917,6 +1928,7 @@ impl SomniumRenderer {
             hiz_ready: false,
             grass: None,
             deep_snow: None,
+            snow_top_pass,
             grass_tried: false,
             tree_pass: None,
             cull_stats: std::env::var("SOMNIUM_CULL_STATS").is_ok_and(|v| v == "1"),
@@ -3042,6 +3054,20 @@ impl SomniumRenderer {
         }
     }
 
+    /// Whether this frame has the picture from above that the winter country's snow reads (`pass::snow_top`): only where that
+    /// snow lies within some 300 m of the eye, so a mild land pays nothing.
+    fn snow_top_on(&self) -> bool {
+        let Some(map) = self.deep_snow.as_ref().filter(|_| self.snow[0] > 0.5 && self.snow_top_pass.is_some()) else {
+            return false;
+        };
+        // Rays need the frame's ray scene, and the ground near may stand higher than the eye.
+        let eye = self.camera_pos;
+        self.raytrace_pass.tlas().is_some()
+            && [-300.0f32, 0.0, 300.0].iter().any(|x| {
+                [-300.0f32, 0.0, 300.0].iter().any(|z| map.deep(eye.x + x, eye.y + 150.0, eye.z + z) > 0.0)
+            })
+    }
+
     fn write_view_buffer(&self, queue: &wgpu::Queue, view_proj: glam::Mat4) {
         let view_data = self.view_buffer_bytes(view_proj);
         queue.write_buffer(&self.global_pool.view_proj_buffer, 0, &view_data);
@@ -3050,6 +3076,7 @@ impl SomniumRenderer {
         let mut snow = [0.0f32; 24];
         snow[..16].copy_from_slice(&self.snow);
         snow[16..].copy_from_slice(&self.snow_map_params);
+        snow[23] = if self.snow_top_on() { 1.0 } else { 0.0 };
         snow[8..11].copy_from_slice(&self.snow_sun.unwrap_or(self.light_direction).normalize_or_zero().to_array());
         // Metres per pixel per metre of distance: the snow's finer patterns fade where a pixel cannot hold them.
         snow[11] = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1e-6) * self.render_height.max(1) as f32);
@@ -7019,6 +7046,19 @@ impl SomniumRenderer {
                 &instances,
             );
             self.profiler.end(&mut encoder);
+
+            // The land from above, which the winter country's snow reads while shading.
+            let snow_top_on = self.snow_top_on();
+            if let (Some(tlas), Some(pass)) = (self.raytrace_pass.tlas(), self.snow_top_pass.as_mut()) {
+                if snow_top_on {
+                    self.profiler.begin(&mut encoder, "Snow from above");
+                    let begins = self.snow_map_params[6] as u32;
+                    pass.record(&ctx.device, &ctx.queue, &mut encoder, tlas, self.shading_pass.snow_map(), begins, self.camera_pos);
+                    self.profiler.end(&mut encoder);
+                } else {
+                    pass.forget();
+                }
+            }
 
             // Phase 24K: traced direct lighting. Here because it needs the TLAS
             // built above and the depth the visibility pass filled, and because

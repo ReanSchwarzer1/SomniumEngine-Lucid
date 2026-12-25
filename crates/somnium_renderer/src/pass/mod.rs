@@ -43,6 +43,7 @@ pub mod shadow;
 pub mod skin;
 pub mod skin_scatter;
 pub mod smaa;
+pub mod snow_top;
 pub mod spd;
 pub mod storm;
 pub mod taa;
