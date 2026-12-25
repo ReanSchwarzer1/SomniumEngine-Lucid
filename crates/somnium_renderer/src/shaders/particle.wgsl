@@ -48,6 +48,10 @@ fn sun_seen(world: vec3<f32>, depth: f32) -> f32 {
     let offsets = array<vec2<f32>, 4>(vec2(0.0, 0.0), vec2(0.5, 0.0), vec2(0.0, 0.5), vec2(0.5, 0.5));
     return textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv * 0.5 + offsets[c], ndc.z);
 }
+// `SOMNIUM_DAY_FLAMES` (light_switches.rs; lane engine, 25 Dec 2026): a sprite that gives light keeps this share of the
+// sky's luminance as its gain, at most 800, never under 1. A flame is drawn at about 6 cd/m2, right for a night's
+// exposure; a real one gives thousands, so by day a hearth indoors showed its smoke and no fire (town-rooms). 0: off.
+const DAY_FLAMES: f32 = 0.0;
 const UV: array<vec2<f32>,6> = array<vec2<f32>,6>(vec2(0.,1.),vec2(1.,1.),vec2(1.,0.),vec2(0.,1.),vec2(1.,0.),vec2(0.,0.));
 struct Out {
     @builtin(position) position: vec4<f32>,
@@ -134,6 +138,12 @@ struct Fragment {
     let alpha = clamp(in.colour.a * sprite.a,0.,1.);
     let tint = mix(vec3(1.),in.tip,smoothstep(.12,.72,1.-in.local_uv.y));
     var rgb = max(in.colour.rgb * tint * sprite.rgb,vec3(0.)) * alpha;
+    if DAY_FLAMES > 0.0 && (in.flags & 9u) == 1u && sky_on.x > 0.5 {
+        let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
+        let down = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, -1.0, 0.0), 6.0).rgb;
+        let sky = dot(0.5 * (up + down), vec3<f32>(0.2126, 0.7152, 0.0722)) * sun.ibl_intensity;
+        rgb *= clamp(sky * DAY_FLAMES, 1.0, 800.0);
+    }
     // Lit (bit 3: smoke, dust, mist): the colour is an albedo, lit by the sun through a forward-scattering phase
     // and by the sky's fill (the engine's 0.08 cd/m2 per lux of sun, scaled as the IBL is), so a column of
     // chimney smoke reads in the scene's own light at any exposure (Sunscar, 6 Nov 2026).
