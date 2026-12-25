@@ -3865,7 +3865,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         sun_normal = ground_blend_normal;
         sun_depth = -(view.view * vec4<f32>(ground_blend_point, 1.0)).z;
         sun_pixel = ground_blend_pixel;
-        traced = textureLoad(restir_vis, vec2<i32>(ground_blend_pixel), 0);
+        // Never brighter than the face itself: under a rock's overhang the ground point lies out in the sun, and the
+        // ledge that took its light shone as a pale strip in the shade (26 Dec 2026, the rock over the chapel).
+        traced = min(traced, textureLoad(restir_vis, vec2<i32>(ground_blend_pixel), 0));
     }
 //!endif
     var shadow_factor: f32;

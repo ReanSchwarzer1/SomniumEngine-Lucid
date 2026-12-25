@@ -278,8 +278,16 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
             ground_dy = p2.xz - p0.xz;
         }
     }
+    if w <= 0.0 && tm.macro_map >= 0 && (tm.macro_mode & MACRO_FADES) != 0u {
+        // The stain alone takes the ground's mean colour, which its far-colour map holds: one read, not the material's.
+        let mean = terrain_macro_sample(tm, splat_uv, vec2<f32>(0.5, 0.0) * tm.inv_world_size,
+            vec2<f32>(0.0, 0.5) * tm.inv_world_size).rgb * terrain_macro_octaves(terrain_xz, tm.macro_octave_strength.xyz);
+        s.albedo = mix(s.albedo, mean * mean, stain);
+        ground_blend_seen = 0.0;
+        return s;
+    }
     if w <= 0.0 {
-        // The stain takes the ground's mean colour over half a metre, not its pebbles.
+        // Without that map, the material itself, read as wide as half a metre: its mean, not its pebbles.
         ground_dx = vec2<f32>(0.5, 0.0);
         ground_dy = vec2<f32>(0.0, 0.5);
     }
