@@ -1667,6 +1667,22 @@ impl SomniumRenderer {
         let default_dir = glam::Vec3::new(1.0, 2.0, -1.0).normalize();
         let default_color = glam::Vec3::splat(5.0);
 
+        // SOMNIUM_WATER_CLOUD_SUN=1 (lane engine, 25 Dec 2026): the sun on the water, in it and on what it mirrors comes
+        // through the clouds, as it does on land. Without it the water gets a field of strength 0: full sun under a
+        // closed deck, a white band along the far shore (sky, the Jasmine Water).
+        let water_cloud = (
+            cloud_pass.shadow_view.clone(),
+            if std::env::var("SOMNIUM_WATER_CLOUD_SUN").as_deref() == Ok("1") {
+                cloud_pass.shadow_params.clone()
+            } else {
+                ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Water: no cloud shadow"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                    mapped_at_creation: false,
+                })
+            },
+        );
         let water_pass = crate::pass::water::WaterPass::new(
             &ctx.device,
             &shaders,
@@ -1676,6 +1692,7 @@ impl SomniumRenderer {
             &volumetric_pass.view,
             &volumetric_pass.sampler,
             shading_pass.volumetric_range_buffer(),
+            water_cloud.clone(),
         );
         let water_reflection_pass = crate::pass::water_reflection::WaterReflectionPass::new(
             &ctx.device,
@@ -1684,6 +1701,7 @@ impl SomniumRenderer {
             raytrace_pass.supported(),
             ctx.config.width,
             ctx.config.height,
+            water_cloud,
         );
         let water_textures_bind_group =
             Some(crate::pass::water::create_default_texture_bind_group(

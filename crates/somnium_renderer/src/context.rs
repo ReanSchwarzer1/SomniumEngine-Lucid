@@ -280,6 +280,10 @@ pub(crate) fn asked_limits(adapter: &wgpu::Adapter, ray_tracing: bool) -> wgpu::
         .max_buffers_and_acceleration_structures_per_shader_stage
         .min(STAGE_BUFFERS_ASKED)
         .max(limits.max_buffers_and_acceleration_structures_per_shader_stage);
+    // The water's fragment stage stood at exactly wgpu's default of 16 textures until the clouds' shadow on the ground
+    // made it 17 (25 Dec 2026). Every adapter with the texture arrays the engine needs reports far more.
+    limits.max_sampled_textures_per_shader_stage =
+        adapter.limits().max_sampled_textures_per_shader_stage.clamp(limits.max_sampled_textures_per_shader_stage, 32);
     // Phase 24AC / FSR: SPD writes six mip UAVs from one dispatch, and FSR's
     // luma pyramid binds those plus two more. wgpu's default ceiling is four
     // storage textures per stage. Asked for from the adapter rather than

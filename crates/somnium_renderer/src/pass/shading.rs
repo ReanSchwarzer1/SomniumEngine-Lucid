@@ -2079,6 +2079,10 @@ mod tests {
             pass.defines = defines;
             pass.reload(&device, &shaders).unwrap();
         }
+        // The water and what it mirrors, and the clouds laid over it: the water's stage outgrew the device on 25 Dec 2026.
+        let field = (colour.clone(), both.clone());
+        crate::pass::water::WaterPass::new(&device, &shaders, F::Rgba16Float, 4, 4, &volume, &linear, &both, field.clone());
+        crate::pass::water_reflection::WaterReflectionPass::new(&device, &shaders, &pool.layout, traced, 4, 4, field);
     }
 
     /// `set_fog_top` writes the second vec4 of `VolumetricRange` (bytes 16..32), whose z the shader reads as the

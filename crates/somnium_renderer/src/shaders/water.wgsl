@@ -1,4 +1,5 @@
 //!include "froxel_depth.wgsl"
+//!include "cloud_sun.wgsl"
 // Somnium Engine — finite lake surface and physically coherent optics (IV-D/E).
 //
 // Gerstner dispersion/query parity follows the published GPU Gems water pattern;
@@ -135,6 +136,9 @@ struct VirtualShadowParams {
 @group(0) @binding(15) var volumetrics: texture_3d<f32>;
 @group(0) @binding(16) var volumetric_sampler: sampler;
 @group(0) @binding(17) var<uniform> volumetric_range: vec4<f32>;
+/// The clouds' shadow on the ground and its place (cloud_sun.wgsl).
+@group(0) @binding(18) var cloud_shadow_tex: texture_2d<f32>;
+@group(0) @binding(19) var<uniform> cloud_shadow_params: vec4<f32>;
 
 /// Fog between the camera and the water surface. Water draws after shading
 /// fogged everything else, so without this a pond in mist reads as a black
@@ -915,7 +919,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
 
     let sun_l = normalize(light.direction);
     let moon_l = normalize(light.moon_direction);
-    let shadow = sample_shadow(input.world_position, water_view_depth);
+    let shadow = sample_shadow(input.world_position, water_view_depth)
+        * cloud_sun(cloud_shadow_tex, volumetric_sampler, cloud_shadow_params, input.world_position);
     let phase_g = clamp(material.scattering_anisotropy.a, -0.8, 0.8);
     let sun_scatter = light.color * max(dot(n, sun_l), 0.0) * shadow
         * hg_phase(phase_g, dot(-v, sun_l));
@@ -1416,7 +1421,8 @@ fn fs_shore(input: ShoreOutput) -> @location(0) vec4<f32> {
         let net = light_net(through, sunk, frame.current_time);
         // Only the sun's share of the bed's light is gathered into lines; the sky's falls evenly.
         let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
-        let direct = dot(light.color, luma) * sun.y * textureLoad(sun_seen, pixel, 0).r;
+        let direct = dot(light.color, luma) * sun.y * textureLoad(sun_seen, pixel, 0).r
+            * cloud_sun(cloud_shadow_tex, volumetric_sampler, cloud_shadow_params, ground);
         let sky = dot(textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb, luma)
             * light.ibl_intensity * PI;
         scale *= 1.0 + sharp * (net - 1.0) * direct / max(direct + sky, 1e-6)

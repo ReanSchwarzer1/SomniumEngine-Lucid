@@ -149,6 +149,7 @@ impl Shaders {
             "clouds.wgsl",
             "clouds_composite.wgsl",
             "clouds_noise.wgsl",
+            "cloud_sun.wgsl",
             "cull.wgsl",
             "instance_batch.wgsl",
             "dof.wgsl",
@@ -679,6 +680,7 @@ mod tests {
 
         let mut water = vec![
             "water_reflection.wgsl",
+            "cloud_sun.wgsl",
             "rt_hit.wgsl",
             "rt_alpha.wgsl",
             "global_pool.wgsl",

@@ -89,6 +89,8 @@ pub struct WaterPass {
     volumetric_view: wgpu::TextureView,
     volumetric_sampler: wgpu::Sampler,
     volumetric_range: wgpu::Buffer,
+    /// The clouds' shadow on the ground and its `[centre_x, centre_z, extent, strength]` (cloud_sun.wgsl).
+    cloud_shadow: (wgpu::TextureView, wgpu::Buffer),
     frame_buffer: wgpu::Buffer,
     previous_view_proj: glam::Mat4,
     previous_time: f32,
@@ -289,6 +291,7 @@ impl WaterPass {
         volumetric_view: &wgpu::TextureView,
         volumetric_sampler: &wgpu::Sampler,
         volumetric_range: &wgpu::Buffer,
+        cloud_shadow: (wgpu::TextureView, wgpu::Buffer),
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Water Shader"),
@@ -462,6 +465,26 @@ impl WaterPass {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 17,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 18,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 19,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
@@ -785,6 +808,7 @@ impl WaterPass {
             volumetric_view: volumetric_view.clone(),
             volumetric_sampler: volumetric_sampler.clone(),
             volumetric_range: volumetric_range.clone(),
+            cloud_shadow,
             frame_buffer,
             previous_view_proj: glam::Mat4::IDENTITY,
             previous_time: 0.0,
@@ -1315,6 +1339,14 @@ impl WaterPass {
                 wgpu::BindGroupEntry {
                     binding: 17,
                     resource: self.volumetric_range.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::TextureView(&self.cloud_shadow.0),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: self.cloud_shadow.1.as_entire_binding(),
                 },
             ],
         })

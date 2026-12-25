@@ -6,6 +6,7 @@
 //!include "global_pool.wgsl"
 //!include "brdf.wgsl"
 //!include "terrain_splat_core.wgsl"
+//!include "cloud_sun.wgsl"
 
 enable wgpu_ray_query;
 
@@ -45,6 +46,9 @@ struct ReflectParams {
 @group(1) @binding(9) var out_tex: texture_storage_2d_array<rgba16float, write>;
 @group(1) @binding(10) var<uniform> params: ReflectParams;
 @group(1) @binding(11) var default_sampler: sampler;
+/// The clouds' shadow on the ground and its place (cloud_sun.wgsl): what the water mirrors stands under the same deck.
+@group(1) @binding(12) var cloud_shadow_tex: texture_2d<f32>;
+@group(1) @binding(13) var<uniform> cloud_shadow_params: vec4<f32>;
 
 const ENV_MAX_MIP: f32 = 5.0;
 const IOR_WATER: f32 = 1.333;
@@ -148,7 +152,8 @@ fn shade_hit(hit: RtHit, wo: vec3<f32>) -> vec3<f32> {
     surface.bent_normal = hit.normal;
 
     let view_depth = max(-(params.view * vec4<f32>(hit.pos, 1.0)).z, 0.05);
-    let shadow = sample_cascade_shadow(hit.pos, view_depth);
+    let shadow = sample_cascade_shadow(hit.pos, view_depth)
+        * cloud_sun(cloud_shadow_tex, default_sampler, cloud_shadow_params, hit.pos);
     let sun_l = normalize(light.direction);
     let sun = evaluate_brdf(surface, sun_l) * light.color * shadow;
 
