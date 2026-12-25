@@ -6246,6 +6246,11 @@ impl SomniumRenderer {
         static STAINS: std::sync::LazyLock<Vec<f32>> =
             std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_STAINS").unwrap_or_else(|| vec![0.0]));
         ground[10] = STAINS[pair % STAINS.len()];
+        // SOMNIUM_GROUND_BLEND_HEIGHTS=0.8: how many reaches the ground's own relief moves the band's line; 0, the
+        // default, none. A list goes by pair of captures.
+        static HEIGHTS: std::sync::LazyLock<Vec<f32>> =
+            std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_HEIGHTS").unwrap_or_else(|| vec![0.0]));
+        ground[11] = HEIGHTS[pair % HEIGHTS.len()].max(0.0);
         self.shading_pass.set_ground_blend(&ctx.queue, &ground);
 
         self.profiler.cpu_end();

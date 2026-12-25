@@ -592,6 +592,8 @@ var<private> terrain_selected_rgb: vec3<f32> = vec3<f32>(0.0);
 var<private> terrain_weight_rgb: vec3<f32> = vec3<f32>(0.0);
 var<private> terrain_wetness_factor: f32 = 0.0;
 var<private> terrain_cliff_blend_dbg: f32 = 0.0;
+/// The painted layers' blended relief at the last point read (0..1), for ground_blend.wgsl's edge.
+var<private> terrain_relief_seen: f32 = 0.5;
 /// `SOMNIUM_CLIFF_TRUE=1` (light_switches.rs; lane engine, 25 Dec 2026): steep ground chooses its projection by the
 /// triangle drawn, not only by the smoothed normal of the 2 m grid. In a gully or on a ridge the two part by up to a
 /// right angle, so the scan was laid on a face edge-on and smeared into streaks that ended at triangle edges
@@ -1899,11 +1901,13 @@ fn evaluate_terrain_material(
     var surfgrad = vec3<f32>(0.0);
     var roughness = 0.0;
     var occlusion = 0.0;
+    terrain_relief_seen = 0.0;
     for (var s = 0u; s < 4u; s = s + 1u) {
         let b = blend[s] / blend_sum;
         if b <= 0.0 {
             continue;
         }
+        terrain_relief_seen += samples[s].height * b;
         albedo += sqrt(samples[s].albedo) * b;
         surfgrad += ts_to_surfgrad(samples[s].normal_ts, tangent, bitangent) * b;
         roughness += samples[s].roughness * b;

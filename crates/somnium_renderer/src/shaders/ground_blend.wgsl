@@ -20,7 +20,8 @@ struct GroundBlendList {
     edge: vec4<f32>,    // the band's top line: its fade and its noise as shares of the reach, the joints' gain, and
                         // the share of the reach an upright face takes
     foot: vec4<f32>,    // x 1: the band's ground is filtered with the ground's own footprint there (0: the fold's);
-                        // y how far along the face its ground is taken (m); z the stain on an upright face; w unused
+                        // y how far along the face its ground is taken (m); z the stain on an upright face; w how many reaches
+                        // the ground's own relief moves the band's line, from its lowest to its highest
     terrains: array<GroundTerrain, 32>,
 }
 @group(1) @binding(36) var<storage, read> ground_blend: GroundBlendList;
@@ -164,14 +165,17 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
     let line = above * ground_n.y / reach + ragged - crevice;
     let per_pixel = (abs(dwx.y) + abs(dwy.y)) * ground_n.y / reach;
     let half_fade = max(0.5 * ground_blend.edge.x, 0.75 * per_pixel);
-    var w = 1.0 - smoothstep(0.8 - half_fade, 0.8 + half_fade, line);
+    // The ground's relief moves the line too (`foot.w`), once it is read: until then the band counts as wide as its
+    // highest pebble could make it.
+    let relief_most = 0.5 * ground_blend.foot.w;
+    var w = 1.0 - smoothstep(0.8 - half_fade, 0.8 + half_fade, line - relief_most);
     // A face lying along the ground (a floor, paving, a road) is ground already: only faces meeting it at an angle
     // (a boulder's flank, a wall foot, a heap's sides) take the ground's surface.
-    w *= 1.0 - smoothstep(0.9, 0.985, along);
+    let allowed = (1.0 - smoothstep(0.9, 0.985, along)) * smoothstep(0.5, 0.7, ground_n.y);
     // Nothing stands on a cliff: on ground steeper than 45 degrees the band fades, and past 60 it is gone. Measured
     // across the ground, a shell cladding a canyon wall stood within its reach of the wall everywhere and wore a pale
     // fringe of the wall's own surface round every edge (gx4, the Vela's floor, 12 Nov).
-    w *= smoothstep(0.5, 0.7, ground_n.y);
+    w *= allowed;
     let splash = above * ground_n.y / reach_most + (snow_noise(fold, reach_most * 1.5) - 0.5) * 0.7
         + (snow_noise(fold + vec2<f32>(31.7), reach_most * 0.35) - 0.5) * 0.35;
     let stain = stain_most * (1.0 - smoothstep(0.0, 1.0, splash)) * smoothstep(0.5, 0.7, ground_n.y);
@@ -284,6 +288,11 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
         ground = evaluate_clipmap_material(tm, tm_idx, tex_pos, ground_n, splat_uv, ground_dx, ground_dy);
     } else {
         ground = evaluate_terrain_material(tm_idx, tex_pos, terrain_xz, ground_n, splat_uv, ground_dx, ground_dy);
+    }
+    // Pebbles and clods climb the foot first and the gaps between them stay the mesh's own.
+    if relief_most > 0.0 && w > 0.0 {
+        let relief = (terrain_relief_seen - 0.5) * ground_blend.foot.w;
+        w = allowed * (1.0 - smoothstep(0.8 - half_fade, 0.8 + half_fade, line - relief));
     }
     s.albedo = mix(s.albedo, ground.albedo, max(w, stain));
     if w <= 0.0 {
