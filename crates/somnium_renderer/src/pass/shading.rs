@@ -2022,8 +2022,6 @@ mod tests {
         let buffer = |usage| {
             device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 65536, usage, mapped_at_creation: false })
         };
-        let storage = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-        let uniform = buffer(wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let both = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let view = |format, dimension, usage| {
             use wgpu::{TextureDimension as D, TextureViewDimension as V};
@@ -2072,8 +2070,8 @@ mod tests {
         let shaders = crate::shaders::Shaders::new();
         let mut pass = ShadingPass::new(
             &device, &shaders, &pool.layout, F::Rgba16Float, &ids, &depth, &compare, &cube, &linear, &colour, &depth,
-            &colour, &layers, &volume, &linear, &colour, &volume, &storage, &colour, &uniform,
-            &crate::pass::decal::DecalGrid::new(&device), &storage, tlas.as_ref(), [&colour; 3],
+            &colour, &layers, &volume, &linear, &colour, &volume, &both, &colour, &both,
+            &crate::pass::decal::DecalGrid::new(&device), &both, tlas.as_ref(), [&colour; 3],
         );
         // The plain text, the fullest, and each surface switch alone.
         let plain = pass.defines;
