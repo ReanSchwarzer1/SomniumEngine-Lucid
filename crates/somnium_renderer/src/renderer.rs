@@ -215,7 +215,7 @@ fn surfaces_ab_off(frame: u64) -> bool {
 }
 
 /// Whether an effect is off now for its before-and-after, `mode` the text of its `_AB` variable, as `SOMNIUM_SURFACES_AB`.
-fn ab_off(mode: Option<&str>, frame: u64) -> bool {
+fn compared_off(mode: Option<&str>, frame: u64) -> bool {
     match mode {
         Some("1") => (frame + 60) / 120 % 2 == 1,
         Some("captures") => crate::capture::captures_written() % 2 == 0,
@@ -7764,7 +7764,7 @@ impl SomniumRenderer {
 
         // ── 7.15 Seams between two models, mixed away (mesh_blend.wgsl) ──────
         if let Some(pass) = self.mesh_blend_pass.as_mut()
-            && !ab_off(MESH_BLEND_AB.as_deref(), self.profiler.frame_index())
+            && !compared_off(MESH_BLEND_AB.as_deref(), self.profiler.frame_index())
         {
             self.profiler.begin(&mut encoder, "Mesh blend");
             encoder.copy_texture_to_texture(
@@ -7897,7 +7897,7 @@ impl SomniumRenderer {
         self.water_pass.clear_surface(&mut encoder);
         if !self.water_queue.is_empty() {
             // The banks, wet, and the sun's nets on the bed: into the scene before it is copied, so the water refracts them.
-            if crate::light_switches::get().shore() && !ab_off(SHORE_AB.as_deref(), self.profiler.frame_index()) {
+            if crate::light_switches::get().shore() && !compared_off(SHORE_AB.as_deref(), self.profiler.frame_index()) {
                 self.profiler.begin(&mut encoder, "Water shore");
                 self.water_pass.record_shore(
                     &ctx.device,

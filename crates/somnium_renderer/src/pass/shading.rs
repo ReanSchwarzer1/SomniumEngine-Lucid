@@ -1976,7 +1976,7 @@ impl ShadingPass {
 #[cfg(test)]
 mod tests {
     use super::{ShadingPass, ShadingSpec};
-    #[path = "../../tests/support/gpu.rs"]
+    #[path = "../../../../tests/support/gpu.rs"]
     mod gpu;
 
     /// The pass's own layout and shader on a device asked for exactly what the game asks. On 18 Dec 2026 two builds
