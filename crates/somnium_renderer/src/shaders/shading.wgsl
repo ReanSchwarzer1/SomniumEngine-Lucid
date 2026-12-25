@@ -885,6 +885,11 @@ const GI_CONTACT_BOUNCE: bool = false;
 /// ray goes to the planet or the moon and the night's light takes its shadow; without it that light came through
 /// every roof and wall. Off, nothing changes.
 const NIGHT_TRACED: bool = false;
+/// `SOMNIUM_NIGHT_FILL=<0..16>` (light_switches.rs; lane engine, 26 Dec 2026), beside NIGHT_TRACED: where the ray to the
+/// planet is blocked, the sky's light comes this many times stronger again. The ring spans the whole sky and no single
+/// ray stands for it, so walls in shadow fell to black. It goes through the traced sky's share: a closed room stays dark.
+const NIGHT_FILL: f32 = 0.0;
+var<private> night_fill: f32 = 1.0;
 /// `SOMNIUM_IMPOSTOR_LEAF_FRESNEL=1` (sunscar-foliage-render, 17 Dec 2026): a cut-out the wind bends, a far tree's
 /// impostor, takes the leaf card's bounded Fresnel too (`brdf_leaf_card` in fs_main). Off, nothing changes.
 const IMPOSTOR_LEAF_FRESNEL: bool = false;
@@ -1812,7 +1817,8 @@ var<private> screen_occlusion: f32 = 1.0;
 /// A thin leaf adds what comes through it from its far side (`TracedLight.through`), measured against the sky
 /// overhead and not against the leaf's own normal: a leaf that hangs face down over the ground shows the sky above
 /// it, by as much as it lets through.
-fn gathered_light(surface: Surface, traced: TracedLight, sky: vec3<f32>) -> vec3<f32> {
+fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) -> vec3<f32> {
+    let sky = open_sky * night_fill;
     let untraced = sky * surface.occlusion;
     if traced.trust <= 0.0 {
         return untraced;
@@ -4220,6 +4226,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // NIGHT_TRACED: the traced ray went to this light (the same test as renderer.rs's restir record).
         if NIGHT_TRACED && (cluster_params.shading_mode & 16u) != 0u && light.direction.y < -0.1045 {
             moonlight *= traced.r;
+            night_fill = 1.0 + NIGHT_FILL * (1.0 - saturate(traced.r));
         }
 
         // Direct sunlight + directional moonlight

@@ -46,6 +46,19 @@ fn flame_glare() -> bool {
     *ON.get_or_init(|| std::env::var("SOMNIUM_FLAME_GLARE").as_deref() == Ok("1"))
 }
 
+/// `SOMNIUM_LAMP_FLAMES=<1..100>` (places-deep, 26 Dec 2026): how many times brighter a lamp's or a candle's flame is
+/// than the 6 cd/m2 it had, which was duller than the wall it lit. A real one gives thousands.
+fn lamp_flames() -> f32 {
+    static GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *GAIN.get_or_init(|| std::env::var("SOMNIUM_LAMP_FLAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32).clamp(1.0, 100.0))
+}
+
+/// With flames seen by day (`SOMNIUM_DAY_FLAMES`), a lamp's glow is only for the night: by day it would be an orb.
+fn day_flames() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOMNIUM_DAY_FLAMES").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|v| v > 0.0))
+}
+
 struct Burning {
     carrier: Entity,
     spot: (i32, i32, i32),
@@ -54,6 +67,8 @@ struct Burning {
     /// The emitters that stop when the lamp is out.
     emitters: Vec<Entity>,
     smoke: Option<Entity>,
+    /// A lamp's glow, the eye's glare round its flame.
+    glow: Option<Entity>,
     /// An open fire's embers, which drift with the wind as its smoke does.
     embers: Option<Entity>,
     /// The light it burns with.
@@ -199,16 +214,33 @@ impl Fires {
                 }
                 fire.lit = Some(lit);
             }
+            if day_flames()
+                && let Some(glow) = fire.glow
+                && let Some(emitter) = world.get_mut::<ParticleEmitter>(glow)
+            {
+                emitter.enabled = lit && night > 0.5;
+            }
             if fire.roofed {
                 // Under a roof the draught takes it straight up the hood and the flue; set once, at its making.
                 continue;
             }
+            // What the fire throws on its own smoke, candela.
+            let glare = fire.light.filter(|_| smoke_by_fire()).map_or(Vec3::ZERO, |light| {
+                let shine = world.get::<LightComponent>(light).map_or(Vec3::ZERO, LightComponent::photometric_color);
+                match (world.get::<LampComponent>(light), world.get::<WorldTransform>(light)) {
+                    (Some(lamp), Some(at)) => shine * lamp.factor(night, at.0.w_axis.truncate(), time),
+                    _ => shine,
+                }
+            });
             if let Some(smoke) = fire.smoke
                 && let Some(emitter) = world.get_mut::<ParticleEmitter>(smoke)
             {
                 let drift = glam::Vec2::new(wind[0], wind[1]) / 3.0;
                 let drift = if drift.length() < 0.25 { drift.try_normalize().unwrap_or(glam::Vec2::X) * 0.25 } else { drift };
                 emitter.velocity_bias = [drift.x, 0.0, drift.y];
+                if smoke_by_fire() {
+                    emitter.tip_tint = glare;
+                }
             }
             if let Some(embers) = fire.embers
                 && let Some(emitter) = world.get_mut::<ParticleEmitter>(embers)
@@ -240,6 +272,7 @@ fn burn(
     let mut made = Vec::new();
     let mut emitters = Vec::new();
     let mut embers = None;
+    let mut glowing = None;
     let mut child = |world: &mut World, name: &str, rise: f32, emitter: Option<ParticleEmitter>, light: Option<(LightComponent, LampComponent)>| {
         let local = Transform::from_translation(flame.base + Vec3::Y * (rise / scale));
         let world_matrix = WorldTransform(model * Mat4::from_translation(local.translation));
@@ -372,11 +405,29 @@ fn burn(
             spawn_accum: seed,
             ..Default::default()
         };
+        // Wood smoke is grey, not soot: at the albedos above it was a black beam against any sky. Lit by its own fire.
+        let smoke = if smoke_by_fire() {
+            ParticleEmitter {
+                flame: true,
+                tip_tint: Vec3::ZERO,
+                color_over_life: ramp(&[
+                    (0.0, [0.12, 0.11, 0.1, 0.0]),
+                    (0.1, [0.14, 0.13, 0.115, 0.55 * share]),
+                    (0.45, [0.3, 0.285, 0.26, 0.35 * share]),
+                    (1.0, [0.42, 0.4, 0.37, 0.0]),
+                ]),
+                ..smoke
+            }
+        } else {
+            smoke
+        };
         // Under a roof: soot, not lit by a sky it cannot see, thinner and narrower, rising straight into the hood and
         // gone within its flue (the Rocca hall's white smear, 4 Dec).
         let smoke = if roofed {
             ParticleEmitter {
                 lit: false,
+                flame: false,
+                tip_tint: Vec3::ONE,
                 max_particles: 16,
                 spawn_rate: 4.0,
                 lifetime: 3.0,
@@ -422,12 +473,15 @@ fn burn(
             flutter: 0.12,
             flutter_hz: 7.5,
             tip_tint: Vec3::new(1.0, 0.42, 0.12),
-            color_over_life: ramp(&[
-                (0.0, [6.0, 4.0, 1.6, 0.0]),
-                (0.12, [6.0, 4.0, 1.6, 1.0]),
-                (0.6, [4.8, 2.6, 0.8, 0.85]),
-                (1.0, [2.4, 0.8, 0.15, 0.0]),
-            ]),
+            color_over_life: ramp(
+                &[
+                    (0.0, [6.0, 4.0, 1.6, 0.0]),
+                    (0.12, [6.0, 4.0, 1.6, 1.0]),
+                    (0.6, [4.8, 2.6, 0.8, 0.85]),
+                    (1.0, [2.4, 0.8, 0.15, 0.0]),
+                ]
+                .map(|(t, [r, g, b, a])| (t, [r * lamp_flames(), g * lamp_flames(), b * lamp_flames(), a])),
+            ),
             spawn_accum: seed,
             ..Default::default()
         };
@@ -479,7 +533,9 @@ fn burn(
                 ..Default::default()
             }
         };
-        emitters.push(child(world, "fire: glow", height * 0.6, Some(glow), None));
+        let glow = child(world, "fire: glow", height * 0.6, Some(glow), None);
+        emitters.push(glow);
+        glowing = Some(glow);
         None
     };
     // A flame with no light of its own gets a small one, lit and put out as a lamp is and wavering with it; the
@@ -491,7 +547,7 @@ fn burn(
         let lamp = LampComponent { switched: true, flicker: if open { 0.45 } else { 0.15 } };
         Some(child(world, "fire: light", height * 0.6, None, Some((light, lamp))))
     });
-    Burning { carrier, spot, made, emitters, smoke, embers, light, lit: None, open, roofed }
+    Burning { carrier, spot, made, emitters, smoke, glow: glowing, embers, light, lit: None, open, roofed }
 }
 
 #[cfg(test)]

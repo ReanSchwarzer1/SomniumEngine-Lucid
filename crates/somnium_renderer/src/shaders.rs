@@ -572,6 +572,8 @@ mod tests {
             wet_shore: 0.8,
             water_nets: 1.0,
             day_flames: 0.1,
+            smoke_by_night: true,
+            night_fill: 3.0,
             cliff_true: true,
         };
         let valid = |text: &str| {

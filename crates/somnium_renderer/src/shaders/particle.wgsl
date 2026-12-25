@@ -6,7 +6,7 @@ struct ParticleView {
     camera_up: vec3<f32>, _pad1: f32,
     camera_pos: vec3<f32>, _pad2: f32,
 }
-// The sun as the global pool holds it (`DirectionalLight`, its first 312 bytes; a prefix binds the same buffer).
+// The sun as the global pool holds it (`DirectionalLight`, its first 448 bytes; a prefix binds the same buffer).
 struct ParticleSun {
     direction: vec3<f32>, _pad0: f32,
     color: vec3<f32>, _pad1: f32,
@@ -14,6 +14,14 @@ struct ParticleSun {
     cascade_splits: vec4<f32>,
     shadow_map_size: f32,
     ibl_intensity: f32,
+    _pad2: vec2<f32>,
+    moon_direction: vec3<f32>,
+    moon_intensity: f32,
+    _eye: array<vec4<f32>, 3>,
+    planet_direction: vec4<f32>,  // toward it, angular radius; w 0: none
+    planet_light: vec4<f32>,      // its light on the ground, lux
+    _planet_surface: vec4<f32>,
+    planet_sun: vec4<f32>,        // y: the clouds' shadow is cast toward the planet
 }
 struct GpuParticle {
     position: vec3<f32>, size: f32,
@@ -52,6 +60,15 @@ fn sun_seen(world: vec3<f32>, depth: f32) -> f32 {
 // sky's luminance as its gain, at most 800, never under 1. A flame is drawn at about 6 cd/m2, right for a night's
 // exposure; a real one gives thousands, so by day a hearth indoors showed its smoke and no fire (town-rooms). 0: off.
 const DAY_FLAMES: f32 = 0.0;
+// `SOMNIUM_SMOKE_BY_FIRE` (light_switches.rs; lane engine, 26 Dec 2026): the planet's or the moon's own light reaches a
+// lit sprite as the sun's does. The sky's light alone left every smoke black by night. Off: as before.
+const SMOKE_BY_NIGHT: bool = false;
+// The share of a beam that a puff scatters into the eye (Henyey-Greenstein, forward).
+fn puff_phase(cosine: f32) -> f32 {
+    let g = 0.5;
+    let denom = 1. + g*g - 2.*g*cosine;
+    return (1. - g*g) / (12.566371 * max(denom * sqrt(max(denom, 1e-6)), 1e-6));
+}
 const UV: array<vec2<f32>,6> = array<vec2<f32>,6>(vec2(0.,1.),vec2(1.,1.),vec2(1.,0.),vec2(0.,1.),vec2(1.,0.),vec2(0.,0.));
 struct Out {
     @builtin(position) position: vec4<f32>,
@@ -101,6 +118,9 @@ struct Fragment {
 }
 @fragment fn fs_main(in: Out) -> Fragment {
     var sprite = vec4(1.);
+    // Lit and a flame at once (bits 3 and 4): the smoke of a fire, a soft disc whose `uv_rect` holds the light its own
+    // fire throws on it (somnium_core particle.rs), in cd/m2 for a white puff.
+    let by_fire = (in.flags & 24u) == 24u;
     if in.texture_index >= 0 {
         // Bend the textured silhouette, with zero displacement at the wick.
         // Sampling is clamped to this atlas cell, never its neighbour.
@@ -112,7 +132,7 @@ struct Fragment {
         if any(warped < vec2(0.)) || any(warped > vec2(1.)) { sprite.a = 0.; }
         // Shared standalone asset textures are RGBA8 UNORM; colour input is sRGB.
         sprite = vec4(pow(max(sprite.rgb,vec3(0.)),vec3(2.2)),sprite.a);
-    } else if (in.flags & 16u) != 0u {
+    } else if (in.flags & 16u) != 0u && !by_fire {
         // A flame's tongue (bit 4; Sunscar, 13 Nov 2026): round at its base, drawn to a point at its tip, bent by its
         // flutter with the base pinned as a textured flame's is, torn by turbulence that rises through it, its tip
         // licking up and down, white-yellow along its axis low down and orange-red at its edges. `uv_rect` carries
@@ -136,13 +156,15 @@ struct Fragment {
         sprite.a = 1. - smoothstep(.2,.5,distance(in.local_uv,vec2(.5)));
     }
     let alpha = clamp(in.colour.a * sprite.a,0.,1.);
-    let tint = mix(vec3(1.),in.tip,smoothstep(.12,.72,1.-in.local_uv.y));
+    let tint = select(mix(vec3(1.),in.tip,smoothstep(.12,.72,1.-in.local_uv.y)), vec3(1.), by_fire);
     var rgb = max(in.colour.rgb * tint * sprite.rgb,vec3(0.)) * alpha;
     if DAY_FLAMES > 0.0 && (in.flags & 9u) == 1u && sky_on.x > 0.5 {
         let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
         let down = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, -1.0, 0.0), 6.0).rgb;
         let sky = dot(0.5 * (up + down), vec3<f32>(0.2126, 0.7152, 0.0722)) * sun.ibl_intensity;
-        rgb *= clamp(sky * DAY_FLAMES, 1.0, 800.0);
+        // A flame drawn brighter already (`SOMNIUM_LAMP_FLAMES`) takes that much less.
+        let peak = max(in.colour.r, max(in.colour.g, in.colour.b));
+        rgb *= clamp(sky * DAY_FLAMES / max(peak / 6.0, 1.0), 1.0, 800.0);
     }
     // Lit (bit 3: smoke, dust, mist): the colour is an albedo, lit by the sun through a forward-scattering phase
     // and by the sky's fill (the engine's 0.08 cd/m2 per lux of sun, scaled as the IBL is), so a column of
@@ -150,24 +172,37 @@ struct Fragment {
     if (in.flags & 8u) != 0u {
         let v = normalize(in.view_dir);
         let l = normalize(sun.direction);
-        let g = 0.5;
-        let denom = 1. + g*g - 2.*g*dot(v, l);
-        let phase = (1. - g*g) / (12.566371 * max(denom * sqrt(max(denom, 1e-6)), 1e-6));
+        let phase = puff_phase(dot(v, l));
+        let own_fire = select(vec3<f32>(0.0), in.uv_rect.rgb, by_fire);
         if sky_on.x > 0.5 {
             // The sun where the cascades and the clouds let it through; the sky and the land all round as the fill
             // (a scattering puff sees the whole sphere; the cube scaled as the surfaces' IBL is). So spray at a low
             // sun no longer glows in a shaded lane, and smoke at night is lit by the night sky, not black.
             let world = in.world;
             var seen = sun_seen(world, length(in.view_dir));
+            var clouds = 1.0;
             if cloud_shadow_params.w > 0.0 {
                 let cuv = (world.xz - cloud_shadow_params.xy) / max(cloud_shadow_params.z, 1.0) * 0.5 + 0.5;
-                seen *= textureSampleLevel(cloud_shadow_tex, env_sampler, cuv, 0.0).r;
+                clouds = textureSampleLevel(cloud_shadow_tex, env_sampler, cuv, 0.0).r;
+                seen *= clouds;
+            }
+            var by_night = vec3<f32>(0.0);
+            if SMOKE_BY_NIGHT {
+                // The two lights of the night as shading.wgsl gives them to the ground.
+                let toward = normalize(sun.moon_direction + vec3<f32>(0.0, 1e-6, 0.0));
+                if sun.planet_direction.w > 0.0 {
+                    by_night = sun.planet_light.rgb * select(1.0, clouds, sun.planet_sun.y > 0.5);
+                } else {
+                    let dark = saturate(1.0 - dot(sun.color, vec3<f32>(0.2126, 0.7152, 0.0722)) / 10.0);
+                    by_night = vec3<f32>(0.55, 0.72, 1.0) * sun.moon_intensity * dark;
+                }
+                by_night *= puff_phase(dot(v, toward));
             }
             let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
             let down = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, -1.0, 0.0), 6.0).rgb;
-            rgb *= sun.color * (phase * seen) + 0.5 * (up + down) * sun.ibl_intensity;
+            rgb *= sun.color * (phase * seen) + 0.5 * (up + down) * sun.ibl_intensity + by_night + own_fire;
         } else {
-            rgb *= sun.color * phase + sun.color * (0.08 * sun.ibl_intensity);
+            rgb *= sun.color * phase + sun.color * (0.08 * sun.ibl_intensity) + own_fire;
         }
     }
     var out: Fragment;

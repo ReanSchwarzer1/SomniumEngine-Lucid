@@ -76,7 +76,8 @@ pub struct ParticleEmitter {
     /// Deformation frequency in Hz, driven by simulation age (respects Pause).
     pub flutter_hz: f32,
     /// An untextured sprite drawn as a flame's tongue: round at its base, pointed at its tip, bent by its flutter
-    /// (Sunscar's fire, 13 Nov 2026). Off, it is the soft round particle.
+    /// (Sunscar's fire, 13 Nov 2026). Off, it is the soft round particle. With `lit` it is a fire's smoke instead: the
+    /// soft round particle, lit besides by its own fire at the emitter, whose candela `tip_tint` then holds.
     pub flame: bool,
     /// One-shot burst, consumed by simulation.
     pub burst: u32,
@@ -176,6 +177,27 @@ mod tests {
             simulate_particles_reflected(&mut world, 0., 2, Some(matrix)).len(),
             1
         );
+    }
+    #[test]
+    fn a_fires_smoke_is_lit_by_its_fire_and_less_the_higher_it_is() {
+        let mut world = World::new();
+        let at = |y: f32| ParticleState { position: glam::Vec3::Y * y, velocity: glam::Vec3::ZERO, age: 0.2, lifetime: 1., rotation_seed: 0. };
+        world.spawn((
+            Transform::from_translation(glam::Vec3::ZERO),
+            ParticleEmitter {
+                enabled: false,
+                lit: true,
+                flame: true,
+                tip_tint: glam::Vec3::splat(100.0),
+                gravity: 0.0,
+                particles: vec![at(1.0), at(3.0)],
+                ..Default::default()
+            },
+        ));
+        let puffs = simulate_particles_reflected(&mut world, 0.0, 1, None);
+        assert_eq!(puffs[0].flags & 24, 24);
+        assert!((puffs[0].uv_rect[0] - 100.0 / (4.0 * std::f32::consts::PI * 1.15)).abs() < 1e-3);
+        assert!(puffs[1].uv_rect[0] < puffs[0].uv_rect[0] / 7.0);
     }
     #[test]
     fn initial_rotation_stays_constant_as_particles_travel_without_spin() {
@@ -527,7 +549,13 @@ pub(crate) fn simulate_particles_reflected(
                 tip_tint: emitter.tip_tint.to_array(),
                 aspect: emitter.aspect.clamp(0.01, 100.0),
                 // An untextured flame tongue reads no atlas: it takes its seed and age, for its turbulence.
-                uv_rect: if emitter.flame && emitter.texture_slot < 0 {
+                // A fire's smoke (`flame` and `lit` at once) takes the light its fire throws on it: `tip_tint` is the
+                // fire in candela, and a white puff at `d` metres scatters it evenly, I / (4 pi d^2).
+                uv_rect: if emitter.flame && emitter.lit && emitter.texture_slot < 0 {
+                    let from = if emitter.local_space { p.position } else { p.position - origin };
+                    let light = emitter.tip_tint / (4.0 * std::f32::consts::PI * (from.length_squared() + 0.15));
+                    [light.x, light.y, light.z, 0.0]
+                } else if emitter.flame && emitter.texture_slot < 0 {
                     [p.rotation_seed, p.age, 0.0, 0.0]
                 } else {
                     [
