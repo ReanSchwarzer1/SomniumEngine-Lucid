@@ -888,6 +888,34 @@ const NIGHT_TRACED: bool = false;
 /// `SOMNIUM_IMPOSTOR_LEAF_FRESNEL=1` (sunscar-foliage-render, 17 Dec 2026): a cut-out the wind bends, a far tree's
 /// impostor, takes the leaf card's bounded Fresnel too (`brdf_leaf_card` in fs_main). Off, nothing changes.
 const IMPOSTOR_LEAF_FRESNEL: bool = false;
+/// `SOMNIUM_IMPOSTOR_CROWN_SHADE=<density>` (22 Dec 2026): how thick a far tree's crown is to the sun, 0 for off. At the
+/// card itself its own crossed cards stand in the shadow map's way, and a crown's edge thrown down an upright flat card
+/// is drawn out into dark streaks. So the map is asked from outside the crown, where only other things shade it, and the
+/// crown shades itself as one soft ellipsoid (`impostor_crown`).
+const IMPOSTOR_CROWN_SHADE: f32 = 0.0;
+
+/// For `at` on a far tree's impostor, `to_sun` a unit vector: x, metres towards the sun until it is clear of the crown's
+/// cards; y, how much crown lies on the way, in crown radii (1 from its middle, 2 right through). Every impostor card is
+/// one upright rectangle in two triangles, each with the rectangle's diagonal for its longest edge, and the cards cross
+/// at its middle, so any one triangle gives the crown's centre and size (all 58 files, 22 Dec 2026).
+fn impostor_crown(at: vec3<f32>, p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, to_sun: vec3<f32>) -> vec2<f32> {
+    var a = p0;
+    var b = p1;
+    if distance(p1, p2) > distance(a, b) { a = p1; b = p2; }
+    if distance(p2, p0) > distance(a, b) { a = p2; b = p0; }
+    let half = (b - a) * 0.5;
+    let from_centre = at - (a + b) * 0.5;
+    // The sphere through the cards' corners holds them all.
+    let along = dot(from_centre, to_sun);
+    let clear = sqrt(max(along * along + dot(half, half) - dot(from_centre, from_centre), 0.0)) - along;
+    // The ellipsoid within the rectangle turned about its upright: a chord of the unit sphere once scaled.
+    let radii = max(vec3<f32>(length(half.xz), abs(half.y), length(half.xz)), vec3<f32>(0.1));
+    let q = from_centre / radii;
+    let d = normalize(to_sun / radii);
+    let m = dot(q, d);
+    let root = sqrt(max(m * m + 1.0 - dot(q, q), 0.0));
+    return vec2<f32>(max(clear, 0.0), max(root - m, 0.0) - max(-root - m, 0.0));
+}
 
 // Pipeline overrides. The compact PSO (Island, hex/POM off, ReSTIR sun)
 // sets these false so DXC deletes PCSS/contact/clipmap/debug from the
@@ -3798,6 +3826,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var sun_depth = view_depth;
     var sun_pixel = in.clip_pos.xy;
     var traced = textureLoad(restir_vis, pixel_coords, 0);
+    // A far tree's impostor, by the same marks as `brdf_leaf_card`: a one-sided cut-out the wind bends.
+    var crown_light = 1.0;
+    if IMPOSTOR_CROWN_SHADE > 0.0 && (material.flags & 1u) == 0u && material.alpha_cutoff > 0.0 && material.wind_bend > 0.0 {
+        let to_sun = normalize(light.direction);
+        let crown = impostor_crown(hit_point, p0, p1, p2, to_sun);
+        sun_at += to_sun * crown.x;
+        crown_light = exp(-IMPOSTOR_CROWN_SHADE * crown.y);
+    }
 //!if GROUND_BLEND
     if ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
         sun_at = ground_blend_point;
@@ -3820,6 +3856,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         shadow_factor = sample_shadow(sun_at, sun_normal, sun_depth, sun_pixel)
             * terrain_parallax_shadow_factor;
     }
+    shadow_factor *= crown_light;
     // Phase TSUSHIMA-F1: micro-shadowing. Folded in here for the same reason
     // the relief self-shadow is — one definition of how much direct light
     // reaches this point, which every direct term below then reads without

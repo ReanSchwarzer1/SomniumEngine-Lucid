@@ -64,6 +64,11 @@ pub struct LightSwitches {
     /// wind bends) takes the leaf card's bounded Fresnel, so its crown top no longer turns white towards the sun;
     /// see shading.wgsl `IMPOSTOR_LEAF_FRESNEL`.
     pub impostor_leaf_fresnel: bool,
+    /// `SOMNIUM_IMPOSTOR_CROWN_SHADE=<density>` (lead, 22 Dec 2026): a far tree's impostor looks its sun shadow up from
+    /// outside its own crown, so its crossed cards no longer shade each other in upright streaks, and is shaded by the
+    /// crown as one soft volume instead: `exp(-density)` of the sun at its middle. 0: off, as before. See shading.wgsl
+    /// `IMPOSTOR_CROWN_SHADE`.
+    pub impostor_crown_shade: f32,
 }
 
 impl Default for LightSwitches {
@@ -73,7 +78,7 @@ impl Default for LightSwitches {
             fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None,
             gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false,
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
-            impostor_leaf_fresnel: false }
+            impostor_leaf_fresnel: false, impostor_crown_shade: 0.0 }
     }
 }
 
@@ -97,6 +102,7 @@ const TERRAIN_MORPH_FIX: &str = "const TERRAIN_MORPH_FIX: bool = false;";
 const FOG_TRACED_FAR: &str = "const FOG_TRACED_FAR: bool = false;";
 const SUN_CLIP: &str = "const SUN_CLIP: bool = false;";
 const IMPOSTOR_LEAF_FRESNEL: &str = "const IMPOSTOR_LEAF_FRESNEL: bool = false;";
+const IMPOSTOR_CROWN_SHADE: &str = "const IMPOSTOR_CROWN_SHADE: f32 = 0.0;";
 
 impl LightSwitches {
     fn from_env() -> Self {
@@ -152,6 +158,7 @@ impl LightSwitches {
             terrain_morph_fix: on("SOMNIUM_TERRAIN_MORPH_FIX"),
             fog_traced_far: on("SOMNIUM_FOG_TRACED_FAR"),
             impostor_leaf_fresnel: on("SOMNIUM_IMPOSTOR_LEAF_FRESNEL"),
+            impostor_crown_shade: float("SOMNIUM_IMPOSTOR_CROWN_SHADE", d.impostor_crown_shade, |v| (0.0..=4.0).contains(&v)),
         }
     }
 
@@ -162,14 +169,14 @@ impl LightSwitches {
             || self.gi_sky_traced || self.gi_contact || self.night_traced
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
-            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel
+            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -190,7 +197,8 @@ impl LightSwitches {
             self.terrain_morph_fix,
             self.fog_traced_far,
             self.sun_clip,
-            self.impostor_leaf_fresnel
+            self.impostor_leaf_fresnel,
+            self.impostor_crown_shade
         )
     }
 
@@ -231,6 +239,9 @@ impl LightSwitches {
         }
         if self.gi_sky_cap != d.gi_sky_cap {
             out = out.replace(GI_SKY_WEIGHT_CAP, &format!("const GI_SKY_WEIGHT_CAP: f32 = {:?};", self.gi_sky_cap));
+        }
+        if self.impostor_crown_shade != d.impostor_crown_shade {
+            out = out.replace(IMPOSTOR_CROWN_SHADE, &format!("const IMPOSTOR_CROWN_SHADE: f32 = {:?};", self.impostor_crown_shade));
         }
         if self.gi_speck_step != d.gi_speck_step {
             out = out.replace(SPECK_STEP, &format!("const SPECK_STEP: i32 = {};", self.gi_speck_step));
@@ -291,6 +302,7 @@ mod tests {
         assert_eq!(VOLUMETRIC.matches(FOG_TRACED_FAR).count(), 1);
         assert_eq!(POSTPROCESS.matches(SUN_CLIP).count(), 1);
         assert_eq!(SHADING.matches(IMPOSTOR_LEAF_FRESNEL).count(), 1);
+        assert_eq!(SHADING.matches(IMPOSTOR_CROWN_SHADE).count(), 1);
     }
 
     #[test]

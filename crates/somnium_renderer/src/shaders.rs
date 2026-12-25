@@ -530,6 +530,7 @@ mod tests {
             fog_traced_far: true,
             sun_clip: true,
             impostor_leaf_fresnel: true,
+            impostor_crown_shade: 0.8,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {
