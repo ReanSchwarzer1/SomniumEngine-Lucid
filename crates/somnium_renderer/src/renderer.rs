@@ -6241,6 +6241,11 @@ impl SomniumRenderer {
         static SIDES: std::sync::LazyLock<Vec<f32>> =
             std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_SIDES").unwrap_or_else(|| vec![GROUND_BLEND_SIDE]));
         ground[9] = SIDES[pair % SIDES.len()];
+        // SOMNIUM_GROUND_BLEND_STAINS=0.4 (25 Dec 2026): how much of the ground's hue the rain splashes on an upright
+        // face's foot (ground_blend.wgsl); 0, the default, none. A list goes by pair of captures.
+        static STAINS: std::sync::LazyLock<Vec<f32>> =
+            std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_STAINS").unwrap_or_else(|| vec![0.0]));
+        ground[10] = STAINS[pair % STAINS.len()];
         self.shading_pass.set_ground_blend(&ctx.queue, &ground);
 
         self.profiler.cpu_end();
