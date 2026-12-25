@@ -440,6 +440,7 @@ mod tests {
         // The root, the assignment its entry points make, and how many make it.
         let expected = [
             ("atmosphere_lut.wgsl", "atmosphere_aerosol = lut_air.x;", 2),
+            ("clouds.wgsl", "atmosphere_aerosol = cp.haze_a.w;", 1),
             ("ibl_gen.wgsl", "atmosphere_aerosol = params.clouds.z;", 2),
             ("shading.wgsl", "atmosphere_aerosol = volumetric_range.b.z;", 1),
             ("volumetric.wgsl", "atmosphere_aerosol = vol.aerosol;", 1),

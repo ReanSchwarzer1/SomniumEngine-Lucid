@@ -1008,7 +1008,8 @@ fn cloud_air_beyond(dir: vec3<f32>, distance: f32) -> vec3<f32> {
     let h_km = max(cp.camera_pos.y + dir.y * cp.volumetric_range, 0.0) * 0.001;
     let rayleigh = RAYLEIGH_SCATTERING
         * (exp(-h_km / RAYLEIGH_SCALE_H) * 0.001 * cloud_slope_run(dir.y, beyond, RAYLEIGH_SCALE_H * 1000.0));
-    let mie = MIE_EXTINCTION * cp.haze_a.w * exp(-h_km / MIE_SCALE_H) * 0.001
+    atmosphere_aerosol = cp.haze_a.w;
+    let mie = MIE_EXTINCTION * atmosphere_aerosol * exp(-h_km / MIE_SCALE_H) * 0.001
         * cloud_slope_run(dir.y, beyond, MIE_SCALE_H * 1000.0);
     return exp(-(rayleigh + vec3<f32>(mie + cloud_fog_beyond(dir, beyond))));
 }
