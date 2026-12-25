@@ -531,6 +531,7 @@ mod tests {
             sun_clip: true,
             impostor_leaf_fresnel: true,
             impostor_crown_shade: 0.8,
+            steady_streaks: true,
             cloud_haze: true,
             heap_underside: true,
         };

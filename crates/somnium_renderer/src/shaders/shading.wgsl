@@ -893,6 +893,10 @@ const IMPOSTOR_LEAF_FRESNEL: bool = false;
 /// is drawn out into dark streaks. So the map is asked from outside the crown, where only other things shade it, and the
 /// crown shades itself as one soft ellipsoid (`impostor_crown`).
 const IMPOSTOR_CROWN_SHADE: f32 = 0.0;
+/// `SOMNIUM_STEADY_STREAKS=1` (lane engine, 25 Dec 2026): rain streaks, the damp line and a far face's beds take their
+/// pattern from the place alone. Off, they measure along the wall from the world's origin, 7,500 m off in the city: a
+/// triangle whose normal leans 0.001 more than its neighbour's shifted its streaks by 7 m, so they broke at its edges.
+const STEADY_STREAKS: bool = false;
 
 /// For `at` on a far tree's impostor, `to_sun` a unit vector: x, metres towards the sun until it is clear of the crown's
 /// cards; y, how much crown lies on the way, in crown radii (1 from its middle, 2 right through). Every impostor card is
@@ -1409,7 +1413,15 @@ fn apply_far_ground(
     let dry = far_ground_noise(world_pos.xz / 55.0 + vec2<f32>(3.7, 9.1));
     // Along the face, horizontally (as `apply_weathering`): beds 4 m high that wander over 60 m.
     let along = world_pos.x * geo_normal.z - world_pos.z * geo_normal.x;
-    let strata = 0.12 * (2.0 * far_ground_noise(vec2<f32>(along / 60.0, world_pos.y / 4.0)) - 1.0);
+    var beds = far_ground_noise(vec2<f32>(along / 60.0, world_pos.y / 4.0));
+    if STEADY_STREAKS {
+        // The beds seen from the south and from the west, each fixed in the world, blended by the way the face looks.
+        let facing = geo_normal.xz * geo_normal.xz;
+        beds = mix(far_ground_noise(vec2<f32>(world_pos.x / 60.0, world_pos.y / 4.0)),
+            far_ground_noise(vec2<f32>(world_pos.z / 60.0 + 31.7, world_pos.y / 4.0)),
+            smoothstep(0.35, 0.65, facing.x / max(facing.x + facing.y, 1.0e-6)));
+    }
+    let strata = 0.12 * (2.0 * beds - 1.0);
     let level = 1.0 - steep;
     (*surface).albedo = (*surface).albedo * (1.0 + tone * level + strata * steep)
         * mix(vec3<f32>(1.0), vec3<f32>(1.06, 1.0, 0.9), saturate(dry * 2.0 - 1.0) * saturate(30.0 / footprint) * level);
@@ -1497,11 +1509,18 @@ fn apply_weathering(
     // Uneven colour across the whole surface, a few metres a blotch.
     let macro_v = weather_fbm(world_pos * 0.22);
     // Rain streaks: narrow across the wall, long down it, in runs.
-    let streak = smoothstep(0.3, 0.62,
-        weather_noise(vec3<f32>(along * 7.0, world_pos.y * 0.5, 3.7))
-        * weather_noise(vec3<f32>(along * 1.9, world_pos.y * 0.12, 9.1)) * 1.6) * vertical;
+    var narrow_at = vec3<f32>(along * 7.0, world_pos.y * 0.5, 3.7);
+    var run_at = vec3<f32>(along * 1.9, world_pos.y * 0.12, 9.1);
+    var damp_at = vec3<f32>(along * 1.3, 0.0, 5.3);
+    if STEADY_STREAKS {
+        // Upright threads standing in the world: a wall of any heading cuts them into the same streaks.
+        narrow_at = vec3<f32>(world_pos.x * 7.0, world_pos.y * 0.5, world_pos.z * 7.0);
+        run_at = vec3<f32>(world_pos.x * 1.9 + 9.1, world_pos.y * 0.12, world_pos.z * 1.9);
+        damp_at = vec3<f32>(world_pos.x * 1.3 + 5.3, 0.0, world_pos.z * 1.3);
+    }
+    let streak = smoothstep(0.3, 0.62, weather_noise(narrow_at) * weather_noise(run_at) * 1.6) * vertical;
     // Rising damp: dark to a ragged line 0.3-0.9 m above the foot.
-    let line = 0.3 + 0.6 * weather_noise(vec3<f32>(along * 1.3, 0.0, 5.3));
+    let line = 0.3 + 0.6 * weather_noise(damp_at);
     let damp = (1.0 - smoothstep(line * 0.45, line, local_height)) * vertical
         * step(-0.25, local_height);
     // Grime and moss where dirt settles: ledges, sills, copings, treads.
