@@ -41,6 +41,7 @@ pub mod scene_capture;
 pub mod shading;
 pub mod shadow;
 pub mod skin;
+pub mod mesh_blend;
 pub mod skin_scatter;
 pub mod smaa;
 pub mod spd;

@@ -214,20 +214,19 @@ fn surfaces_ab_off(frame: u64) -> bool {
     }
 }
 
-/// `SOMNIUM_SHORE_AB`: the water's banks and nets off and on in one launch, as `SOMNIUM_SURFACES_AB`.
-fn shore_ab_off(frame: u64) -> bool {
-    static AB: std::sync::LazyLock<u8> =
-        std::sync::LazyLock::new(|| match std::env::var("SOMNIUM_SHORE_AB").as_deref() {
-            Ok("1") => 1,
-            Ok("captures") => 2,
-            _ => 0,
-        });
-    match *AB {
-        1 => (frame + 60) / 120 % 2 == 1,
-        2 => crate::capture::captures_written() % 2 == 0,
+/// Whether an effect is off now for its before-and-after, `mode` the text of its `_AB` variable, as `SOMNIUM_SURFACES_AB`.
+fn ab_off(mode: Option<&str>, frame: u64) -> bool {
+    match mode {
+        Some("1") => (frame + 60) / 120 % 2 == 1,
+        Some("captures") => crate::capture::captures_written() % 2 == 0,
         _ => false,
     }
 }
+
+/// `SOMNIUM_SHORE_AB`: the water's banks and nets. `SOMNIUM_MESH_BLEND_AB`: the seams between models.
+static SHORE_AB: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("SOMNIUM_SHORE_AB").ok());
+static MESH_BLEND_AB: std::sync::LazyLock<Option<String>> =
+    std::sync::LazyLock::new(|| std::env::var("SOMNIUM_MESH_BLEND_AB").ok());
 
 pub struct SomniumRenderer {
     /// Global descriptor pool (bindless arrays, includes light buffer at binding 6).
@@ -425,6 +424,8 @@ pub struct SomniumRenderer {
     pub motion_blur_pass: crate::pass::motion_blur::MotionBlurPass,
     /// Gathers the light on skin after the shading pass. See its module.
     pub skin_scatter_pass: crate::pass::skin_scatter::SkinScatterPass,
+    /// Seams between two models (`SOMNIUM_MESH_BLEND`); `None` without the switch.
+    mesh_blend_pass: Option<crate::pass::mesh_blend::MeshBlendPass>,
     /// Phase 24AE: minimum projected screen radius for a shadow caster.
     ///
     /// Unreal ships 0.01 as `r.Shadow.RadiusThreshold`. Zero disables the test,
@@ -1367,6 +1368,8 @@ impl SomniumRenderer {
             ctx.config.width,
             ctx.config.height,
         );
+        let mesh_blend_pass =
+            crate::pass::mesh_blend::MeshBlendPass::new(&ctx.device, &shaders, &global_pool.layout, HDR_FORMAT);
 
         // Phase 11.5H: Editor infinite-grid overlay (renders to HDR target).
         let grid_pass = GridPass::new(
@@ -1793,6 +1796,7 @@ impl SomniumRenderer {
                 ctx.config.height,
             ),
             skin_scatter_pass,
+            mesh_blend_pass,
             cas_pass: crate::pass::cas::CasPass::new(
                 &ctx.device,
                 &shaders,
@@ -7758,6 +7762,31 @@ impl SomniumRenderer {
             self.profiler.end(&mut encoder);
         }
 
+        // ── 7.15 Seams between two models, mixed away (mesh_blend.wgsl) ──────
+        if let Some(pass) = self.mesh_blend_pass.as_mut()
+            && !ab_off(MESH_BLEND_AB.as_deref(), self.profiler.frame_index())
+        {
+            self.profiler.begin(&mut encoder, "Mesh blend");
+            encoder.copy_texture_to_texture(
+                self.postprocess_pass.hdr_texture.as_image_copy(),
+                self.postprocess_pass.scene_copy_texture.as_image_copy(),
+                self.postprocess_pass.hdr_texture.size(),
+            );
+            pass.record(
+                &ctx.device,
+                &ctx.queue,
+                &mut encoder,
+                &self.global_pool.lean_bind_group,
+                &self.postprocess_pass.hdr_view,
+                &self.postprocess_pass.scene_copy_view,
+                &self.vis_pass.depth_view,
+                &self.vis_pass.view,
+                self.proj_matrix.y_axis.y,
+                self.render_height,
+            );
+            self.profiler.end(&mut encoder);
+        }
+
         // ── 7.2 Skin: gather the light the shading pass left on it ───────────
         // Straight after shading, while the HDR target holds nothing else and
         // the visibility buffer still says whose pixel each one is.
@@ -7868,7 +7897,7 @@ impl SomniumRenderer {
         self.water_pass.clear_surface(&mut encoder);
         if !self.water_queue.is_empty() {
             // The banks, wet, and the sun's nets on the bed: into the scene before it is copied, so the water refracts them.
-            if crate::light_switches::get().shore() && !shore_ab_off(self.profiler.frame_index()) {
+            if crate::light_switches::get().shore() && !ab_off(SHORE_AB.as_deref(), self.profiler.frame_index()) {
                 self.profiler.begin(&mut encoder, "Water shore");
                 self.water_pass.record_shore(
                     &ctx.device,

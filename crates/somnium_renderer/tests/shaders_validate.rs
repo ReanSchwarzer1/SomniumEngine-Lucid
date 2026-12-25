@@ -80,6 +80,7 @@ fn every_composed_root_validates() {
         "water_reflection.wgsl",
         "census.wgsl",
         "skin_scatter.wgsl",
+        "mesh_blend.wgsl",
         "postprocess.wgsl",
         "game_highlight.wgsl",
         "game_highlight_mask.wgsl",

@@ -196,6 +196,7 @@ impl Shaders {
             "shading.wgsl",
             "shadow.wgsl",
             "skin_scatter.wgsl",
+            "mesh_blend.wgsl",
             "smaa.wgsl",
             "spd.wgsl",
             "taa.wgsl",
