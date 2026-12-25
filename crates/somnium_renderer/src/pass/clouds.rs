@@ -227,6 +227,9 @@ struct CloudParams {
     _churn_pad0: f32,
     _churn_pad1: f32,
     _churn_pad2: f32,
+    /// The air and the height fog past the froxel volume (`CloudPass::haze`).
+    haze_a: [f32; 4],
+    haze_b: [f32; 4],
 }
 
 #[repr(C)]
@@ -290,6 +293,10 @@ pub struct CloudPass {
     /// The planet over the horizon, as the march takes it: toward it, w 1 by night (its light march, not the sun's);
     /// its light above the air (rgb), w 1 when there is one. All zero: none (the renderer sets it each frame).
     pub planet: [[f32; 4]; 2],
+    /// The air and the height fog the ground takes past the froxel volume, for the clouds there (clouds.wgsl
+    /// `cloud_air_beyond`): the fog's density, falloff and base and the aerosols' factor; the fog's flat top and the
+    /// metres it fades over. The renderer sets it each frame from the volumetric pass's fog, as it sets the ground's.
+    pub haze: [[f32; 4]; 2],
     // ── Authoring ────────────────────────────────────────────────────────────
     /// Off until the `.somtime` row exists. See the module header.
     ///
@@ -1011,6 +1018,7 @@ impl CloudPass {
             sun_moving: false,
             above_air: false,
             planet: [[0.0; 4]; 2],
+            haze: [[0.0, 1.0, 0.0, 1.0], [0.0; 4]],
             shadow_pipeline,
             composite_layout,
             composite_bind_groups: [None, None],
@@ -1560,6 +1568,8 @@ impl CloudPass {
                 _churn_pad0: 0.0,
                 _churn_pad1: 0.0,
                 _churn_pad2: 0.0,
+                haze_a: self.haze[0],
+                haze_b: self.haze[1],
             }),
         );
         #[allow(clippy::cast_precision_loss)]

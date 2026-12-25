@@ -531,6 +531,8 @@ mod tests {
             sun_clip: true,
             impostor_leaf_fresnel: true,
             impostor_crown_shade: 0.8,
+            cloud_haze: true,
+            heap_underside: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {

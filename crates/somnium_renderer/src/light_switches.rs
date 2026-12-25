@@ -23,6 +23,8 @@
 //! | `SOMNIUM_TERRAIN_MORPH_FIX` | 0 | 1: a morphing terrain vertex goes to the coarse vertex whose height it takes (`terrain_morph.wgsl`); without it slopes step toward each band's end. |
 //! | `SOMNIUM_FOG_TRACED_FAR` | 0 | 1: the fog's traced sun ray answers for the whole volume, not only cascade 2's 46 m (sets `SOMNIUM_FOG_TRACED` too). |
 //! | `SOMNIUM_GI_SCALE` | 2 | The GI grid step in pixels, 1 for full resolution: read in `pass/restir_gi.rs`, listed so the table is whole. |
+//! | `SOMNIUM_CLOUD_HAZE` | 0 | 1: the air past the froxel volume lies over a far cloud as it lies over the ground (`clouds.wgsl` `cloud_air_beyond`). |
+//! | `SOMNIUM_HEAP_UNDERSIDE` | 0 | 1: a heap's underside darkens by the heap's own height and only where the cloud is thick (a wisp keeps the sky's fill), and under the planet's diffused light too (`clouds.wgsl`). |
 //!
 //! The aerosol finding behind the first switch is lucid/sky-aerosol 5291071 (sunscar-photoreal and sunscar-sky, 19 Nov
 //! 2026): Hillaire's published Mie is a very clean day, an aerosol optical depth of about 0.005 at 550 nm, against 0.1
@@ -69,6 +71,11 @@ pub struct LightSwitches {
     /// crown as one soft volume instead: `exp(-density)` of the sun at its middle. 0: off, as before. See shading.wgsl
     /// `IMPOSTOR_CROWN_SHADE`.
     pub impostor_crown_shade: f32,
+    /// `SOMNIUM_CLOUD_HAZE=1` (sunscar-weather, 17 Dec 2026): a far cloud kept only the froxel volume's haze, so it
+    /// read in front of the nearer, hazier cliff at C16; see clouds.wgsl `CLOUD_HAZE`.
+    pub cloud_haze: bool,
+    /// `SOMNIUM_HEAP_UNDERSIDE=1` (sunscar-weather, 17 Dec 2026, the e85 review): see clouds.wgsl `HEAP_UNDERSIDE`.
+    pub heap_underside: bool,
 }
 
 impl Default for LightSwitches {
@@ -78,7 +85,8 @@ impl Default for LightSwitches {
             fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None,
             gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false,
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
-            impostor_leaf_fresnel: false, impostor_crown_shade: 0.0 }
+            impostor_leaf_fresnel: false, impostor_crown_shade: 0.0,
+            cloud_haze: false, heap_underside: false }
     }
 }
 
@@ -103,6 +111,8 @@ const FOG_TRACED_FAR: &str = "const FOG_TRACED_FAR: bool = false;";
 const SUN_CLIP: &str = "const SUN_CLIP: bool = false;";
 const IMPOSTOR_LEAF_FRESNEL: &str = "const IMPOSTOR_LEAF_FRESNEL: bool = false;";
 const IMPOSTOR_CROWN_SHADE: &str = "const IMPOSTOR_CROWN_SHADE: f32 = 0.0;";
+const CLOUD_HAZE: &str = "const CLOUD_HAZE: bool = false;";
+const HEAP_UNDERSIDE: &str = "const HEAP_UNDERSIDE: bool = false;";
 
 impl LightSwitches {
     fn from_env() -> Self {
@@ -159,6 +169,8 @@ impl LightSwitches {
             fog_traced_far: on("SOMNIUM_FOG_TRACED_FAR"),
             impostor_leaf_fresnel: on("SOMNIUM_IMPOSTOR_LEAF_FRESNEL"),
             impostor_crown_shade: float("SOMNIUM_IMPOSTOR_CROWN_SHADE", d.impostor_crown_shade, |v| (0.0..=4.0).contains(&v)),
+            cloud_haze: on("SOMNIUM_CLOUD_HAZE"),
+            heap_underside: on("SOMNIUM_HEAP_UNDERSIDE"),
         }
     }
 
@@ -169,14 +181,14 @@ impl LightSwitches {
             || self.gi_sky_traced || self.gi_contact || self.night_traced
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
-            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade
+            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.cloud_haze || self.heap_underside
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} cloud_haze {} heap_underside {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -198,7 +210,9 @@ impl LightSwitches {
             self.fog_traced_far,
             self.sun_clip,
             self.impostor_leaf_fresnel,
-            self.impostor_crown_shade
+            self.impostor_crown_shade,
+            self.cloud_haze,
+            self.heap_underside
         )
     }
 
@@ -232,6 +246,8 @@ impl LightSwitches {
             (self.fog_traced_far, FOG_TRACED_FAR),
             (self.sun_clip, SUN_CLIP),
             (self.impostor_leaf_fresnel, IMPOSTOR_LEAF_FRESNEL),
+            (self.cloud_haze, CLOUD_HAZE),
+            (self.heap_underside, HEAP_UNDERSIDE),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
@@ -281,6 +297,7 @@ mod tests {
     const GI_ACCUMULATE: &str = include_str!("shaders/gi_accumulate.wgsl");
     const TERRAIN_MORPH: &str = include_str!("shaders/terrain_morph.wgsl");
     const POSTPROCESS: &str = include_str!("shaders/postprocess.wgsl");
+    const CLOUDS: &str = include_str!("shaders/clouds.wgsl");
 
     #[test]
     fn each_replaced_line_is_in_its_shader() {
@@ -303,6 +320,8 @@ mod tests {
         assert_eq!(POSTPROCESS.matches(SUN_CLIP).count(), 1);
         assert_eq!(SHADING.matches(IMPOSTOR_LEAF_FRESNEL).count(), 1);
         assert_eq!(SHADING.matches(IMPOSTOR_CROWN_SHADE).count(), 1);
+        assert_eq!(CLOUDS.matches(CLOUD_HAZE).count(), 1);
+        assert_eq!(CLOUDS.matches(HEAP_UNDERSIDE).count(), 1);
     }
 
     #[test]
@@ -335,9 +354,13 @@ mod tests {
             gi_plane_test: true,
             terrain_morph_fix: true,
             fog_traced_far: true,
+            cloud_haze: true,
+            heap_underside: true,
             ..Default::default()
         };
         assert!(lit.changes_shaders());
+        let clouds = lit.tune("clouds.wgsl", CLOUDS);
+        assert!(clouds.contains("const CLOUD_HAZE: bool = true;") && clouds.contains("const HEAP_UNDERSIDE: bool = true;"));
         let gi = lit.tune("restir_gi.wgsl", RESTIR_GI);
         assert!(gi.contains("const GI_SKY_TRACED: bool = true;") && gi.contains("const GI_SKY_WEIGHT_CAP: f32 = 2.0;"));
         assert!(gi.contains("const GI_PLANE_TEST: bool = true;"));
