@@ -23,6 +23,20 @@ const OWN_LIGHT: f32 = 1.2;
 /// Two flames this near are one (the same flame in two levels of detail), metres.
 const SAME_SPOT: f32 = 0.05;
 
+/// `SOMNIUM_SMOKE_BY_FIRE=1` (lane city, 25 Dec 2026): an open fire's smoke is as big as the fire. Without it a torch
+/// smokes like a bonfire, a black beam 30 m long across the sky.
+fn smoke_by_fire() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOMNIUM_SMOKE_BY_FIRE").as_deref() == Ok("1"))
+}
+
+/// A fire's smoke by its radius in metres: (its share of a bonfire's, width at birth, width at the end, life in seconds).
+/// A fire 0.3 m in radius or wider smokes as every fire did before.
+fn smoke_size(radius: f32) -> (f32, f32, f32, f32) {
+    let share = (radius / 0.3).clamp(0.0, 1.0);
+    (share, (radius * 2.0).max(0.08 + 0.17 * share), (radius * 6.0).clamp(0.35, 1.8), 2.5 + 4.5 * share)
+}
+
 /// `SOMNIUM_FLAME_GLARE=1`: a lamp's or a candle's glow is the eye's tight glare round the flame, twice the flame's
 /// height across and gone within that, not a ball of lit air. Unset, the glow is the 0.1-0.34 m discs of 27 Nov, which
 /// at 8 m are a flat 60 px disc round a 3 px flame (the Rocca hall at night, 4 Dec: "here, in real life, lights dont
@@ -337,21 +351,22 @@ fn burn(
         emitters.push(sparks);
         embers = Some(sparks);
         // A column of grey-brown smoke, lit by the sun and the sky: it rises, widens, thins and leans with the wind.
+        let (share, born, wide, life) = if smoke_by_fire() { smoke_size(radius) } else { (1.0, (radius * 2.0).max(0.25), 1.8, 7.0) };
         let smoke = ParticleEmitter {
             lit: true,
             max_particles: 40,
             spawn_rate: 5.0,
-            lifetime: 7.0,
+            lifetime: life,
             initial_speed: 0.45,
             spread_angle: 0.15,
             gravity: -0.03,
-            size_start: (radius * 2.0).max(0.25),
-            size_end: 1.8,
+            size_start: born,
+            size_end: wide,
             rotation_spread: 3.1,
             color_over_life: ramp(&[
                 (0.0, [0.03, 0.028, 0.025, 0.0]),
-                (0.1, [0.035, 0.031, 0.028, 0.55]),
-                (0.45, [0.1, 0.095, 0.085, 0.35]),
+                (0.1, [0.035, 0.031, 0.028, 0.55 * share]),
+                (0.45, [0.1, 0.095, 0.085, 0.35 * share]),
                 (1.0, [0.16, 0.15, 0.14, 0.0]),
             ]),
             spawn_accum: seed,
@@ -498,5 +513,15 @@ mod tests {
         // A place whose name only holds the word inside another is not an interior.
         let shop = world.spawn((Name::new("interior_paint_shop"),));
         assert!(!roofed(&world, shop));
+    }
+}
+
+#[cfg(test)]
+mod smoke_tests {
+    #[test]
+    fn a_bonfire_smokes_as_before_and_a_torch_far_less() {
+        assert_eq!(super::smoke_size(0.3), (1.0, 0.6, 1.8, 7.0));
+        let (share, born, wide, life) = super::smoke_size(0.05);
+        assert!(share < 0.2 && born < 0.15 && wide <= 0.35 && life < 3.5);
     }
 }
