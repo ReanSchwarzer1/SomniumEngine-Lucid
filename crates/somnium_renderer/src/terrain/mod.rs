@@ -1736,6 +1736,18 @@ impl TerrainData {
         h * self.desc.height_scale
     }
 
+    /// The height of the ground as it is drawn up close, on the mesh's own two triangles a cell: what a thing standing
+    /// on the picture wants. [`Self::world_height_at`] is up to tens of centimetres off it in the middle of a cell.
+    pub fn drawn_height_at(&self, local_x: f32, local_z: f32) -> f32 {
+        let fx =
+            (local_x / self.desc.cell_size).clamp(0.0, (self.desc.total_vertices_x() - 1) as f32);
+        let fz =
+            (local_z / self.desc.cell_size).clamp(0.0, (self.desc.total_vertices_z() - 1) as f32);
+        let (x0, z0) = (fx.floor() as u32, fz.floor() as u32);
+        let corners = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, z)| self.height_at(x0 + x, z0 + z));
+        drawn_cell_height(corners, (x0 + z0) % 2 == 0, fx.fract(), fz.fract()) * self.desc.height_scale
+    }
+
     /// Ground query for the foliage brush (Phase 17F).
     /// `layer` is the splat layer the caller's brush cares about; its weight
     /// comes back so the brush can refuse ground made of something else
@@ -2772,9 +2784,35 @@ mod hole_collider_tests {
     }
 }
 
+/// The height in a terrain cell at `(tx, tz)`, each `0..=1`, on the triangles `terrain/mesh.rs` draws (as `grass_gen.wgsl`
+/// has it): the fan of each 2x2 block runs an `even` cell's diagonal from its first corner to its last. The corners are
+/// (0,0), (1,0), (0,1), (1,1).
+fn drawn_cell_height([h00, h10, h01, h11]: [f32; 4], even: bool, tx: f32, tz: f32) -> f32 {
+    if even {
+        if tx >= tz { h00 + tx * (h10 - h00) + tz * (h11 - h10) } else { h00 + tx * (h11 - h01) + tz * (h01 - h00) }
+    } else if tx + tz <= 1.0 {
+        h00 + tx * (h10 - h00) + tz * (h01 - h00)
+    } else {
+        h11 - (1.0 - tx) * (h11 - h01) - (1.0 - tz) * (h11 - h10)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cells_drawn_height_is_its_triangles_never_the_bilinear() {
+        // One corner up: the bilinear height at (0.25, 0.75) is 0.1875, on no triangle.
+        assert_eq!(drawn_cell_height([0.0, 0.0, 0.0, 1.0], true, 0.25, 0.75), 0.25);
+        assert_eq!(drawn_cell_height([0.0, 0.0, 0.0, 1.0], false, 0.25, 0.75), 0.0);
+        for even in [true, false] {
+            let h = [3.0, 5.0, 7.0, 11.0];
+            for (k, (x, z)) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
+                assert_eq!(drawn_cell_height(h, even, x, z), h[k]);
+            }
+        }
+    }
 
     /// Off is the default and the answer to anything that is not a number: the old path must be what a launch
     /// without the switch draws.

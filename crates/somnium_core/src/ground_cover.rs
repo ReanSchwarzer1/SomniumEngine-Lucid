@@ -69,6 +69,10 @@ pub(crate) trait Ground {
     fn cell_size(&self) -> f32;
     /// Height at a terrain-local point, metres.
     fn world_height_at(&self, x: f32, z: f32) -> f32;
+    /// The height a plant stands at: `SOMNIUM_COVER_ON_MESH=1` takes the drawn ground's on a terrain.
+    fn standing_height(&self, x: f32, z: f32) -> f32 {
+        self.world_height_at(x, z)
+    }
     /// `layer`'s splat weight at a terrain-local point, `0..=1`.
     fn layer_weight(&self, x: f32, z: f32, layer: u8) -> f32;
     /// The water's depth over the ground at a terrain-local point, metres; 0 where it is dry. A tile reads its water
@@ -113,6 +117,13 @@ impl Ground for TerrainData {
 
     fn world_height_at(&self, x: f32, z: f32) -> f32 {
         TerrainData::world_height_at(self, x, z)
+    }
+
+    fn standing_height(&self, x: f32, z: f32) -> f32 {
+        // left-wild, 26 Dec 2026: on Sunscar's tiles 3 % of the cells hold a plant more than 20 cm off the ground.
+        static ON_MESH: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("SOMNIUM_COVER_ON_MESH").as_deref() == Ok("1"));
+        if *ON_MESH { self.drawn_height_at(x, z) } else { TerrainData::world_height_at(self, x, z) }
     }
 
     fn layer_weight(&self, x: f32, z: f32, layer: u8) -> f32 {
@@ -558,7 +569,7 @@ fn generate(
         let t = patch.map_or(unit(mix(h ^ 2)), |n| 0.4 * unit(mix(h ^ 2)) + 0.6 * n);
         let instance = PaintedFoliage {
             kind,
-            position: Vec3::new(x, terrain.world_height_at(x, z), z),
+            position: Vec3::new(x, terrain.standing_height(x, z), z),
             yaw: unit(mix(h ^ 3)) * std::f32::consts::TAU,
             tilt: b.max_tilt_deg.to_radians() * unit(mix(h ^ 4)),
             scale: b.scale_min + (b.scale_max - b.scale_min) * t,
