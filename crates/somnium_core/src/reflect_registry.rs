@@ -655,7 +655,8 @@ pub fn component_registry() -> TypeRegistry {
     registry.register(component_schema! {
         crate::level_portal::LevelPortalComponent as "somnium.LevelPortal", display "Level Portal", version 1,
         fields {
-            level { group: "Level Portal", doc: "The level this box leads to: a project-relative id. Entering it is logged; nothing is loaded yet." },
+            level { group: "Level Portal", doc: "The level this box leads to: a project-relative id. Empty: back out. Entering it is logged; the game loads it." },
+            entry { group: "Level Portal", doc: "Where in the level to arrive, by name. Empty: its own entrance." },
             half_extents { min: 0.05, step: 0.1, precision: 2, group: "Level Portal", unit: "m",
                 doc: "The box's half size in the entity's own axes (its scale applies)." },
         }

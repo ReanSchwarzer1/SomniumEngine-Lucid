@@ -1,6 +1,6 @@
 //! A level portal (Sunscar, 19 Nov 2026; the game's `design/engine/TERRAIN_HOLES_AND_PORTALS.md`): a box that names a
 //! level. While the game plays, the eye entering the box is logged once per entry, and again only after it has left.
-//! It loads nothing yet: caves place one in each mouth's throat, and a level loader will read them later.
+//! The engine loads nothing: a game runs its own [`Portals`] and moves its player (Sunscar's `src/portal.rs`).
 
 use std::collections::HashSet;
 
@@ -11,13 +11,15 @@ use somnium_ecs::{Entity, World};
 pub struct LevelPortalComponent {
     /// The level's id, a project-relative name (no file has to exist yet).
     pub level: String,
+    /// Where in the level to arrive, by name; empty is its own entrance.
+    pub entry: String,
     /// The box's half size, metres, in the entity's own axes.
     pub half_extents: [f32; 3],
 }
 
 impl Default for LevelPortalComponent {
     fn default() -> Self {
-        Self { level: String::new(), half_extents: [1.0, 1.5, 0.5] }
+        Self { level: String::new(), entry: String::new(), half_extents: [1.0, 1.5, 0.5] }
     }
 }
 
@@ -75,7 +77,7 @@ mod tests {
         let portal = world.spawn((
             crate::Name::new("rose_adit_mouth_portal"),
             crate::WorldTransform(model),
-            LevelPortalComponent { level: "caves/rose_adit_01".into(), half_extents: [1.0, 1.5, 0.5] },
+            LevelPortalComponent { level: "caves/rose_adit_01".into(), entry: String::new(), half_extents: [1.0, 1.5, 0.5] },
         ));
         let mut portals = Portals::default();
         // Turned a quarter and scaled 2: its local z (half 0.5, so 1 m) lies along world x.
