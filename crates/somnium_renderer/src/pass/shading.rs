@@ -2083,6 +2083,7 @@ mod tests {
         let field = (colour.clone(), both.clone());
         crate::pass::water::WaterPass::new(&device, &shaders, F::Rgba16Float, 4, 4, &volume, &linear, &both, field.clone());
         crate::pass::water_reflection::WaterReflectionPass::new(&device, &shaders, &pool.layout, traced, 4, 4, field);
+        crate::pass::clouds::CloudPass::build_over_water(&device, &shaders);
     }
 
     /// `set_fog_top` writes the second vec4 of `VolumetricRange` (bytes 16..32), whose z the shader reads as the

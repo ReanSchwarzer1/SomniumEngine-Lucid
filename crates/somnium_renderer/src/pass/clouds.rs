@@ -380,6 +380,8 @@ pub struct CloudPass {
     /// One per history, so the composite reads the one this frame wrote.
     composite_bind_groups: [Option<wgpu::BindGroup>; 2],
     composite_pipeline: wgpu::RenderPipeline,
+    /// The clouds over the water (`over_water_pipeline`), only when asked for.
+    over_water: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
 
     // ── History (22 Oct 2026; module header) ─────────────────────────────────
     /// Resolved clouds at the march's size, two of them: one written this
@@ -454,12 +456,6 @@ impl CloudPass {
         let march_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("clouds.wgsl"),
             source: wgpu::ShaderSource::Wgsl(march_source.into()),
-        });
-        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("clouds_composite.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(
-                shaders.source_or_panic("clouds_composite.wgsl").into(),
-            ),
         });
 
         // ── Textures ─────────────────────────────────────────────────────────
@@ -864,103 +860,10 @@ impl CloudPass {
         let history_views = [Self::make_scatter(device, march_size), Self::make_scatter(device, march_size)];
 
         // ── Composite ────────────────────────────────────────────────────────
-        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Cloud Composite BGL"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // The storm's bodies: ground they stand in front of takes them (`storm_entry`).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Cloud Composite PL"),
-            bind_group_layouts: &[Some(&composite_layout)],
-            immediate_size: 0,
-        });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Cloud Composite"),
-            layout: Some(&composite_pl),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: super::postprocess::HDR_FORMAT,
-                    // `dst = scatter + dst * transmittance`, which is the whole
-                    // composite. Premultiplied inscatter in RGB and
-                    // transmittance in A is what makes it a fixed-function
-                    // blend with no destination read.
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::SrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::COLOR,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let composite_layout = Self::composite_layout(device);
+        let composite_pipeline = Self::composite_pipeline(device, shaders, &[Some(&composite_layout)], "fs_main");
+        let over_water = (std::env::var("SOMNIUM_WATER_CLOUD_OVER").as_deref() == Ok("1"))
+            .then(|| Self::over_water_pipeline(device, shaders, &composite_layout));
 
         Self {
             // §3: "Turning clouds, weather or decals on by default before the
@@ -1023,6 +926,7 @@ impl CloudPass {
             composite_layout,
             composite_bind_groups: [None, None],
             composite_pipeline,
+            over_water,
             history_views,
             resolve_layout,
             resolve_bind_groups: [None, None],
@@ -1695,12 +1599,186 @@ impl CloudPass {
         (self.enabled && self.env_generation > 0).then_some(self.env_generation)
     }
 
+    fn composite_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Cloud Composite BGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // The storm's bodies: ground they stand in front of takes them (`storm_entry`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        })
+    }
+
+    fn composite_pipeline(
+        device: &wgpu::Device,
+        shaders: &crate::shaders::Shaders,
+        layouts: &[Option<&wgpu::BindGroupLayout>],
+        entry: &str,
+    ) -> wgpu::RenderPipeline {
+        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("clouds_composite.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                shaders.source_or_panic("clouds_composite.wgsl").into(),
+            ),
+        });
+        let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Cloud Composite PL"),
+            bind_group_layouts: layouts,
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Cloud Composite"),
+            layout: Some(&composite_pl),
+            vertex: wgpu::VertexState {
+                module: &composite_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &composite_shader,
+                entry_point: Some(entry),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: super::postprocess::HDR_FORMAT,
+                    // `dst = scatter + dst * transmittance`, which is the whole
+                    // composite. Premultiplied inscatter in RGB and
+                    // transmittance in A is what makes it a fixed-function
+                    // blend with no destination read.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::SrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::COLOR,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    /// `SOMNIUM_WATER_CLOUD_OVER=1` (lane engine, 25 Dec 2026): the clouds laid over the water's pixels too, by the
+    /// water's own distance (clouds_composite.wgsl `fs_over_water`), and the layout its surface target binds at group 1.
+    fn over_water_pipeline(
+        device: &wgpu::Device,
+        shaders: &crate::shaders::Shaders,
+        composite_layout: &wgpu::BindGroupLayout,
+    ) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+        let water = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Cloud Over Water BGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pipeline = Self::composite_pipeline(device, shaders, &[Some(composite_layout), Some(&water)], "fs_over_water");
+        (water, pipeline)
+    }
+
+    /// Builds the over-water pipeline on a device, for the test that asks for one as the game does.
+    #[cfg(test)]
+    pub(crate) fn build_over_water(device: &wgpu::Device, shaders: &crate::shaders::Shaders) {
+        Self::over_water_pipeline(device, shaders, &Self::composite_layout(device));
+    }
+
     /// Composite the marched buffer over the HDR target.
     ///
     /// Separate from `record` because it must run inside a render pass and
     /// after the shading pass has drawn the sky, while the march wants to be a
     /// compute dispatch that can overlap with whatever precedes it.
     pub fn composite(&self, encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::TextureView) {
+        self.lay(encoder, hdr, &self.composite_pipeline, None);
+    }
+
+    /// The same clouds over the water, once it is drawn: `surface` is what its first pass left. Nothing unless
+    /// `SOMNIUM_WATER_CLOUD_OVER=1`.
+    pub fn composite_over_water(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr: &wgpu::TextureView,
+        surface: &wgpu::TextureView,
+    ) {
+        let Some((layout, pipeline)) = &self.over_water else {
+            return;
+        };
+        let water = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Cloud Over Water BG"),
+            layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(surface) }],
+        });
+        self.lay(encoder, hdr, pipeline, Some(&water));
+    }
+
+    fn lay(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr: &wgpu::TextureView,
+        pipeline: &wgpu::RenderPipeline,
+        water: Option<&wgpu::BindGroup>,
+    ) {
         if !self.enabled {
             return;
         }
@@ -1728,8 +1806,11 @@ impl CloudPass {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
+        if let Some(water) = water {
+            pass.set_bind_group(1, water, &[]);
+        }
         pass.draw(0..3, 0..1);
     }
 }

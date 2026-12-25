@@ -219,46 +219,14 @@ fn sky_cloud(uv: vec2<f32>, depth_dims: vec2<u32>) -> vec4<f32> {
     return colour / max(weight_sum, 1e-6);
 }
 
-@fragment
-fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-    let depth_dims = textureDimensions(comp_depth);
-    let here = textureLoad(comp_depth, vec2<i32>(in.uv * vec2<f32>(depth_dims)), 0);
-    // Sky: the cloud is behind nothing, so a bilinear read of the texels that were marched (`sky_cloud`).
-    if here <= 0.0 || here >= 1.0 {
-        let cloud = sky_cloud(in.uv, depth_dims);
-        if comp.eye_intensity <= 0.0 {
-            return cloud;
-        }
-        let sky_ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
-        // Reversed-Z (Sunscar, 6 Nov 2026): depth 1 is the near plane and 0 infinity, where a perspective's point
-        // has w = 0 and its xyz is the ray's direction (undivided, an orthographic view's far plane less its near).
-        let near_p = comp.inv_view_proj * vec4<f32>(sky_ndc, 1.0, 1.0);
-        let far_p = comp.inv_view_proj * vec4<f32>(sky_ndc, 0.0, 1.0);
-        let dir = normalize(far_p.xyz - near_p.xyz / near_p.w * far_p.w);
-        let eye = sky_eye(dir, normalize(comp.eye_direction), comp.eye_tan_half_width, comp.eye_color,
-                          comp.eye_intensity, comp.eye_shape, comp.eye_time);
-        // Through the deck: the cloud is darkened where the eye covers the sky
-        // behind it, and a share of the eye's light comes through.
-        return vec4<f32>(cloud.rgb * (1.0 - eye.a * comp.eye_through) + eye.rgb * comp.eye_through * (1.0 - cloud.a),
-                         cloud.a);
-    }
+/// The cloud in front of geometry at depth `here`: the four low-resolution texels round the pixel, each weighed by how
+/// well its depth agrees.
+fn ground_cloud(uv: vec2<f32>, here: f32, depth_dims: vec2<u32>) -> vec4<f32> {
     if comp.depth_sigma <= 0.0 {
-        return textureSampleLevel(cloud_tex, cloud_samp, in.uv, 0.0);
+        return textureSampleLevel(cloud_tex, cloud_samp, uv, 0.0);
     }
-    // Geometry nearer than the layer (a leaf, a roof, a ridge below the
-    // clouds) has no cloud in front of it.
-    let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
-    let wp = comp.inv_view_proj * vec4<f32>(ndc, here, 1.0);
-    // Camera-relative (`inv_view_proj` is, since 5 Nov 2026): already the offset from the eye.
-    let to = wp.xyz / wp.w;
-    let distance = length(to);
-    let toward = to / max(distance, 1e-6);
-    if distance <= min(layer_entry(comp.camera_pos, toward), storm_entry(comp.camera_pos, toward)) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    }
-
     // The four low-resolution texels this pixel sits between.
-    let low = in.uv * comp.low_size - 0.5;
+    let low = uv * comp.low_size - 0.5;
     let base = floor(low);
     let f = low - base;
 
@@ -285,4 +253,88 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         }
     }
     return colour / max(weight_sum, 1e-5);
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    let depth_dims = textureDimensions(comp_depth);
+    let here = textureLoad(comp_depth, vec2<i32>(in.uv * vec2<f32>(depth_dims)), 0);
+    // Sky: the cloud is behind nothing, so a bilinear read of the texels that were marched (`sky_cloud`).
+    if here <= 0.0 || here >= 1.0 {
+        let cloud = sky_cloud(in.uv, depth_dims);
+        if comp.eye_intensity <= 0.0 {
+            return cloud;
+        }
+        let sky_ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+        // Reversed-Z (Sunscar, 6 Nov 2026): depth 1 is the near plane and 0 infinity, where a perspective's point
+        // has w = 0 and its xyz is the ray's direction (undivided, an orthographic view's far plane less its near).
+        let near_p = comp.inv_view_proj * vec4<f32>(sky_ndc, 1.0, 1.0);
+        let far_p = comp.inv_view_proj * vec4<f32>(sky_ndc, 0.0, 1.0);
+        let dir = normalize(far_p.xyz - near_p.xyz / near_p.w * far_p.w);
+        let eye = sky_eye(dir, normalize(comp.eye_direction), comp.eye_tan_half_width, comp.eye_color,
+                          comp.eye_intensity, comp.eye_shape, comp.eye_time);
+        // Through the deck: the cloud is darkened where the eye covers the sky
+        // behind it, and a share of the eye's light comes through.
+        return vec4<f32>(cloud.rgb * (1.0 - eye.a * comp.eye_through) + eye.rgb * comp.eye_through * (1.0 - cloud.a),
+                         cloud.a);
+    }
+    // Geometry nearer than the layer (a leaf, a roof, a ridge below the
+    // clouds) has no cloud in front of it.
+    let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    let wp = comp.inv_view_proj * vec4<f32>(ndc, here, 1.0);
+    // Camera-relative (`inv_view_proj` is, since 5 Nov 2026): already the offset from the eye.
+    let to = wp.xyz / wp.w;
+    let distance = length(to);
+    let toward = to / max(distance, 1e-6);
+    if distance <= min(layer_entry(comp.camera_pos, toward), storm_entry(comp.camera_pos, toward)) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return ground_cloud(in.uv, here, depth_dims);
+}
+
+// ── Over the water (`SOMNIUM_WATER_CLOUD_OVER=1`, lane engine, 25 Dec 2026) ──────────────────────────────────────────
+//
+// The water is drawn after the composite and covers the cloud that stands before it: with the eye inside a deck, or a
+// dust wall in front of a lake, the water lay clear in the cloud. This lays the same cloud over the water's pixels.
+
+/// The water's first pass (water.wgsl `fs_prepass`): z its view depth in metres, w its coverage.
+@group(1) @binding(0) var water_surface: texture_2d<f32>;
+
+/// The camera-relative direction through a point of the screen.
+fn ray_through(uv: vec2<f32>) -> vec3<f32> {
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let near_p = comp.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
+    let far_p = comp.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
+    return normalize(far_p.xyz - near_p.xyz / near_p.w * far_p.w);
+}
+
+@fragment
+fn fs_over_water(in: VOut) -> @location(0) vec4<f32> {
+    let water = textureLoad(water_surface, vec2<i32>(in.clip.xy), 0);
+    if water.a < 0.01 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let toward = ray_through(in.uv);
+    let distance = water.z / max(dot(toward, ray_through(vec2<f32>(0.5))), 1e-3);
+    let enter = min(layer_entry(comp.camera_pos, toward), storm_entry(comp.camera_pos, toward));
+    if distance <= enter {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let depth_dims = textureDimensions(comp_depth);
+    let bed = textureLoad(comp_depth, vec2<i32>(in.clip.xy), 0);
+    var cloud: vec4<f32>;
+    if bed <= 0.0 || bed >= 1.0 {
+        cloud = sky_cloud(in.uv, depth_dims);
+    } else {
+        cloud = ground_cloud(in.uv, bed, depth_dims);
+        // The march ran on to the bed under the water, far past it at a flat angle. The water takes the part before
+        // it, as through one even cloud.
+        let ndc = vec2<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+        let wp = comp.inv_view_proj * vec4<f32>(ndc, bed, 1.0);
+        let part = clamp((distance - enter) / max(length(wp.xyz / wp.w) - enter, 1e-3), 0.0, 1.0);
+        let through = pow(clamp(cloud.a, 1e-5, 1.0), part);
+        cloud = vec4<f32>(cloud.rgb * (1.0 - through) / max(1.0 - cloud.a, 1e-5), through);
+    }
+    // Thin water at its rim lets the ground through, and that has its cloud already.
+    return vec4<f32>(cloud.rgb * water.a, mix(1.0, cloud.a, water.a));
 }

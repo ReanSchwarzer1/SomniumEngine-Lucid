@@ -8042,6 +8042,12 @@ impl SomniumRenderer {
                 &self.water_bodies,
                 &self.water_queue,
             );
+            self.cloud_pass.composite_over_water(
+                &ctx.device,
+                &mut encoder,
+                &self.postprocess_pass.hdr_view,
+                self.water_pass.surface_view(),
+            );
             self.profiler.end(&mut encoder);
         }
 
