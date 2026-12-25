@@ -198,7 +198,7 @@ fn skin_visibility(p: vec3<f32>, emitter: vec3<f32>, reach: f32) -> f32 {
 @group(1) @binding(10) var volumetric_sampler: sampler;
 // a: x metres the volume spans (0 when volumetrics are switched off), y the height fog's density, z its falloff, w
 // its base. b: x the fog's flat top (at or under the base: none), y the metres it fades over, z the aerosols' factor
-// (`atmosphere_aerosol`, set from it at the top of `fs_main`).
+// (`atmosphere_aerosol`, set from it at the top of `fs_main`), w how much of the fog is a dust storm's (0: none).
 struct VolumetricRange {
     a: vec4<f32>,
     b: vec4<f32>,
@@ -4451,6 +4451,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let inscatter = exp(sample.rgb) * fade;
         let transmittance = mix(1.0, sample.a, fade);
 
+        let dust = volumetric_range.b.w;
+        var dust_light = vec3<f32>(0.0);
+        if dust > 0.0 {
+            // A dust storm lies on near things too: what the wind lifts off the ground stands thickest round the eye, and
+            // the volume's even air left a rock at eight metres clear while the town behind it drowned.
+            let last = textureSampleLevel(volumetrics, volumetric_sampler, vec3<f32>(screen_uv, 1.0 - 0.5 / slices), 0.0);
+            dust_light = exp(last.rgb) / max(1.0 - last.a, 0.05);
+            result = mix(dust_light, result, exp(-0.34 * dust * (1.0 - exp(-dist / 6.0))));
+        }
         result = result * transmittance + inscatter;
         fog_transmittance = transmittance;
 
@@ -4479,6 +4488,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 // light over what it hid), by the fog's share of the depth; the air's share still goes to the sky.
                 let source = exp(sample.rgb) / max(1.0 - sample.a, 0.05);
                 sky = mix(sky, source, saturate(fog_depth / max(dot(depth, vec3<f32>(1.0 / 3.0)), 1e-6)));
+                // In a dust storm the air's share is lit by the dust as well. The sky captured over the storm is so
+                // much brighter that its one part in a hundred drew every far hill as a pale shape in the dust.
+                sky = mix(sky, dust_light, dust * (1.0 - exp(-fog_depth)));
             }
             result = result * air_t + sky * (vec3<f32>(1.0) - air_t);
             fog_transmittance *= dot(air_t, vec3<f32>(0.2126, 0.7152, 0.0722));

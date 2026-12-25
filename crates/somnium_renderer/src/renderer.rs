@@ -7332,6 +7332,7 @@ impl SomniumRenderer {
             self.volumetric_pass.fog.top_height,
             self.volumetric_pass.fog.top_softness,
             self.aerosol_held,
+            self.volumetric_pass.fog_drift[3].clamp(0.0, 1.0),
         );
 
         // ── 6.9 Volumetric clouds (Phase CONTROL-M) ──────────────────────────
