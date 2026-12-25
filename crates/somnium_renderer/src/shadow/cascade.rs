@@ -50,6 +50,16 @@ fn fitted_far(widening: f32) -> Option<f32> {
     }
 }
 
+/// `SOMNIUM_CASCADE_STEADY=1` (lane engine, 25 Dec 2026): each slice ends at its own split whatever the camera's near
+/// ([`near_half`]; the game's 0.035 m ended the last one at 140 m instead of 400), and each map is centred on a lattice
+/// of its texels fixed in the world ([`snap_to_texels`]), so shadow edges neither end early nor crawl. Off, both are as
+/// they were in e101.
+fn steady_cascades() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_CASCADE_STEADY").as_deref() == Ok("1"));
+    *ON
+}
+
 /// One point of the camera's frustum, from its NDC position, in world space and f64.
 fn unproject(inv_view_proj: glam::DMat4, x: f64, y: f64, z: f64) -> glam::DVec3 {
     let v = inv_view_proj * glam::DVec4::new(x, y, z, 1.0);
@@ -135,22 +145,29 @@ impl Default for CascadeData {
 /// * `light_dir` — World-space direction *toward* the light, normalized.
 /// * `inv_view_proj` — Inverse of the camera's (proj × view) matrix.
 pub fn compute_cascades(light_dir: Vec3, inv_view_proj: glam::DMat4) -> [CascadeData; NUM_CASCADES] {
+    cascades_for(light_dir, inv_view_proj, steady_cascades())
+}
+
+fn cascades_for(light_dir: Vec3, inv_view_proj: glam::DMat4, steady: bool) -> [CascadeData; NUM_CASCADES] {
     let (near, half) = near_half(inv_view_proj);
-    let far = fitted_far((half / near) as f32);
-    let splits = splits_for(far);
-    // The old fit (an orthographic view, or `SOMNIUM_SHADOW_FAR=0`): fractions of the full frustum from CAMERA_NEAR to
-    // SHADOW_DISTANCE, lerped between its near and far corners (NDC z ∈ [0, 1] for wgpu), exactly as before.
+    // The old fit (not `steady`, an orthographic view, or `SOMNIUM_SHADOW_FAR=0`): fractions of the full frustum from
+    // CAMERA_NEAR to `span`, lerped between its near and far corners (NDC z ∈ [0, 1] for wgpu), exactly as before.
     let full_corners = frustum_corners_world(inv_view_proj);
+    // The camera's far depth: a frustum's far quad is wider than its near quad by far / near.
+    let widening = full_corners[4].distance(full_corners[5]) / full_corners[0].distance(full_corners[1]).max(1e-12);
+    let far = fitted_far(if steady { (half / near) as f32 } else { widening });
+    let splits = splits_for(far);
+    let span = if far.is_some() { CAMERA_NEAR * widening } else { SHADOW_DISTANCE };
+    let steady_fit = steady && far.is_some();
     let quad = |depth: f32| -> [Vec3; 4] {
-        match far {
-            Some(_) => slice_quad(inv_view_proj, near, half, depth),
-            None => {
-                let t = (depth - CAMERA_NEAR) / (SHADOW_DISTANCE - CAMERA_NEAR);
-                std::array::from_fn(|k| full_corners[k].lerp(full_corners[k + 4], t))
-            }
+        if steady_fit {
+            slice_quad(inv_view_proj, near, half, depth)
+        } else {
+            let t = (depth - CAMERA_NEAR) / (span - CAMERA_NEAR);
+            std::array::from_fn(|k| full_corners[k].lerp(full_corners[k + 4], t))
         }
     };
-    let lo = if far.is_some() { near as f32 } else { CAMERA_NEAR };
+    let lo = if steady_fit { near as f32 } else { CAMERA_NEAR };
 
     let up = if light_dir.dot(Vec3::Y).abs() > 0.99 {
         Vec3::Z
@@ -167,7 +184,7 @@ pub fn compute_cascades(light_dir: Vec3, inv_view_proj: glam::DMat4) -> [Cascade
         let corners = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
 
         let (view_proj, world_center, texel_size) =
-            cascade_vp(light_dir, up, &corners, super::CASCADE_SIZE as f32);
+            cascade_vp(light_dir, up, &corners, super::CASCADE_SIZE as f32, steady);
         cascades[i].view_proj = view_proj;
         cascades[i].split_depth = far_depth;
         cascades[i].world_center = world_center;
@@ -215,7 +232,13 @@ fn frustum_corners_world(inv_view_proj: glam::DMat4) -> [Vec3; 8] {
 /// and snaps the sphere center to the texel grid to eliminate shadow shimmer.
 ///
 /// `all_corners`: the sub-frustum's near quad, then its far quad.
-fn cascade_vp(light_dir: Vec3, up: Vec3, all_corners: &[Vec3; 8], cascade_resolution: f32) -> (Mat4, Vec3, f32) {
+fn cascade_vp(
+    light_dir: Vec3,
+    up: Vec3,
+    all_corners: &[Vec3; 8],
+    cascade_resolution: f32,
+    steady: bool,
+) -> (Mat4, Vec3, f32) {
     // Bounding sphere center and radius.
     let center = all_corners.iter().copied().fold(Vec3::ZERO, |a, c| a + c) / 8.0;
     let radius = all_corners
@@ -235,6 +258,20 @@ fn cascade_vp(light_dir: Vec3, up: Vec3, all_corners: &[Vec3; 8], cascade_resolu
     // slab explicitly so low-sun terrain casters remain inside it.
     let back = radius * 2.0 + CASTER_DEPTH_EXTENSION;
 
+    let far = back + radius * 2.0 + CASTER_DEPTH_EXTENSION;
+
+    if !steady {
+        // As in e101: the centre rounded in the light view built around the centre itself.
+        let light_view = Mat4::look_at_rh(center + light_dir * back, center, up);
+        let texel_size = 2.0 * radius / cascade_resolution;
+        let center_ls = light_view.transform_point3(center);
+        let offset_x = (center_ls.x / texel_size).floor() * texel_size - center_ls.x;
+        let offset_y = (center_ls.y / texel_size).floor() * texel_size - center_ls.y;
+        let light_proj =
+            ortho_rh_zo(-radius + offset_x, radius + offset_x, -radius + offset_y, radius + offset_y, 0.0, far);
+        return (light_proj * light_view, center, texel_size);
+    }
+
     // Texel snapping: the light view is centred on a lattice point of whole texels fixed in the world, in its own axes,
     // so as the camera moves or turns the map's texels stay put on the ground and shadow edges do not crawl. It used to
     // round the centre in the light view built around the centre itself, where it always sits at (0, 0) give or take
@@ -246,7 +283,6 @@ fn cascade_vp(light_dir: Vec3, up: Vec3, all_corners: &[Vec3; 8], cascade_resolu
     let light_view = Mat4::look_at_rh(snapped + light_dir * back, snapped, up);
 
     // Orthographic projection in [0,1] depth range (wgpu z convention).
-    let far = back + radius * 2.0 + CASTER_DEPTH_EXTENSION;
     let light_proj = ortho_rh_zo(-half, half, -half, half, 0.0, far);
     (light_proj * light_view, center, texel_size)
 }
@@ -326,7 +362,7 @@ mod far_shadow_tests {
         for k in 0..300 {
             let (yaw, pitch) = ((52.5 + 0.01 * k as f32).to_radians(), (-3f32).to_radians());
             let forward = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
-            for (i, c) in compute_cascades(light, game_inverse(eye, forward, 0.035)).iter().enumerate() {
+            for (i, c) in cascades_for(light, game_inverse(eye, forward, 0.035), true).iter().enumerate() {
                 texels[i].push(c.texel_size);
             }
         }
@@ -349,7 +385,7 @@ mod far_shadow_tests {
         for (step, turn) in [(0.0, 0.0), (0.3, 0.4), (1.7, 0.9), (4.1, 2.3)] {
             let yaw = (52.5f32 + turn).to_radians();
             let inv = game_inverse(eye + Vec3::new(step, 0.0, -0.6 * step), Vec3::new(yaw.sin(), -0.05, yaw.cos()), 0.035);
-            for (i, c) in compute_cascades(light, inv).iter().enumerate() {
+            for (i, c) in cascades_for(light, inv, true).iter().enumerate() {
                 let middle = c.view_proj.as_dmat4().inverse().project_point3(glam::DVec3::new(0.0, 0.0, 0.5));
                 for axis in [s, u] {
                     let n = middle.dot(axis) / f64::from(c.texel_size);
