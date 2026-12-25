@@ -1975,7 +1975,113 @@ impl ShadingPass {
 
 #[cfg(test)]
 mod tests {
-    use super::ShadingSpec;
+    use super::{ShadingPass, ShadingSpec};
+    #[path = "../../tests/support/gpu.rs"]
+    mod gpu;
+
+    /// The pass's own layout and shader on a device asked for exactly what the game asks. On 18 Dec 2026 two builds
+    /// passed every test and stopped at start: the layout had one buffer more than the device was asked for.
+    #[test]
+    #[ignore = "Requires a graphics adapter; run before any engine candidate"]
+    fn the_real_layout_takes_every_shading_variant_on_the_device_the_game_asks_for() {
+        use crate::{context, shaders::define};
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = gpu::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .unwrap();
+        let info = adapter.get_info();
+        let traced = adapter.features().contains(context::RAY_TRACING_FEATURES)
+            && context::ray_query_compiler_is_safe(info.backend, info.vendor, &info.driver, &info.driver_info);
+        let mut features = (wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+            | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY
+            | wgpu::Features::PRIMITIVE_INDEX
+            | context::GPU_DRIVEN_FEATURES
+            | context::SHADER_F16_FEATURES
+            | context::SUBGROUP_FEATURES)
+            & adapter.features();
+        if traced {
+            features |= context::RAY_TRACING_FEATURES;
+        }
+        // An error nobody catches panics in wgpu, so building is the check.
+        let (device, _queue) = gpu::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: context::asked_limits(&adapter, traced),
+            // SAFETY: the same acknowledgement as `context.rs`, for the same feature.
+            experimental_features: if traced {
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 65536, usage, mapped_at_creation: false })
+        };
+        let storage = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let uniform = buffer(wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let both = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let view = |format, dimension, usage| {
+            use wgpu::{TextureDimension as D, TextureViewDimension as V};
+            let (layers, texture) = match dimension {
+                V::Cube => (6, D::D2),
+                V::D3 => (4, D::D3),
+                _ => (1, D::D2),
+            };
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: layers },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: texture,
+                    format,
+                    usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), ..Default::default() })
+        };
+        use wgpu::{TextureFormat as F, TextureUsages as U, TextureViewDimension as V};
+        let colour = view(F::Rgba16Float, V::D2, U::STORAGE_BINDING);
+        let layers = view(F::Rgba16Float, V::D2Array, U::empty());
+        let volume = view(F::Rgba16Float, V::D3, U::empty());
+        let cube = view(F::Rgba16Float, V::Cube, U::empty());
+        let ids = view(F::Rg32Uint, V::D2, U::empty());
+        let depth = view(F::Depth32Float, V::D2, U::RENDER_ATTACHMENT);
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let compare = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let tlas = traced.then(|| {
+            device.create_tlas(&wgpu::CreateTlasDescriptor {
+                label: None,
+                max_instances: 1,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            })
+        });
+        let pool = crate::bindless::GlobalResourcePool::new(&device, &both, &both, &both, &both, &both, &both, &both);
+        let shaders = crate::shaders::Shaders::new();
+        let mut pass = ShadingPass::new(
+            &device, &shaders, &pool.layout, F::Rgba16Float, &ids, &depth, &compare, &cube, &linear, &colour, &depth,
+            &colour, &layers, &volume, &linear, &colour, &volume, &storage, &colour, &uniform,
+            &crate::pass::decal::DecalGrid::new(&device), &storage, tlas.as_ref(), [&colour; 3],
+        );
+        // The plain text, the fullest, and each surface switch alone.
+        let plain = pass.defines;
+        for defines in [plain, plain.with(define::ALL_SURFACE)].into_iter().chain((3..7).map(|bit| plain.with(somnium_shader::Defines::bit(bit)))) {
+            pass.defines = defines;
+            pass.reload(&device, &shaders).unwrap();
+        }
+    }
 
     /// `set_fog_top` writes the second vec4 of `VolumetricRange` (bytes 16..32), whose z the shader reads as the
     /// aerosols' factor at the top of `fs_main`.
