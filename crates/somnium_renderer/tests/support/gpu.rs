@@ -1,6 +1,6 @@
 use std::{
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll, Wake, Waker},
 };
 
@@ -21,15 +21,30 @@ pub fn block_on<T>(future: impl Future<Output = T>) -> T {
         }
     }
 }
+/// The one device of this test program, opened by the first test that asks. A device each could lock the whole program up
+/// in NVIDIA's driver (25 Dec 2026, sky's stack: vkCreateDevice against an ending thread, over Windows' loader lock).
+/// ponytail: one a copy of this file, so a program with two copies opens two; `--test-threads=1` keeps those apart.
 #[allow(dead_code)]
 pub fn device() -> (wgpu::Device, wgpu::Queue) {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
-    block_on(adapter.request_device(&Default::default())).unwrap()
+    static SHARED: OnceLock<(wgpu::Device, wgpu::Queue)> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
+            block_on(adapter.request_device(&Default::default())).unwrap()
+        })
+        .clone()
 }
-/// A device with `features` too, as far as the adapter has them (the FSR fixture's rg16float storage writes).
+/// A device with `features` too, as far as the adapter has them (the FSR fixture's rg16float storage writes). Shared like
+/// [`device`]'s by all who ask for the same features.
 #[allow(dead_code)]
 pub fn device_with(features: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
+    type Opened = (wgpu::Features, (wgpu::Device, wgpu::Queue));
+    static SHARED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, opened)) = shared.iter().find(|(had, _)| *had == features) {
+        return opened.clone();
+    }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
     let descriptor = wgpu::DeviceDescriptor {
@@ -39,7 +54,9 @@ pub fn device_with(features: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    block_on(adapter.request_device(&descriptor)).unwrap()
+    let opened = block_on(adapter.request_device(&descriptor)).unwrap();
+    shared.push((features, opened.clone()));
+    opened
 }
 pub fn texture(
     device: &wgpu::Device,
