@@ -3471,6 +3471,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // the origin's step is exactly zero and costs no digit.
         let world_ddx = dpdx(terrain_xz) + dpdx(terrain_materials[tm_idx].terrain_origin);
         let world_ddy = dpdy(terrain_xz) + dpdy(terrain_materials[tm_idx].terrain_origin);
+        let face_ddx_y = dpdx(hit_point.y);
+        let face_ddy_y = dpdy(hit_point.y);
         var terrain: TerrainSurface;
         // `enable_live_terrain` is checked first and is a pipeline override, so
         // when the clipmap owns every queued terrain the live branch is
@@ -3485,6 +3487,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             terrain = evaluate_clipmap_material(
                 terrain_materials[tm_idx], tm_idx, hit_point, geo_normal, uv, world_ddx, world_ddy);
         } else {
+            if CLIFF_TRUE && dot(face_cross, face_cross) > 1.0e-16 {
+                terrain_face = vec4<f32>(normalize(face_cross) * select(-1.0, 1.0, face_cross.y >= 0.0), 1.0);
+                terrain_face_dy = vec2<f32>(face_ddx_y, face_ddy_y);
+            }
             terrain = evaluate_terrain_material(
                 tm_idx, hit_point, terrain_xz, geo_normal, uv, world_ddx, world_ddy);
         }

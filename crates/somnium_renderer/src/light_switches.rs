@@ -26,6 +26,7 @@
 //! | `SOMNIUM_CLOUD_HAZE` | 0 | 1: the air past the froxel volume lies over a far cloud as it lies over the ground (`clouds.wgsl` `cloud_air_beyond`). |
 //! | `SOMNIUM_HEAP_UNDERSIDE` | 0 | 1: a heap's underside darkens by the heap's own height and only where the cloud is thick (a wisp keeps the sky's fill), and under the planet's diffused light too (`clouds.wgsl`). |
 //! | `SOMNIUM_WET_SHORE` | 0 | 0 to 1: a dark, shining band where ground, quay or hull meets water (`water.wgsl` `fs_shore`). |
+//! | `SOMNIUM_CLIFF_TRUE` | off | Steep ground projects its scan by the triangle drawn, so none smears (`terrain_material.wgsl`). |
 //! | `SOMNIUM_DAY_FLAMES` | 0 | 0 to 1: a flame's gain per cd/m2 of sky, so a fire is seen by day (`particle.wgsl`). |
 //! | `SOMNIUM_WATER_NETS` | 0 | 0 to 1: the sun through ripples on a clear bed (`water.wgsl` `light_net`). |
 //!
@@ -90,6 +91,9 @@ pub struct LightSwitches {
     pub water_nets: f32,
     /// `SOMNIUM_DAY_FLAMES=<0..1>` (lane engine, 25 Dec 2026): fires are seen by day; see particle.wgsl `DAY_FLAMES`.
     pub day_flames: f32,
+    /// `SOMNIUM_CLIFF_TRUE=1` (lane engine, 25 Dec 2026): no smeared scans on cliffs; see terrain_material.wgsl
+    /// `CLIFF_TRUE`.
+    pub cliff_true: bool,
 }
 
 impl Default for LightSwitches {
@@ -100,7 +104,7 @@ impl Default for LightSwitches {
             gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false,
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
             impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false,
-            cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0 }
+            cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0, cliff_true: false }
     }
 }
 
@@ -130,6 +134,7 @@ const CLOUD_HAZE: &str = "const CLOUD_HAZE: bool = false;";
 const HEAP_UNDERSIDE: &str = "const HEAP_UNDERSIDE: bool = false;";
 const WET_SHORE: &str = "const WET_SHORE: f32 = 0.0;";
 const WATER_NETS: &str = "const WATER_NETS: f32 = 0.0;";
+const CLIFF_TRUE: &str = "const CLIFF_TRUE: bool = false;";
 const DAY_FLAMES: &str = "const DAY_FLAMES: f32 = 0.0;";
 
 impl LightSwitches {
@@ -193,6 +198,7 @@ impl LightSwitches {
             wet_shore: float("SOMNIUM_WET_SHORE", d.wet_shore, |v| (0.0..=1.0).contains(&v)),
             water_nets: float("SOMNIUM_WATER_NETS", d.water_nets, |v| (0.0..=1.0).contains(&v)),
             day_flames: float("SOMNIUM_DAY_FLAMES", d.day_flames, |v| (0.0..=1.0).contains(&v)),
+            cliff_true: on("SOMNIUM_CLIFF_TRUE"),
         }
     }
 
@@ -209,14 +215,14 @@ impl LightSwitches {
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
             || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.cloud_haze || self.heap_underside
-            || self.shore() || self.day_flames > 0.0
+            || self.shore() || self.day_flames > 0.0 || self.cliff_true
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -244,7 +250,8 @@ impl LightSwitches {
             self.heap_underside,
             self.wet_shore,
             self.water_nets,
-            self.day_flames
+            self.day_flames,
+            self.cliff_true
         )
     }
 
@@ -281,6 +288,7 @@ impl LightSwitches {
             (self.steady_streaks, STEADY_STREAKS),
             (self.cloud_haze, CLOUD_HAZE),
             (self.heap_underside, HEAP_UNDERSIDE),
+            (self.cliff_true, CLIFF_TRUE),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
@@ -365,6 +373,7 @@ mod tests {
         assert_eq!(WATER.matches(WET_SHORE).count(), 1);
         assert_eq!(WATER.matches(WATER_NETS).count(), 1);
         assert_eq!(include_str!("shaders/particle.wgsl").matches(DAY_FLAMES).count(), 1);
+        assert_eq!(include_str!("shaders/terrain_material.wgsl").matches(CLIFF_TRUE).count(), 1);
     }
 
     #[test]

@@ -592,6 +592,15 @@ var<private> terrain_selected_rgb: vec3<f32> = vec3<f32>(0.0);
 var<private> terrain_weight_rgb: vec3<f32> = vec3<f32>(0.0);
 var<private> terrain_wetness_factor: f32 = 0.0;
 var<private> terrain_cliff_blend_dbg: f32 = 0.0;
+/// `SOMNIUM_CLIFF_TRUE=1` (light_switches.rs; lane engine, 25 Dec 2026): steep ground chooses its projection by the
+/// triangle drawn, not only by the smoothed normal of the 2 m grid. In a gully or on a ridge the two part by up to a
+/// right angle, so the scan was laid on a face edge-on and smeared into streaks that ended at triangle edges
+/// (Darishab's mountain, world-land). The smoothed normal still leads wherever it stretches nothing, so no seam shows.
+const CLIFF_TRUE: bool = false;
+/// The drawn triangle's normal and 1, and its height's screen derivatives; the shading pass sets them on ground. Zero
+/// (the clipmap's bake, ground_blend's far read) keeps the smoothed normal alone.
+var<private> terrain_face: vec4<f32> = vec4<f32>(0.0);
+var<private> terrain_face_dy: vec2<f32> = vec2<f32>(0.0);
 var<private> terrain_dominant_albedo: vec3<f32> = vec3<f32>(0.0);
 var<private> terrain_wet_f0: f32 = 0.0;
 /// Phase DF: which detail ring the clipmap path picked (debug mode 33).
@@ -1411,10 +1420,18 @@ fn terrain_projected_pbr(
     world_ddy: vec2<f32>,
 ) -> TerrainLayerSample {
     let p = world_pos * tiling;
-    let dpdx = vec3<f32>(world_ddx.x, 0.0, world_ddx.y) * tiling;
-    let dpdy = vec3<f32>(world_ddy.x, 0.0, world_ddy.y) * tiling;
+    let dpdx = vec3<f32>(world_ddx.x, terrain_face_dy.x, world_ddx.y) * tiling;
+    let dpdy = vec3<f32>(world_ddy.x, terrain_face_dy.y, world_ddy.y) * tiling;
     let k = max(tm.projection_sharpness, 1.0);
     var w = pow(abs(n), vec3(k));
+    var side = sign(n);
+    if CLIFF_TRUE && terrain_face.w > 0.0 {
+        // An axis stretches the scan by 1 / |face along it|: out from 1.7 times, gone by 2.9. A unit vector's largest
+        // part is at least 0.577, so one axis always stays; the face's own share gives it weight.
+        let f = abs(terrain_face.xyz);
+        w = (w + 0.25 * pow(f, vec3(k))) * smoothstep(vec3(0.35), vec3(0.6), f);
+        side = sign(terrain_face.xyz);
+    }
     // Drop the weakest axis for biplanar; keep all three for the debug path.
     if tm.projection_mode == 0u {
         if w.x <= w.y && w.x <= w.z {
@@ -1459,7 +1476,7 @@ fn terrain_projected_pbr(
         var uv_x = p.zy;
         if pom_steps >= 4.0 && w.x > pom_min_weight && pom_depth > 0.0 {
             uv_x += terrain_projected_offset(
-                tm, terrain_index, layer, uv_x, dpdx.zy, dpdy.zy, vec3<f32>(v.z, v.y, v.x * sign(n.x)), pom_depth, pom_steps);
+                tm, terrain_index, layer, uv_x, dpdx.zy, dpdy.zy, vec3<f32>(v.z, v.y, v.x * side.x), pom_depth, pom_steps);
         }
         let s = terrain_sample_projected_maps(
             tm, terrain_index, layer, uv_x, dpdx.zy, dpdy.zy);
@@ -1468,14 +1485,14 @@ fn terrain_projected_pbr(
         out.roughness += s.roughness * w.x;
         out.occlusion += s.occlusion * w.x;
         let t = vec3(0.0, 1.0, 0.0);
-        let b = vec3(0.0, 0.0, 1.0) * sign(n.x);
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(sign(n.x), 0.0, 0.0) * s.normal_ts.z) * w.x;
+        let b = vec3(0.0, 0.0, 1.0) * side.x;
+        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(side.x, 0.0, 0.0) * s.normal_ts.z) * w.x;
     }
     if w.y > 0.001 {
         var uv_y = p.xz;
         if pom_steps >= 4.0 && w.y > pom_min_weight && pom_depth > 0.0 {
             uv_y += terrain_projected_offset(
-                tm, terrain_index, layer, uv_y, dpdx.xz, dpdy.xz, vec3<f32>(v.x, v.z, v.y * sign(n.y)), pom_depth, pom_steps);
+                tm, terrain_index, layer, uv_y, dpdx.xz, dpdy.xz, vec3<f32>(v.x, v.z, v.y * side.y), pom_depth, pom_steps);
         }
         let s = terrain_sample_projected_maps(
             tm, terrain_index, layer, uv_y, dpdx.xz, dpdy.xz);
@@ -1484,14 +1501,14 @@ fn terrain_projected_pbr(
         out.roughness += s.roughness * w.y;
         out.occlusion += s.occlusion * w.y;
         let t = vec3(1.0, 0.0, 0.0);
-        let b = vec3(0.0, 0.0, 1.0) * sign(n.y);
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, sign(n.y), 0.0) * s.normal_ts.z) * w.y;
+        let b = vec3(0.0, 0.0, 1.0) * side.y;
+        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, side.y, 0.0) * s.normal_ts.z) * w.y;
     }
     if w.z > 0.001 {
         var uv_z = p.xy;
         if pom_steps >= 4.0 && w.z > pom_min_weight && pom_depth > 0.0 {
             uv_z += terrain_projected_offset(
-                tm, terrain_index, layer, uv_z, dpdx.xy, dpdy.xy, vec3<f32>(v.x, v.y, v.z * sign(n.z)), pom_depth, pom_steps);
+                tm, terrain_index, layer, uv_z, dpdx.xy, dpdy.xy, vec3<f32>(v.x, v.y, v.z * side.z), pom_depth, pom_steps);
         }
         let s = terrain_sample_projected_maps(
             tm, terrain_index, layer, uv_z, dpdx.xy, dpdy.xy);
@@ -1500,8 +1517,8 @@ fn terrain_projected_pbr(
         out.roughness += s.roughness * w.z;
         out.occlusion += s.occlusion * w.z;
         let t = vec3(1.0, 0.0, 0.0);
-        let b = vec3(0.0, 1.0, 0.0) * sign(n.z);
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, 0.0, sign(n.z)) * s.normal_ts.z) * w.z;
+        let b = vec3(0.0, 1.0, 0.0) * side.z;
+        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, 0.0, side.z) * s.normal_ts.z) * w.z;
     }
     n_world = normalize(n_world);
     // Store as a tangent-space perturbation against +Y so the caller can
@@ -1775,7 +1792,11 @@ fn evaluate_terrain_material(
     let bitangent = cross(geo_normal, tangent);
 
     let steepness = 1.0 - abs(geo_normal.y);
-    let cliff_blend = smoothstep(tm.cliff_band.x, tm.cliff_band.y, steepness);
+    var cliff_blend = smoothstep(tm.cliff_band.x, tm.cliff_band.y, steepness);
+    if CLIFF_TRUE && terrain_face.w > 0.0 {
+        // A crest's smoothed normal looks up while both its faces drop away: from 53 to 70 degrees the face decides.
+        cliff_blend = max(cliff_blend, smoothstep(0.4, 0.66, 1.0 - abs(terrain_face.y)));
+    }
     // Projected cliffs cannot POM — the march is UV-space and the projection
     // is world-space. Godot makes the same exclusion.
     let allow_pom = cliff_blend < 0.05;
