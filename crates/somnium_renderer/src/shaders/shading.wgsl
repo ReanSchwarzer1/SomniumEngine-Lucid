@@ -4361,6 +4361,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         emissive *= interior_shade;
 
+        if volumetric_range.b.w > 0.0 {
+            // In a dust storm there is no sun and no clear sky over the ground, only dust that glows from all sides: what
+            // sees the sky is lit by that, evenly and in its colour. (By the captured sky the sand at one's feet lay
+            // white and clean in brown air: the lead, 25 Dec 2026.) A room keeps its lamps and its bounced light.
+            let last = textureSampleLevel(volumetrics, volumetric_sampler,
+                vec3<f32>(screen_uv, 1.0 - 0.5 / f32(textureDimensions(volumetrics).z)), 0.0);
+            let glow = exp(last.rgb) / max(1.0 - last.a, 0.05);
+            let w = 0.85 * volumetric_range.b.w * gi_sky_seen;
+            ambient = mix(ambient, 1.35 * glow * surface.albedo * surface.occlusion * (0.85 + 0.15 * surface.normal.y), w);
+            direct_light *= 1.0 - w;
+            transmitted *= 1.0 - w;
+        }
         result = direct_light + transmitted + local_light_contrib + ambient + emissive;
         if baked {
             // The PS2's way: the light baked into the vertices, the lamps that move (a lighter), what glows; no sun,

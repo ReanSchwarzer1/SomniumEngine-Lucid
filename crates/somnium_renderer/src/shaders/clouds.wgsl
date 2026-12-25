@@ -518,6 +518,43 @@ fn storm_ring(v: StormVolume, q: vec3<f32>) -> vec2<f32> {
 /// 1 ms: Sunscar, 12 Nov 2026).
 var<private> storm_light_only: bool = false;
 
+/// A deck that stands on the ground is a wall of dust (`StormVolume::deck` with a.w 1; design/refs/weather/09_haboob_1
+/// to 5): x its density at `q`, y how deep in the fold between two billows that is (0 on a brow, 1 in the fold).
+/// A round body, steep in front and leaning back as it climbs, whose whole skin is billows of some four sizes boiling
+/// upward, crisp against the sky and thickest at the foot, where tongues of dust run ahead of it over the ground.
+fn storm_dust(v: StormVolume, q: vec3<f32>) -> vec2<f32> {
+    let along = (dot(q.xz, v.a.xy) - v.a.z) / (v.size.x + v.a.z);
+    let ahead = dot(q.xz, vec2<f32>(v.a.y, -v.a.x));   // its long axis lies across its way
+    if abs(along) >= 1.0 || q.y < -30.0 {
+        return vec2<f32>(0.0);
+    }
+    // Billows: cells of 560, 280 and 140 metres, then of 150, 75 and 37 on them. The noise is a cone round each cell's
+    // point; bent into a dome it leaves round brows with sharp folds between.
+    // (Its height is the world's: the foot follows the lowest ground, and the billows must not jump with it.)
+    let at = vec3<f32>(q.x, q.y + v.pos.y - 260.0 * v.albedo.w, q.z);
+    let ground = max(v.b.x, 120.0);   // the land under its front, over the foot
+    let big = clamp((textureSampleLevel(base_noise_tex, cloud_sampler, at / 4500.0 + vec3<f32>(0.37, 0.11, 0.59), 0.0).g - 0.28) / 0.5, 0.0, 1.0);
+    let dome = 1.0 - (1.0 - big) * (1.0 - big);
+    var knob = 0.62;
+    if !storm_light_only {
+        let small = clamp((textureSampleLevel(base_noise_tex, cloud_sampler, at / 1200.0 + vec3<f32>(0.71, 0.29, 0.13), 0.0).g - 0.28) / 0.5, 0.0, 1.0);
+        knob = 1.0 - (1.0 - small) * (1.0 - small);
+    }
+    // Its crest is higher here and lower there, by kilometres.
+    let crest = v.size.y * (0.86 + 0.06 * sin(along * 7.3 + 0.7) + 0.05 * sin(along * 17.0 + 1.3)) * (1.0 - 0.45 * along * along);
+    let h = q.y / crest;
+    let deep = v.size.x * sqrt(1.0 - along * along);
+    let face = deep * (1.0 - 0.8 * h * h) + 430.0 * exp(-max(q.y - ground, 0.0) / 60.0) * dome * step(0.0, ahead);
+    // Metres inside the skin, the front's and the top's joined round.
+    let a = (face - abs(ahead)) * 0.8;
+    let b = crest - q.y;
+    let k = max(300.0 - abs(a - b), 0.0) / 300.0;
+    let inside = min(a, b) - k * k * 75.0 + 270.0 * (dome - 0.75) + 70.0 * (knob - 0.62);
+    var density = smoothstep(0.0, mix(70.0, 190.0, clamp(h, 0.0, 1.0)), inside);
+    density = max(density, 0.05 * dome * exp(-max(q.y - ground, 0.0) / 45.0) * smoothstep(-460.0, -60.0, face - abs(ahead)));
+    return vec2<f32>(density * v.size.z, clamp(1.35 - dome - 0.35 * knob, 0.0, 1.0));
+}
+
 /// One body's density at a world point (not a hole's: `storm_slab`).
 fn storm_body(v: StormVolume, p: vec3<f32>, cheap: bool) -> f32 {
     let q = p - v.pos.xyz;
@@ -553,19 +590,6 @@ fn storm_body(v: StormVolume, p: vec3<f32>, cheap: bool) -> f32 {
         let swell = clamp(1.0 + (big.g - 0.6) * 0.5 + (small.g - 0.6) * 0.2 + (side.g - 0.6) * 0.22, 0.72, 1.33);
         let hollow = min(0.3 * v.size.y, 340.0) * clamp(0.75 * big.g + 0.45 * small.g - 0.25, 0.0, 1.0);
         qs = vec3<f32>(q.x / swell, q.y - hollow, q.z / swell);
-        if v.a.w > 0.0 {
-            // A deck that stands on the ground is a wall (dust): its face and top billow, lobes some hundreds of
-            // metres across with creases between, cut back into it by a quarter of a kilometre; taller than they are wide,
-            // since the dust boils up out of the ground and hangs.
-            let hung = vec3<f32>(q.x, q.y * 0.45, q.z);
-            let lobe = textureSampleLevel(base_noise_tex, cloud_sampler, hung / 1500.0 + vec3<f32>(0.37, 0.11, 0.59), 0.0);
-            let knot = textureSampleLevel(base_noise_tex, cloud_sampler, hung / 520.0 + vec3<f32>(0.71, 0.29, 0.13), 0.0);
-            let cut = v.a.w * 330.0 * clamp(1.2 * lobe.g + 0.3 * knot.g - 0.42, 0.0, 1.0);
-            let mid = v.a.xy * v.a.z;
-            let from_mid = q.xz - mid;
-            let out = mid + from_mid * (1.0 + cut / max(length(from_mid), 1.0));
-            qs = vec3<f32>(out.x, q.y + 0.6 * cut, out.y);
-        }
     } else if kind == 4 {
         // A funnel's wall is condensing, turning air: it bulges and necks along its length.
         let hc = clamp(q.y / v.size.y, 0.0, 1.0);
@@ -629,12 +653,6 @@ fn storm_body(v: StormVolume, p: vec3<f32>, cheap: bool) -> f32 {
         case 10 {
             m = storm_deck(v, qs);
             np = vec3<f32>(q.x, q.y * 2.0, q.z);
-            if v.a.w > 0.0 {
-                // Dust is no water cloud: its face is smooth, in rolls and hanging curtains, and only smokes at its rim
-                // (design/refs/weather/09_haboob_1 to 5). Frayed as a cloud is, it came out a grey, spotted heap.
-                m.y *= 0.12;
-                np.y = q.y * 0.5;
-            }
         }
         default {}
     }
@@ -681,10 +699,12 @@ struct StormSample {
     step: f32,
     /// It is in rain and in no cloud body.
     rain: bool,
+    /// It is in a wall of dust.
+    dust: bool,
 }
 
 fn storm_sample(p: vec3<f32>, cheap: bool) -> StormSample {
-    var s = StormSample(0.0, vec3<f32>(0.0), 1e9, false);
+    var s = StormSample(0.0, vec3<f32>(0.0), 1e9, false, false);
     var cloud = false;
     for (var i = 0u; i < storm.counts.x; i = i + 1u) {
         let v = storm.volumes[i];
@@ -692,10 +712,21 @@ fn storm_sample(p: vec3<f32>, cheap: bool) -> StormSample {
         if storm_is_modifier(v) || p.y < v.bound_y.x || p.y > v.bound_y.y || dot(o, o) > v.bound.z * v.bound.z {
             continue;
         }
-        let d = storm_body(v, p, cheap);
+        var d = 0.0;
+        var albedo = v.albedo.rgb;
+        if v.pos.w > 9.5 && v.a.w > 0.0 {
+            let dust = storm_dust(v, p - v.pos.xyz);
+            d = dust.x;
+            s.dust = s.dust || d > 0.0;
+            // Light that finds its way out of a fold, or out from the foot, has met the dust more often: darker, redder.
+            let low = 1.0 - smoothstep(0.05, 0.5, (p.y - v.pos.y) / v.size.y);
+            albedo = pow(albedo, vec3<f32>(1.0 + 0.45 * dust.y + 0.25 * low)) * (1.0 - 0.5 * dust.y) * (1.0 - 0.3 * low);
+        } else {
+            d = storm_body(v, p, cheap);
+        }
         if d > 0.0 {
             s.density += d;
-            s.albedo += v.albedo.rgb * d;
+            s.albedo += albedo * d;
             s.step = min(s.step, v.bound.w);
             cloud = cloud || v.pos.w < 6.5 || v.pos.w > 7.5;
         }
@@ -1169,7 +1200,7 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
             break;
         }
         let slab = slab_density(p, false);
-        var body = StormSample(0.0, vec3<f32>(0.0), 1e9, false);
+        var body = StormSample(0.0, vec3<f32>(0.0), 1e9, false, false);
         if hits > 0 {
             body = storm_sample(p, false);
         }
@@ -1208,8 +1239,9 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
             // In a veil as thin as rain the light holds for six samples, not two: a ray crosses a rain core
             // three kilometres wide in dozens of samples that all see the same sky (a squall's curtain cost
             // 5.5 ms and the view from under a storm cell 8: the 05:52 stills, 12 Nov).
+            // (Dust is full a step or two inside its skin: the light held over that step drew its contours.)
             let holds = select(2, 6, extinction * step_len < 0.05);
-            if body_light_age >= holds || extinction * step_len > 0.3 {
+            if body.dust || body_light_age >= holds || extinction * step_len > 0.3 {
                 body_light = storm_light_march(p, light_dir, body.step) * 4.0;
                 body_light_age = 0;
             } else {
