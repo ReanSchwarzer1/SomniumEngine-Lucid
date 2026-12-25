@@ -733,6 +733,8 @@ pub struct SomniumRenderer {
     hiz_ready: bool,
     /// GPU grass (`pass/grass.rs`), built once from the project's habitat table (`ensure_grass`).
     pub grass: Option<crate::pass::grass::GrassPass>,
+    /// The snowline map, kept for the grass while SOMNIUM_DEEP_SNOW is on; none otherwise.
+    deep_snow: Option<crate::snow_map::SnowMap>,
     grass_tried: bool,
     /// The tree renderer (`pass/tree.rs`), made in the first frame when `SOMNIUM_TREE_HIER=1`.
     tree_pass: Option<crate::pass::tree::TreePass>,
@@ -1144,6 +1146,8 @@ impl SomniumRenderer {
 
     /// The local snowline map snow.wgsl reads where it covers (`snow_map::parse`), or none.
     pub fn set_snow_map(&mut self, ctx: &RenderContext, map: Option<&crate::snow_map::SnowMap>) {
+        // The blades stand in deep winter's snow (SOMNIUM_DEEP_SNOW).
+        self.deep_snow = map.filter(|_| crate::snow_map::deep_on()).cloned();
         match map {
             Some(m) => {
                 self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, m.width, m.height, &m.metres);
@@ -1912,6 +1916,7 @@ impl SomniumRenderer {
             hiz_pass,
             hiz_ready: false,
             grass: None,
+            deep_snow: None,
             grass_tried: false,
             tree_pass: None,
             cull_stats: std::env::var("SOMNIUM_CULL_STATS").is_ok_and(|v| v == "1"),
@@ -6330,7 +6335,7 @@ impl SomniumRenderer {
                 // kinds they replace draw again, as the A/B does.
                 let on = self.debug_toggles.is_on("gpu_grass") && !crate::pass::grass::ab_off(self.profiler.frame_index());
                 grass.prepare(&ctx.device, &ctx.queue, &self.terrains, self.camera_pos, self.view_proj_rel,
-                              pixel_angle, hiz, on);
+                              pixel_angle, hiz, on, self.deep_snow.as_ref().filter(|_| self.snow[0] > 0.5));
                 grass.instance()
             }
             None => None,
@@ -7065,6 +7070,10 @@ impl SomniumRenderer {
                 // Phase 24L. After the DI pass, and for the same reasons: the
                 // TLAS is built and the visibility pass has filled depth and
                 // the id buffer this reads its primary normals from.
+                self.restir_gi_pass.snow = self.deep_snow.as_ref().filter(|_| self.snow[0] > 0.5).map_or(0.0, |m| {
+                    let p = self.camera_pos;
+                    m.deep(p.x, p.y, p.z)
+                });
                 self.profiler.begin(&mut encoder, "ReSTIR GI");
                 self.restir_gi_pass.record(
                     &ctx.device,

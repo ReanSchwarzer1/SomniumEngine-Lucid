@@ -16,6 +16,28 @@ pub struct SnowMap {
     pub metres: Vec<f32>,
 }
 
+/// `SOMNIUM_DEEP_SNOW=1`: the winter country's snow (snow_deep.wgsl, define DEEP_SNOW) wherever a snowline map puts its
+/// line 500 m and more under the ground. Off unless set: the shader's text is then as it was.
+pub fn deep_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_DEEP_SNOW").as_deref().map(str::trim) == Ok("1"));
+    *ON
+}
+
+impl SnowMap {
+    /// How deep in winter the ground at `(x, y, z)` stands, 0..1: snow_deep.wgsl's `snow_deep`, from the nearest cell.
+    #[must_use]
+    pub fn deep(&self, x: f32, y: f32, z: f32) -> f32 {
+        let (i, j) = (((x - self.x0) / self.cell).floor(), ((z - self.z0) / self.cell).floor());
+        if i < 0.0 || j < 0.0 || i >= self.width as f32 || j >= self.height as f32 {
+            return 0.0;
+        }
+        let line = self.metres[j as usize * self.width as usize + i as usize];
+        let t = ((y - line - 500.0) / 300.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
 const MAGIC: &[u8; 8] = b"SNOWLN01";
 const HEADER: usize = 32;
 
@@ -64,6 +86,15 @@ mod tests {
         let map = parse(&file(2, 3, 16.0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])).unwrap();
         assert_eq!((map.width, map.height, map.x0, map.z0, map.cell), (2, 3, -100.0, 250.0, 16.0));
         assert_eq!(map.metres, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn deep_winter_is_a_line_far_under_the_ground() {
+        let map = parse(&file(2, 1, 16.0, &[-650.0, 1000.0])).unwrap();
+        assert_eq!(map.deep(-90.0, 300.0, 255.0), 1.0);
+        assert_eq!(map.deep(-80.0, 300.0, 255.0), 0.0);
+        assert_eq!(map.deep(-101.0, 300.0, 255.0), 0.0);
+        assert_eq!(map.deep(-90.0, 0.0, 255.0), 0.5);
     }
 
     #[test]

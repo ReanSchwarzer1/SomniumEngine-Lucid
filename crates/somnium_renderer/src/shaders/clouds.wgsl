@@ -555,10 +555,12 @@ fn storm_body(v: StormVolume, p: vec3<f32>, cheap: bool) -> f32 {
         qs = vec3<f32>(q.x / swell, q.y - hollow, q.z / swell);
         if v.a.w > 0.0 {
             // A deck that stands on the ground is a wall (dust): its face and top billow, lobes some hundreds of
-            // metres across with creases between, cut back into it by up to half a kilometre.
-            let lobe = textureSampleLevel(base_noise_tex, cloud_sampler, q / 1100.0 + vec3<f32>(0.37, 0.11, 0.59), 0.0);
-            let knot = textureSampleLevel(base_noise_tex, cloud_sampler, q / 380.0 + vec3<f32>(0.71, 0.29, 0.13), 0.0);
-            let cut = v.a.w * 520.0 * clamp(1.2 * lobe.g + 0.45 * knot.g - 0.5, 0.0, 1.0);
+            // metres across with creases between, cut back into it by a quarter of a kilometre; taller than they are wide,
+            // since the dust boils up out of the ground and hangs.
+            let hung = vec3<f32>(q.x, q.y * 0.45, q.z);
+            let lobe = textureSampleLevel(base_noise_tex, cloud_sampler, hung / 1500.0 + vec3<f32>(0.37, 0.11, 0.59), 0.0);
+            let knot = textureSampleLevel(base_noise_tex, cloud_sampler, hung / 520.0 + vec3<f32>(0.71, 0.29, 0.13), 0.0);
+            let cut = v.a.w * 330.0 * clamp(1.2 * lobe.g + 0.3 * knot.g - 0.42, 0.0, 1.0);
             let mid = v.a.xy * v.a.z;
             let from_mid = q.xz - mid;
             let out = mid + from_mid * (1.0 + cut / max(length(from_mid), 1.0));
@@ -627,6 +629,12 @@ fn storm_body(v: StormVolume, p: vec3<f32>, cheap: bool) -> f32 {
         case 10 {
             m = storm_deck(v, qs);
             np = vec3<f32>(q.x, q.y * 2.0, q.z);
+            if v.a.w > 0.0 {
+                // Dust is no water cloud: its face is smooth, in rolls and hanging curtains, and only smokes at its rim
+                // (design/refs/weather/09_haboob_1 to 5). Frayed as a cloud is, it came out a grey, spotted heap.
+                m.y *= 0.12;
+                np.y = q.y * 0.5;
+            }
         }
         default {}
     }

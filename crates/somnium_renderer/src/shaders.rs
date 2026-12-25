@@ -56,10 +56,10 @@ pub mod define {
 
     /// Bit index and name pairs, registered at startup.
     pub const ALL: &[(u32, &str)] = &[(SKINNED_BIT, "SKINNED"), (DREAMS_STF_BIT, "DREAMS_STF"), (2, "LOCAL_SHADOWS"), (3, "GROUND_BLEND"),
-        (4, "TERRAIN_FAR_DETAIL"), (5, "CASCADE_SUN"), (6, "VERTEX_TANGENTS")];
+        (4, "TERRAIN_FAR_DETAIL"), (5, "CASCADE_SUN"), (6, "VERTEX_TANGENTS"), (7, "DEEP_SNOW")];
     /// The 17 Dec 2026 surface work, all of it, for the tests; [`surface`] is what a run composes with.
     pub const ALL_SURFACE: Defines =
-        Defines::bit(3).with(Defines::bit(4)).with(Defines::bit(5)).with(Defines::bit(6));
+        Defines::bit(3).with(Defines::bit(4)).with(Defines::bit(5)).with(Defines::bit(6)).with(Defines::bit(7));
 
     /// The surface work this run's environment switches on. What is off is not in the shader's text at all.
     pub fn surface() -> Defines {
@@ -69,6 +69,7 @@ pub mod define {
             (4, crate::terrain::far_detail() > 0.0),
             (5, crate::renderer::cascade_penumbra() || crate::renderer::cascade_bias_m() > 0.0),
             (6, crate::geometry::vertex_tangents_on()),
+            (7, crate::snow_map::deep_on()),
         ]
         .into_iter()
         .filter(|(_, on)| *on)
@@ -164,6 +165,8 @@ impl Shaders {
             "dream_lens.wgsl",
             "tone_curves.wgsl",
             "snow.wgsl",
+            // 25 Dec 2026: the winter country's snow (SOMNIUM_DEEP_SNOW; Sunscar).
+            "snow_deep.wgsl",
             "standing_water.wgsl",
             "ground_blend.wgsl",
             "game_highlight.wgsl",
@@ -232,8 +235,40 @@ impl Shaders {
             )
         }
         .expect("checked-in dreams_grain.spv is a valid SPIR-V artifact");
-        Self {
+        let shaders = Self {
             system: Mutex::new(system),
+        };
+        shaders.install_folder();
+        shaders
+    }
+
+    /// `SOMNIUM_SHADER_DIR=<folder>`: every registered module with a file of its name there draws with that text, in
+    /// any build, so a look is tried without a rebuild (Sunscar, 25 Dec 2026). A bad file is reported and left out.
+    fn install_folder(&self) {
+        let Some(folder) = std::env::var_os("SOMNIUM_SHADER_DIR").filter(|v| !v.is_empty()) else { return };
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            tracing::error!(folder = %folder.to_string_lossy(), "SOMNIUM_SHADER_DIR is not a folder");
+            return;
+        };
+        let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for path in files {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let known = self.system.lock().expect("shader system poisoned").registry().id(name).is_some();
+            if !known {
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let failures = self.install_source(name, text).failures;
+                    if failures.is_empty() {
+                        tracing::info!(name, "shader from SOMNIUM_SHADER_DIR");
+                    } else {
+                        tracing::error!(name, count = failures.len(), "shader from SOMNIUM_SHADER_DIR not installed");
+                    }
+                }
+                Err(error) => tracing::error!(name, %error, "shader from SOMNIUM_SHADER_DIR not read"),
+            }
         }
     }
 
@@ -599,6 +634,8 @@ mod tests {
             "spot_cookie.wgsl",
             // 7 Nov 2026: snow lying on surfaces (its own uniform at group 1 binding 34; off unless a look turns it on).
             "snow.wgsl",
+            // 25 Dec 2026: the winter country's snow (behind DEEP_SNOW, off unless set; no bindings of its own).
+            "snow_deep.wgsl",
             "standing_water.wgsl",
             // 19 Nov 2026: GPU grass blades rebuilt from the pool (no bindings of their own).
             "grass_pool.wgsl",

@@ -84,7 +84,8 @@ struct GiParams {
     /// Most confidence a reservoir may carry into this frame (`GI_M_CAP` when
     /// the lights held still; less while they flicker or move).
     history_m_cap: f32,
-    _pad: f32,
+    /// How deep in winter's snow the eye stands (`snow`).
+    snow: f32,
 }
 
 #[cfg(test)]
@@ -265,6 +266,8 @@ pub struct RestirGiPass {
     last_local_lights: Vec<crate::cluster::GpuLocalLight>,
     /// See `GiParams::history_m_cap`.
     history_m_cap: f32,
+    /// How deep in winter's snow the eye stands, 0..1 (`GiParams::snow`); the renderer sets it each frame.
+    pub snow: f32,
     supported: bool,
     pub enabled: bool,
     /// Scales the indirect contribution. Exposed so the A/B can vary the
@@ -327,6 +330,7 @@ impl RestirGiPass {
             last_light: None,
             last_local_lights: Vec::new(),
             history_m_cap: HISTORY_M_CAP,
+            snow: 0.0,
             supported,
             // On wherever the hardware allows it. `SOMNIUM_RESTIR_GI=0` is the
             // A/B against the environment map's constant diffuse, and a device
@@ -1022,7 +1026,7 @@ impl RestirGiPass {
                 max_distance: self.max_distance,
                 scale: gi_scale() as f32,
                 history_m_cap: self.history_m_cap,
-                _pad: 0.0,
+                snow: self.snow,
             }),
         );
 
