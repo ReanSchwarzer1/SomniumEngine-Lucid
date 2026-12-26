@@ -1821,7 +1821,11 @@ var<private> screen_occlusion: f32 = 1.0;
 /// overhead and not against the leaf's own normal: a leaf that hangs face down over the ground shows the sky above
 /// it, by as much as it lets through.
 fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) -> vec3<f32> {
+//!if DEEP_SNOW
+    let sky = snow_sky(open_sky * night_fill);
+//!else
     let sky = open_sky * night_fill;
+//!endif
     let untraced = sky * surface.occlusion;
     if traced.trust <= 0.0 {
         return untraced;
@@ -3808,12 +3812,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // What stands out of the snow is winter's straw, rimed.
             let rime = snow_deep(hit_point);
             let straw = dot(surface.albedo, vec3<f32>(0.3, 0.6, 0.1)) * vec3<f32>(1.25, 1.06, 0.78);
-            surface.albedo = mix(surface.albedo, mix(straw, vec3<f32>(0.72, 0.75, 0.78), 0.3), rime);
+            surface.albedo = mix(surface.albedo, mix(mix(straw, surface.albedo, snow_dye), snow_colour() * 0.9, 0.3), rime);
             card_snow = rime * 0.6;
         } else if material.alpha_cutoff > 0.0 {
             card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir);
             // The leaves and twigs between are wet and dark.
-            surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), vec3<f32>(0.80, 0.835, 0.875), card_snow);
+            surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), snow_colour(), card_snow);
             surface.roughness = mix(surface.roughness, 0.75, card_snow);
         } else {
             surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, material.terrain_index >= 0,

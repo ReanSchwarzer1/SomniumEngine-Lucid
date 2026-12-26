@@ -285,7 +285,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         if pp.kind > 2.5 {
             lit = (max(radiance, 0.85 * fog_light) * mix(1.0, near.a, seen) + exp(near.rgb) * seen) * pp.tint * glint;
         } else {
-            lit = max(lit, fog_light) * mix(1.0, near.a, seen) + exp(near.rgb) * seen;
+            lit = max(lit, fog_light * pp.tint) * mix(1.0, near.a, seen) + exp(near.rgb) * seen;
         }
     }
     // A streak that reaches the eye's own plane projects to a line across the whole picture (the fans of the first

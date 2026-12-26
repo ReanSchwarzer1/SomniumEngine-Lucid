@@ -273,7 +273,7 @@ pub struct ShadingPass {
     vertex_tangents: wgpu::Buffer,
     /// Where the finished surface goes while the path tracer runs (bindings 31-33).
     path_surface: [wgpu::TextureView; 3],
-    /// Snow lying on surfaces (snow.wgsl's `SnowParams`, binding 34): 96 bytes, all zero when there is none.
+    /// Snow lying on surfaces (snow.wgsl's `SnowParams`, binding 34): 128 bytes, all zero when there is none.
     snow_buffer: wgpu::Buffer,
     /// The local snowline map (snow.wgsl, binding 35): f32 metres row by row, one cell when there is none. A storage
     /// buffer, not a texture: the fragment stage already holds the device's 16 sampled textures.
@@ -778,7 +778,7 @@ impl ShadingPass {
         // Snow lying on surfaces (binding 34): created zeroed, so the layer starts off.
         let snow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Snow Params"),
-            size: 96,
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1862,8 +1862,9 @@ impl ShadingPass {
 
     /// Snow lying on surfaces (snow.wgsl's `SnowParams`): (on, snowline m, full-cover m, cos of the slope limit),
     /// (shade bias, cos of the bare slope, age, -), (toward the sun, metres per pixel per metre), (wind x, wind z,
-    /// scour, -), the snowline map's (x0, z0, 1 / cell, on) and (width, height, -, -). All zero turns it off.
-    pub fn set_snow(&self, queue: &wgpu::Queue, snow: &[f32; 24]) {
+    /// scour, -), the snowline map's (x0, z0, 1 / cell, on) and (width, height, metres away, -), and what the weather
+    /// laid down (`snow_map::Fallen::words`). All zero turns it off.
+    pub fn set_snow(&self, queue: &wgpu::Queue, snow: &[f32; 32]) {
         queue.write_buffer(&self.snow_buffer, 0, bytemuck::cast_slice(snow));
     }
 
