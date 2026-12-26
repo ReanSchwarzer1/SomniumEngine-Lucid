@@ -451,18 +451,20 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         let least = deep - melt * eaten - field.x;
         let most = least + melt * mix(0.12, 0.34, select(1.0, 0.0, made));
         if dist < 70.0 && geo_n.y > 0.9 && most > -field.y && least < field.y {
-            // On level ground it lasts where the noon sun does not come: at the foot of a wall, along its shady side; a
-            // ray to where that sun stands before noon and, where that is stopped, one to where it stands after. (With one
-            // ray a rope's or a post's hair of shade kept snow too: white loops on the paving, s13fire.) The edge is torn
-            // by a hand's breadth near the eye, whatever throws the shade.
+            // On level ground it lasts where the noon sun does not come: at the foot of a wall, along its shady side. Only
+            // what is tall and broad keeps it: three rays, one each before, after and at noon, from the ground, a metre up
+            // and half a metre up; a bench, a rail, a rope or a post stops one of them, never all (with one ray they drew
+            // white loops and hairs on the paving: s13fire, s14look; scratch/sky/next/fold_check.py). The edge wanders
+            // by a hand's breadth, and never by more than a third of the noise it wanders with: past that the ground is
+            // folded over itself and each fold draws a closed white loop (s14look: a third of all ground was folded).
             // ponytail: Sunscar's noon (bearing 114, 35 degrees up); a scene's own when another game has a light snow.
-            let torn = (vec2<f32>(snow_noise(world.xz, 0.43), snow_noise(world.zx + 7.7, 0.61)) - 0.5) * 0.5
-                + (vec2<f32>(snow_noise(world.xz, 0.071), snow_noise(world.zx + 3.1, 0.083)) - 0.5) * 0.22 * snow_fade(footprint, 0.07);
+            let torn = (vec2<f32>(snow_noise(world.xz, 0.43), snow_noise(world.zx + 7.7, 0.61)) - 0.5) * 0.16
+                + (vec2<f32>(snow_noise(world.xz, 0.071), snow_noise(world.zx + 3.1, 0.083)) - 0.5) * 0.016 * snow_fade(footprint, 0.07);
             let from_here = world + vec3<f32>(torn.x, 0.03, torn.y);
             var shade = 0.0;
             if snow_trace(0x5u, from_here, vec3<f32>(0.6506, 0.574, -0.4972), 0.05, 40.0).x >= 0.0
-                && snow_trace(0x5u, from_here, vec3<f32>(0.8036, 0.574, -0.1565), 0.05, 40.0).x >= 0.0 {
-                shade = 1.0;
+                && snow_trace(0x5u, from_here + vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.8036, 0.574, -0.1565), 0.05, 40.0).x >= 0.0 {
+                shade = select(0.5, 1.0, snow_trace(0x5u, from_here + vec3<f32>(0.0, 0.5, 0.0), vec3<f32>(0.7483, 0.574, -0.3332), 0.05, 40.0).x >= 0.0);
             }
             eaten -= shade * mix(0.12, 0.34, select(1.0, 0.0, made)) * (1.0 - smoothstep(45.0, 70.0, dist));
         }
