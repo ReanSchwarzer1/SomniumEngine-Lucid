@@ -22,7 +22,7 @@
 // `SkinInstance` is where this instance's joints start.
 @group(1) @binding(0) var<storage, read> palettes: array<mat4x4<f32>>;
 
-// Per-vertex binding, parallel to the *rest* vertices. Joints are packed two
+// Per-vertex binding, in the order of the *rest* vertices, each mesh's from its instance's `bindings` on. Joints are packed two
 // per u32 because a joint index is u16 — the whole point of MORROWIND-U's
 // `JointIndex` being u16 rather than u32 is that this array is per-vertex and
 // halving it is 8 bytes a vertex on every character in the scene.
@@ -43,6 +43,8 @@ struct SkinInstance {
     vertex_count: u32,
     // Where this instance's joints start, in `palettes`.
     palette_base: u32,
+    // Where its rest vertices' bindings start, in `skin_vertices`.
+    bindings: u32,
 }
 @group(1) @binding(2) var<storage, read> instances_in: array<SkinInstance>;
 
@@ -89,7 +91,7 @@ fn skin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let src = inst.rest_offset + vertex;
     let dst = inst.posed_offset + vertex;
     let rest = pool[src];
-    let binding = skin_vertices[src];
+    let binding = skin_vertices[inst.bindings + vertex];
 
     let m = skin_matrix(
         unpack_joints(binding.joints_01, binding.joints_23),

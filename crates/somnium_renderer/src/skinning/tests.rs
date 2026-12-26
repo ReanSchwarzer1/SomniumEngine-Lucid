@@ -423,20 +423,21 @@ fn the_shader_and_the_rust_agree_on_layout_and_workgroup_size() {
         "the shader's workgroup size no longer matches WORKGROUP_SIZE = {WORKGROUP_SIZE}"
     );
 
-    // Both structs are four u32 in the same order the Rust declares them.
+    // Both structs are u32 in the same order the Rust declares them.
     for (name, fields) in [
         (
             "struct SkinVertex",
-            ["joints_01", "joints_23", "weights_01", "weights_23"],
+            &["joints_01", "joints_23", "weights_01", "weights_23"][..],
         ),
         (
             "struct SkinInstance",
-            [
+            &[
                 "rest_offset",
                 "posed_offset",
                 "vertex_count",
                 "palette_base",
-            ],
+                "bindings",
+            ][..],
         ),
     ] {
         let start = source
@@ -453,7 +454,7 @@ fn the_shader_and_the_rust_agree_on_layout_and_workgroup_size() {
     }
 
     assert_eq!(std::mem::size_of::<SkinVertex>(), 16);
-    assert_eq!(std::mem::size_of::<SkinInstance>(), 16);
+    assert_eq!(std::mem::size_of::<SkinInstance>(), 20);
 
     // The shader unpacks weights with `unpack2x16float`, which is what
     // `pack_f16x2` has to agree with bit for bit.

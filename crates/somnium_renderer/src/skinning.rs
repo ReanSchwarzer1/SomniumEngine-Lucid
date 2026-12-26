@@ -64,7 +64,7 @@ pub struct SkinnedHandle(pub u32);
 
 /// What the compute pass needs to know about one skinned instance.
 ///
-/// Mirrors `SkinInstance` in `skinning.wgsl`. Sixteen bytes, `repr(C)`, and
+/// Mirrors `SkinInstance` in `skinning.wgsl`. Twenty bytes, `repr(C)`, and
 /// checked against the shader by a test — the mismatch MORROWIND-D found
 /// between a `vec4<f32>` and a `[f32; 4]` is the reason that test exists at
 /// all.
@@ -78,6 +78,8 @@ pub struct SkinInstance {
     pub vertex_count: u32,
     /// Where this instance's joints start, in the palette buffer.
     pub palette_base: u32,
+    /// Where its rest vertices' bindings start; the skin pass, which lays them out, fills it in as it uploads.
+    pub bindings: u32,
 }
 
 /// One vertex's skin binding, packed for the GPU.
@@ -327,6 +329,7 @@ impl SkinningPalettes {
             posed_offset,
             vertex_count,
             palette_base,
+            bindings: 0,
         });
         self.joints.push(skeleton.len() as u32);
         self.rest_bounds.push(rest_bounds);
