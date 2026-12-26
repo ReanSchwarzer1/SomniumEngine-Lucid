@@ -811,18 +811,28 @@ impl<G: GameApp> Engine<G> {
 
     /// Release streamed meshes no loaded cell has drawn for `COLD_SECONDS`, in one batch at most every few seconds
     /// (each batch waits for the GPU). Sources a scene's own (unstreamed) entities draw are never released here.
+    ///
+    /// `SOMNIUM_POOL_KEEP_FREE`: with less of the geometry pool than that free, every cold source goes at once. A jump
+    /// across the map brought the new land in seconds before the old land's half minute was up, and what did not fit
+    /// stayed missing (Sunscar, 26 Dec 2026: every spruce behind a town).
+    // ponytail: a cell already being read counts an uploaded source as there; one released under it is loaded again
+    // on this thread as the cell installs (as after the half minute). Pin the readers' sources if that stall shows.
     fn evict_cold_sources(&mut self) {
         let now = std::time::Instant::now();
-        if self.cell_streamer.cold.is_empty()
-            || self.cell_streamer.last_eviction.is_some_and(|t| now.duration_since(t).as_secs() < 5)
-        {
+        if self.cell_streamer.cold.is_empty() {
+            return;
+        }
+        let pressed = self.renderer.as_ref().is_some_and(|renderer| {
+            cells::pool_pressed(renderer.geometry.extent_bytes(), renderer.geometry.live_bytes(), *cells::POOL_KEEP_FREE)
+        });
+        if !pressed && self.cell_streamer.last_eviction.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
             return;
         }
         let due: Vec<PathBuf> = self
             .cell_streamer
             .cold
             .iter()
-            .filter(|(_, since)| now.duration_since(**since).as_secs() >= cells::COLD_SECONDS)
+            .filter(|(_, since)| pressed || now.duration_since(**since).as_secs() >= cells::COLD_SECONDS)
             .map(|(source, _)| source.clone())
             .collect();
         if due.is_empty() {
@@ -865,7 +875,7 @@ impl<G: GameApp> Engine<G> {
         materials.sort_unstable();
         materials.dedup();
         let (meshes, textures) = renderer.release_uploads(ctx, meshes, materials);
-        info!(sources = released, meshes, textures, "World cells: released cold meshes");
+        info!(sources = released, meshes, textures, pressed, "World cells: released cold meshes");
     }
 
     fn reset_cell_streaming(&mut self) {

@@ -44,7 +44,7 @@ Where windows overlap (Rimeborn's are 4,096 m on a 4,000 m grid), give each wind
 
 Streamed terrain tiles of one shape share renderer slots whatever their set. A tile takes a retired slot already wearing its set if there is one, else any other retired slot, whose layers are swapped for the tile's. A set loads when a tile wears it and no slot does, on the main thread (0.4 to 0.9 s for a full set), and the log says how long that took. Once no tile wears it, the retired slots of that region take the ground of the region the view is in, one slot a frame, all but the last one retired: the region left last keeps that slot and its set, so stepping back over the border just crossed loads nothing. When another region is left, that slot is re-dressed too and the set is freed, which the log also says. So the slots made, and the terrain material entries they take, number only the most tiles live at once and that one spare, however many regions there are: 9 round the view and 4 round each of the 2 places a game can hold, 18 in all, well inside the 32 entries Rimeborn asks for with `SOMNIUM_TERRAIN_MATERIALS`.
 
-The vertex pool is 512 MB unless the environment variable `SOMNIUM_GEOMETRY_POOL_MB` asks for more, up to the device's limit. Rimeborn asks for 1,536 MB.
+The vertex pool is 512 MB unless the environment variable `SOMNIUM_GEOMETRY_POOL_MB` asks for more, up to the device's limit. Rimeborn asks for 1,536 MB. Meshes no loaded cell uses stay uploaded for half a minute; `SOMNIUM_POOL_KEEP_FREE=5` lets them go at once while less than 5 percent of the pool is free, so a jump across a full world does not lose the new land's meshes. It is off unless set.
 
 ## Ground cover
 

@@ -727,6 +727,19 @@ impl Drop for ReadTurn<'_> {
 /// How long a streamed mesh no loaded cell uses stays uploaded (coming back soon costs nothing).
 pub(crate) const COLD_SECONDS: u64 = 30;
 
+/// `SOMNIUM_POOL_KEEP_FREE`: the share of the geometry pool, in percent, under which cold meshes no longer wait their
+/// `COLD_SECONDS`. 0 (the default) never hurries them.
+pub(crate) static POOL_KEEP_FREE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("SOMNIUM_POOL_KEEP_FREE").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(0).min(50)
+});
+
+/// Whether less than `keep` percent of the vertex or the index pool is free. `extent` and `live` are
+/// `GeometryPool::extent_bytes` and `live_bytes`.
+pub(crate) fn pool_pressed(extent: [u64; 4], live: (u64, u64), keep: u64) -> bool {
+    let [vertex, _, index, _] = extent;
+    [(vertex, live.0), (index, live.1)].iter().any(|&(size, live)| size.saturating_sub(live) * 100 < size * keep)
+}
+
 /// Most cells read at once.
 pub(crate) const READERS: usize = 4;
 
@@ -1372,6 +1385,17 @@ mod tests {
     fn method<'a>(source: &'a str, name: &str) -> &'a str {
         let rest = source.split_once(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name} exists")).1;
         &rest[..rest.find("\n    }").unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn cold_meshes_are_hurried_out_only_while_the_pool_is_nearly_full_and_only_when_asked() {
+        // Sunscar's city, 25 Dec 2026: 1,895 of 2,000 MiB vertex and 484 of 640 MiB index is an ordinary walk.
+        let mib = |n: u64| n << 20;
+        let extent = [mib(2000), mib(1999), mib(640), mib(499)];
+        assert!(!pool_pressed(extent, (mib(1895), mib(484)), 5));
+        assert!(pool_pressed(extent, (mib(1901), mib(484)), 5), "vertices");
+        assert!(pool_pressed(extent, (mib(100), mib(609)), 5), "indices");
+        assert!(!pool_pressed(extent, (mib(2000), mib(640)), 0), "off by default");
     }
 
     #[test]
