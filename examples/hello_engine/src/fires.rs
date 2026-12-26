@@ -36,7 +36,8 @@ fn smoke_by_fire() -> bool {
 fn smoke_size(radius: f32, speed: f32) -> (f32, f32, f32, f32) {
     let share = (radius / 0.3).clamp(0.0, 1.0);
     let born = (radius * 1.6).max(0.08 + 0.12 * share).max(1.3 * speed / SMOKE_RATE);
-    (0.17 * (0.6 + 0.4 * share), born, (radius * 8.0).clamp(0.5, 2.4).max(born * 2.2), 3.0 + 3.5 * share)
+    // A torch's is hardly seen: at 0.12 its narrow puffs stood over it as a string of dark beads (26 Dec 2026).
+    (0.17 * share, born, (radius * 8.0).clamp(0.5, 2.4).max(born * 2.2), 3.0 + 3.5 * share)
 }
 /// Puffs a second.
 const SMOKE_RATE: f32 = 7.0;

@@ -63,6 +63,7 @@ impl<G: GameApp> Engine<G> {
         let mut away = HashSet::new();
         let streamer = &mut self.cell_streamer;
         for (source, path) in named {
+            streamer.levels_again = true;
             let model = streamer.levels.entry(path.clone()).or_default();
             model.parts.extend(drawn.get(source).into_iter().flatten());
             match uses.remove(source.as_str()) {
@@ -74,29 +75,28 @@ impl<G: GameApp> Engine<G> {
                             away.extend(level.entities.iter().copied());
                         }
                     }
+                    model.fresh |= !shown;
+                    model.held |= shown;
                     model.uses.append(&mut levels);
                 }
-                None => model.uses.push(LevelUse {
-                    cell,
-                    at: glam::Vec3::ZERO,
-                    from: 0.0,
-                    to: f32::INFINITY,
-                    entities: Vec::new(),
-                    shown: true,
-                }),
+                None => {
+                    model.held = true;
+                    let (at, from, to) = (glam::Vec3::ZERO, 0.0, f32::INFINITY);
+                    model.uses.push(LevelUse { cell, at, from, to, entities: Vec::new(), shown: true });
+                }
             }
         }
         away
     }
 
-    /// Once a frame: take in the models read for their levels, within a frame's budget; and four times a second go
-    /// through every model's distance, read the nearest wanted ones, and let go of those left behind.
+    /// Once a frame: take in the models read for their levels, within a frame's budget. The list of all models is gone
+    /// through only where something may have changed: the eye has moved, a cell came in, models are still to come.
     pub(super) fn stream_levels(&mut self, eye: glam::Vec3) {
         let started = std::time::Instant::now();
-        let mut landed = false;
+        let mut landed = Vec::new();
         let reading: Vec<PathBuf> = self.cell_streamer.level_reads.keys().cloned().collect();
         for path in reading {
-            if landed && started.elapsed() >= super::cell_streaming_host::FRAME_BUDGET {
+            if !landed.is_empty() && started.elapsed() >= super::cell_streaming_host::FRAME_BUDGET {
                 break;
             }
             let read = match self.cell_streamer.level_reads[&path].try_recv() {
@@ -115,62 +115,84 @@ impl<G: GameApp> Engine<G> {
             let parts = model.parts.clone();
             self.upload_streamed_source(&path, &parts, &scene, prepared);
             cells::free_elsewhere(scene);
-            landed = true;
+            landed.push(path);
         }
-        let due = self.cell_streamer.levels_checked.is_none_or(|t| t.elapsed() >= cells::LEVELS_EVERY);
-        if landed || due {
-            self.cell_streamer.levels_checked = Some(started);
-            self.check_levels(eye);
-        }
-        // What a settled still waits for, beside the cells.
-        self.cell_streamer.queued += self.cell_streamer.levels_waiting;
-    }
-
-    fn check_levels(&mut self, eye: glam::Vec3) {
-        let (mut restore, mut wanted, mut behind) = (Vec::new(), Vec::new(), Vec::new());
-        for (path, model) in &mut self.cell_streamer.levels {
-            let out = model.out(eye);
-            let is_in = self.imported_uploads.contains(path);
-            if is_in && out > *LEVELS_NEAR + cells::LEVELS_KEEP {
-                behind.push(path.clone());
-            } else if is_in {
-                for level in model.uses.iter_mut().filter(|level| !level.shown) {
-                    level.shown = true;
-                    restore.extend(level.entities.iter().copied());
-                }
-            } else if out <= *LEVELS_NEAR && !model.failed {
-                wanted.push((out, path.clone()));
+        let mut restore = Vec::new();
+        for path in &landed {
+            if let Some(model) = self.cell_streamer.levels.get_mut(path) {
+                restore.append(&mut model.show());
             }
         }
         if !restore.is_empty() {
             self.restore_entity_gpu(&restore);
         }
-        self.cell_streamer.levels_waiting = wanted.len();
+        let streamer = &self.cell_streamer;
+        let rested = streamer.levels_checked.is_none_or(|t| t.elapsed() >= cells::LEVELS_EVERY);
+        let moved = streamer.levels_eye.is_none_or(|at| at.distance(eye) >= cells::LEVELS_STEP);
+        if rested && (moved || streamer.levels_again) {
+            self.cell_streamer.levels_checked = Some(started);
+            self.cell_streamer.levels_eye = Some(eye);
+            self.check_levels(eye);
+        }
+        while self.cell_streamer.level_reads.len() < cells::LEVEL_READERS
+            && let Some(path) = self.cell_streamer.level_queue.pop()
+        {
+            self.start_level_read(path);
+        }
+        // What a settled still waits for, beside the cells.
+        self.cell_streamer.queued += self.cell_streamer.level_queue.len() + self.cell_streamer.level_reads.len();
+    }
+
+    fn check_levels(&mut self, eye: glam::Vec3) {
+        let (mut restore, mut wanted, mut behind, mut late) = (Vec::new(), Vec::new(), Vec::new(), 0);
+        for (path, model) in &mut self.cell_streamer.levels {
+            let out = model.out(eye);
+            // Near and drawn, or far and not in: nearly all of them, told without looking the model up.
+            if (out <= *LEVELS_NEAR + cells::LEVELS_KEEP && !model.fresh) || (out > *LEVELS_NEAR && !model.held) {
+                continue;
+            }
+            let is_in = self.imported_uploads.contains(path);
+            if is_in && out > *LEVELS_NEAR + cells::LEVELS_KEEP {
+                behind.push(path.clone());
+            } else if is_in {
+                restore.append(&mut model.show());
+            } else if out <= *LEVELS_NEAR && !model.failed {
+                late += usize::from(out <= 0.0);
+                if !self.cell_streamer.level_reads.contains_key(path) {
+                    wanted.push((out, path.clone()));
+                }
+            } else {
+                model.held = false;
+            }
+        }
+        if !restore.is_empty() {
+            self.restore_entity_gpu(&restore);
+        }
         // Where a level shows and is not in, its group draws another meanwhile: a launch's proof counts these.
-        let late = wanted.iter().filter(|(out, _)| *out <= 0.0).count();
         if late > 0 {
             info!(late, waiting = wanted.len(), "World cells: levels shown late");
         }
-        wanted.retain(|(_, path)| !self.cell_streamer.level_reads.contains_key(path));
-        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let room = cells::LEVEL_READERS.saturating_sub(self.cell_streamer.level_reads.len());
-        for (_, path) in wanted.drain(..room.min(wanted.len())) {
-            self.start_level_read(path);
-        }
+        // The nearest is read first: taken from the end.
+        wanted.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.cell_streamer.level_queue = wanted.into_iter().map(|(_, path)| path).collect();
+        let coming = !self.cell_streamer.level_queue.is_empty() || !self.cell_streamer.level_reads.is_empty();
+        self.cell_streamer.levels_again = coming || !behind.is_empty();
         // Behind: in batches, for each waits for the GPU, and not while a level is still to come, whose group may be
         // drawing one of these in its place; at once when the pool is nearly full.
         let now = std::time::Instant::now();
         let rested = self.cell_streamer.levels_released.is_none_or(|t| now.duration_since(t).as_secs() >= 5);
-        if behind.is_empty() || !(self.pool_pressed() || (rested && self.cell_streamer.levels_waiting == 0)) {
+        if behind.is_empty() || !(self.pool_pressed() || (rested && !coming)) {
             return;
         }
         self.cell_streamer.levels_released = Some(now);
+        self.cell_streamer.levels_again = coming;
         let pinned = self.scene_sources();
         behind.retain(|path| !pinned.contains(path));
         for path in &behind {
             // One that did not fit whole is not asked for again: nothing shows it now.
             self.cell_streamer.short.remove(path);
             let Some(model) = self.cell_streamer.levels.get_mut(path) else { continue };
+            (model.fresh, model.held) = (true, false);
             for level in &mut model.uses {
                 level.shown = false;
                 for &entity in &level.entities {

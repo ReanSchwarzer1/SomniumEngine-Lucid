@@ -651,10 +651,13 @@ pub struct CellStreamer {
     pub(crate) palette_cold: HashMap<PathBuf, std::time::Instant>,
     pub(crate) palette_checked: Option<std::time::Instant>,
     /// The models of the loaded cells and where each is shown (`SOMNIUM_LEVELS_NEAR`), by canonical source; the ones
-    /// being read for it; how many are wanted and not in; and when the list was last gone through.
+    /// being read for it; the ones to read next, the nearest last; when and from where the list was last gone through,
+    /// and whether it is to be again though the eye stands still.
     pub(crate) levels: HashMap<PathBuf, LevelModel>,
     pub(crate) level_reads: HashMap<PathBuf, LevelRead>,
-    pub(crate) levels_waiting: usize,
+    pub(crate) level_queue: Vec<PathBuf>,
+    pub(crate) levels_eye: Option<glam::Vec3>,
+    pub(crate) levels_again: bool,
     pub(crate) levels_checked: Option<std::time::Instant>,
     pub(crate) levels_released: Option<std::time::Instant>,
     /// Models some of whose meshes did not fit the geometry pool ([`Short`]), uploaded again once they do.
@@ -757,6 +760,9 @@ pub(crate) struct LevelModel {
     pub(crate) uses: Vec<LevelUse>,
     /// It did not read: not asked for again.
     pub(crate) failed: bool,
+    /// Some use of it has no meshes yet; some use has. Either may say yes too often, never no wrongly.
+    pub(crate) fresh: bool,
+    pub(crate) held: bool,
 }
 
 /// One level of one group that draws a model, or (`from` 0 and `to` infinite) anything of a cell outside a level.
@@ -776,8 +782,9 @@ pub(crate) type LevelRead = Receiver<Option<(somnium_asset::LoadedScene, somnium
 
 /// Past [`crate::lod_group::LEVELS_NEAR`], how much farther a model stays in the pool.
 pub(crate) const LEVELS_KEEP: f32 = 100.0;
-/// How often the models' distances are gone through, and how many are read at once for it.
+/// How often at most the models' distances are gone through, after how many metres, and how many are read at once.
 pub(crate) const LEVELS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const LEVELS_STEP: f32 = 8.0;
 pub(crate) const LEVEL_READERS: usize = 8;
 
 /// How far `distance` lies outside a span, metres.
@@ -788,7 +795,25 @@ fn outside(distance: f32, (from, to): (f32, f32)) -> f32 {
 impl LevelModel {
     /// How far the eye is from the nearest place the model shows at, metres: 0 where it does.
     pub(crate) fn out(&self, eye: glam::Vec3) -> f32 {
-        self.uses.iter().map(|u| outside(u.at.distance(eye), (u.from, u.to))).fold(f32::INFINITY, f32::min)
+        let mut nearest = f32::INFINITY;
+        for u in &self.uses {
+            nearest = nearest.min(outside(u.at.distance(eye), (u.from, u.to)));
+            if nearest <= 0.0 {
+                break;
+            }
+        }
+        nearest
+    }
+
+    /// Its meshes are in: the entities that are to be given them.
+    pub(crate) fn show(&mut self) -> Vec<Entity> {
+        (self.fresh, self.held) = (false, true);
+        let mut entities = Vec::new();
+        for level in self.uses.iter_mut().filter(|level| !level.shown) {
+            level.shown = true;
+            entities.extend(level.entities.iter().copied());
+        }
+        entities
     }
 }
 
@@ -1565,6 +1590,24 @@ mod tests {
         assert_eq!((out.get("near.gltf"), out.get("far.gltf")), (Some(&430.0), Some(&0.0)));
         assert_eq!(out.get("door.gltf"), None, "drawn outside a level too: always wanted");
         assert_eq!(levelled_sources(&document, glam::Vec3::new(460.0, 0.0, 0.0)).get("near.gltf"), Some(&0.0));
+    }
+
+    #[test]
+    fn a_model_is_as_near_as_its_nearest_place_and_gives_out_each_entity_once() {
+        let entity = somnium_ecs::World::new().spawn((crate::Name::new("wall"),));
+        let place = |x: f32, shown: bool| LevelUse {
+            cell: 0,
+            at: glam::Vec3::new(x, 0.0, 0.0),
+            from: 0.0,
+            to: 70.0,
+            entities: vec![entity],
+            shown,
+        };
+        let mut model = LevelModel { uses: vec![place(500.0, false), place(300.0, true)], fresh: true, ..Default::default() };
+        assert_eq!(model.out(glam::Vec3::ZERO), 230.0);
+        assert_eq!(model.out(glam::Vec3::new(460.0, 0.0, 0.0)), 0.0);
+        assert_eq!(model.show(), vec![entity], "only the place that had no meshes");
+        assert!(model.held && !model.fresh && model.show().is_empty());
     }
 
     #[test]
