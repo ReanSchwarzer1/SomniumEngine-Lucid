@@ -2566,7 +2566,7 @@ impl SomniumRenderer {
                             crate::material::pool::MATERIAL_FLAG_FAR_GROUND
                         } else {
                             0
-                        },
+                        } | crate::material::pool::water_flag(&mat.name),
                         // Linear, not colour: listed with the data maps above.
                         height_map: resolve_tex(mat.height_map),
                         height_depth: mat.height_depth,
