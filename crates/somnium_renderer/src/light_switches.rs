@@ -30,6 +30,7 @@
 //! | `SOMNIUM_SMOKE_BY_FIRE` | 0 | 1: smoke takes the planet's or the moon's light, and its own fire's (`particle.wgsl`). |
 //! | `SOMNIUM_SMOKE_ROOFED` | 0 | 1: smoke asks the traced scene for its sun and sky, so in a room it takes the room's light; a shader define (`particle.wgsl` `way_open`). |
 //! | `SOMNIUM_HIZ_WHOLE` | 0 | 1: the occlusion tests read every texel under a box, so nothing seen through a doorway is culled (`hiz_read.wgsl`). |
+//! | `SOMNIUM_GI_GROUND_ROOF` | 0 | 1: a traced bounce off a mesh under the terrain sees no sky, so a cellar does not glow with noon (`gi_under_ground`). |
 //! | `SOMNIUM_NIGHT_FILL` | 0 | 0 to 16: with NIGHT_TRACED, that much more of the sky's light where the planet is hidden. |
 //! | `SOMNIUM_DAY_FLAMES` | 0 | 0 to 1: a flame's gain per cd/m2 of sky, so a fire is seen by day (`particle.wgsl`). |
 //! | `SOMNIUM_WATER_NETS` | 0 | 0 to 1: the sun through ripples on a clear bed (`water.wgsl` `light_net`). |
@@ -102,6 +103,8 @@ pub struct LightSwitches {
     pub smoke_roofed: bool,
     /// `SOMNIUM_HIZ_WHOLE=1` (lane engine, 26 Dec 2026); see hiz_read.wgsl `HIZ_WHOLE`.
     pub hiz_whole: bool,
+    /// `SOMNIUM_GI_GROUND_ROOF=1` (lane engine, 26 Dec 2026); see restir_gi.wgsl `GI_GROUND_ROOF`.
+    pub gi_ground_roof: bool,
     /// `SOMNIUM_NIGHT_FILL=<0..16>` (lane engine, 26 Dec 2026); see shading.wgsl `NIGHT_FILL`.
     pub night_fill: f32,
     /// `SOMNIUM_CLIFF_TRUE=1` (lane engine, 25 Dec 2026): no smeared scans on cliffs; see terrain_material.wgsl
@@ -118,7 +121,7 @@ impl Default for LightSwitches {
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
             impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false,
             cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0,
-            smoke_by_night: false, smoke_roofed: false, hiz_whole: false, night_fill: 0.0, cliff_true: false }
+            smoke_by_night: false, smoke_roofed: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false }
     }
 }
 
@@ -151,6 +154,7 @@ const WATER_NETS: &str = "const WATER_NETS: f32 = 0.0;";
 const CLIFF_TRUE: &str = "const CLIFF_TRUE: bool = false;";
 const DAY_FLAMES: &str = "const DAY_FLAMES: f32 = 0.0;";
 const SMOKE_BY_NIGHT: &str = "const SMOKE_BY_NIGHT: bool = false;";
+const GI_GROUND_ROOF: &str = "const GI_GROUND_ROOF: bool = false;";
 const HIZ_WHOLE: &str = "const HIZ_WHOLE: bool = false;";
 const NIGHT_FILL: &str = "const NIGHT_FILL: f32 = 0.0;";
 
@@ -218,6 +222,7 @@ impl LightSwitches {
             smoke_by_night: on("SOMNIUM_SMOKE_BY_FIRE"),
             smoke_roofed: on("SOMNIUM_SMOKE_ROOFED"),
             hiz_whole: on("SOMNIUM_HIZ_WHOLE"),
+            gi_ground_roof: on("SOMNIUM_GI_GROUND_ROOF"),
             night_fill: float("SOMNIUM_NIGHT_FILL", d.night_fill, |v| (0.0..=16.0).contains(&v)),
             cliff_true: on("SOMNIUM_CLIFF_TRUE"),
         }
@@ -236,14 +241,14 @@ impl LightSwitches {
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
             || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.cloud_haze || self.heap_underside
-            || self.shore() || self.day_flames > 0.0 || self.smoke_by_night || self.smoke_roofed || self.hiz_whole || self.night_fill > 0.0 || self.cliff_true
+            || self.shore() || self.day_flames > 0.0 || self.smoke_by_night || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -276,7 +281,8 @@ impl LightSwitches {
             self.smoke_by_night,
             self.night_fill,
             self.smoke_roofed,
-            self.hiz_whole
+            self.hiz_whole,
+            self.gi_ground_roof
         )
     }
 
@@ -305,6 +311,7 @@ impl LightSwitches {
             (self.night_traced, NIGHT_TRACED),
             (self.smoke_by_night, SMOKE_BY_NIGHT),
             (self.hiz_whole, HIZ_WHOLE),
+            (self.gi_ground_roof, GI_GROUND_ROOF),
             (self.fog_traced, FOG_SUN_TRACED),
             (self.fog_sky_traced, FOG_SKY_TRACED),
             (self.gi_plane_test, GI_PLANE_TEST),
@@ -381,6 +388,7 @@ mod tests {
         assert_eq!(RESTIR_GI.matches(GI_HIT_SKY).count(), 1);
         assert_eq!(GTAO.matches(GTAO_STORAGE).count(), 2, "GTAO's raw and denoised targets");
         assert_eq!(RESTIR_GI.matches(GI_SKY_TRACED).count(), 1);
+        assert_eq!(RESTIR_GI.matches(GI_GROUND_ROOF).count(), 1);
         assert_eq!(SHADING.matches(GI_CONTACT_BOUNCE).count(), 1);
         assert_eq!(SHADING.matches(NIGHT_TRACED).count(), 1);
         assert_eq!(VOLUMETRIC.matches(FOG_SUN_TRACED).count(), 1);

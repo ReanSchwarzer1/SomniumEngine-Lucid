@@ -6047,6 +6047,7 @@ impl SomniumRenderer {
                             rt_index_count,
                         );
                         self.raytrace_pass.mark_geometry_dirty(vertex_offset);
+                        self.raytrace_pass.mark_ground(vertex_offset);
                     }
                 }
             }

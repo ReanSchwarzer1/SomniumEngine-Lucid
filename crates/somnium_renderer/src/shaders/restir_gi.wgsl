@@ -161,6 +161,9 @@ const GI_HIT_SKY: f32 = 0.75;
 /// answer (`gi_sky_open`) times GI_HIT_SKY, not GI_HIT_SKY alone, so a closed hall's walls stop glowing with a sky
 /// they cannot see. Off, nothing below changes.
 const GI_SKY_TRACED: bool = false;
+/// `SOMNIUM_GI_GROUND_ROOF=1` (lane engine, 26 Dec 2026, found by places-deep): a mesh hit with the terrain over it
+/// sees no sky (`gi_under_ground`). Given GI_HIT_SKY there, a cellar 20 m down glowed with noon. Off, nothing changes.
+const GI_GROUND_ROOF: bool = false;
 /// How far that ray looks; past it the sky counts as open (a far hill shades no wall's sky that this term can show).
 const GI_SKY_RAY: f32 = 300.0;
 /// The most one escaped ray may count for against the sky's mean (`SOMNIUM_GI_SKY_CAP`): lower, fewer bright grains
@@ -416,6 +419,9 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
     } else if GI_SKY_TRACED {
         seen = GI_HIT_SKY * gi_sky_open(p, n, seed);
     }
+    if GI_GROUND_ROOF && terrain_index < 0 && gi_under_ground(p) {
+        seen = 0.0;
+    }
     let sky = textureSampleLevel(gi_env, gi_env_sampler, n, GI_ENV_ROUGHEST).rgb * (light.ibl_intensity * seen);
     var direct_albedo = albedo;
     if rt_gi_deferred_terrain_albedo && terrain_index >= 0 {
@@ -432,6 +438,16 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
     // `DirectionalLight` in the pool) — the sort of detail that silently costs
     // a factor of 100 000 if assumed rather than checked.
     return direct_albedo * ((1.0 / 3.14159265) * irradiance + sky);
+}
+
+/// Whether the terrain lies more than a metre over `p`: one ray straight up at the terrain's meshes alone (mask 0x8,
+/// raytrace.rs `ground`), the same answer every frame. Where the terrain is cut, over a stair or a cave's mouth, it
+/// lies over nothing.
+fn gi_under_ground(p: vec3<f32>) -> bool {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, accel, RayDesc(0x5u, 0x8u, 1.0, 400.0, p, vec3<f32>(0.0, 1.0, 0.0)));
+    rayQueryProceed(&rq);
+    return rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE;
 }
 
 /// How much of the sky a mesh hit sees, from one cosine ray about its normal (`GI_SKY_TRACED`): 0 where the ray is

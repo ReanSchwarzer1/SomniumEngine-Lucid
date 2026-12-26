@@ -579,6 +579,7 @@ mod tests {
             smoke_by_night: true,
             smoke_roofed: true,
             hiz_whole: true,
+            gi_ground_roof: true,
             night_fill: 3.0,
             cliff_true: true,
         };
