@@ -34,7 +34,6 @@ mod fracture_demo;
 pub use combat_demo::HostEvent;
 
 use glam::Vec3;
-use serde::Serialize;
 use somnium_core::{
     AudioAttenuationModel, AudioEmitterComponent, BuoyantVessel, CameraSettingsComponent, Children,
     Component, ComponentId, ComponentSet, EditorFlags, Engine, EngineConfig, EngineContext,
@@ -106,14 +105,6 @@ struct BoatRuntime {
     initial_position: Vec3,
     initial_rotation: glam::Quat,
     parts: Vec<BoatPart>,
-}
-
-#[derive(Serialize)]
-struct OutlinerEntity {
-    name: String,
-    index: u32,
-    parent: Option<u32>,
-    depth: u32,
 }
 
 // â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”
@@ -3120,77 +3111,6 @@ impl GameApp for HelloGame {
                 }
             }
         }
-
-        // FPS counter
-        ctx.ui.send_message("update_fps", ctx.time.fps());
-
-        // Phase 11.5A-3: Outliner with depth/parent hierarchy (every 60 frames).
-        if ctx.time.frame_count() % 60 == 0 {
-            let entities_payload = build_outliner_payload(ctx);
-            ctx.ui.send_message(
-                "update_outliner",
-                serde_json::json!({ "entities": entities_payload }),
-            );
-        }
-
-        // Phase 11.5C: Selection sync with component details.
-        if let Some(selected) = *ctx.selected_entity {
-            let name_req = ComponentSet::from_ids(vec![ComponentId::of::<Name>()]);
-            let mut display_name = format!("Entity_{}", selected.index());
-            'outer: for archetype in ctx
-                .world
-                .query_archetypes(&name_req, &ComponentSet::empty())
-            {
-                let n_col = archetype.column_index(ComponentId::of::<Name>()).unwrap();
-                for row in 0..archetype.len() {
-                    if archetype.entities()[row] == selected {
-                        let name = unsafe { archetype.column(n_col).get::<Name>(row) };
-                        display_name = name.as_str().to_string();
-                        break 'outer;
-                    }
-                }
-            }
-
-            // Build detailed component data for the inspector.
-            let transform_data = ctx.world.get::<Transform>(selected).map(|t| {
-                let euler = t.rotation.to_euler(glam::EulerRot::XYZ);
-                serde_json::json!({
-                    "translation": [t.translation.x, t.translation.y, t.translation.z],
-                    "rotation":    [euler.0.to_degrees(), euler.1.to_degrees(), euler.2.to_degrees()],
-                    "scale":       [t.scale.x, t.scale.y, t.scale.z],
-                })
-            });
-
-            let light_data = ctx.world.get::<LightComponent>(selected).map(|lc| {
-                serde_json::json!({
-                    "light_type": format!("{:?}", lc.light_type),
-                    "color":      [lc.color.x, lc.color.y, lc.color.z],
-                    "intensity":  lc.intensity,
-                })
-            });
-
-            let mesh_data = ctx.world.get::<MeshComponent>(selected).map(|mc| {
-                serde_json::json!({
-                    "vertex_offset": mc.vertex_offset,
-                    "index_offset":  mc.index_offset,
-                    "index_count":   mc.index_count,
-                })
-            });
-
-            ctx.ui.send_message(
-                "update_selection",
-                serde_json::json!({
-                    "index":     selected.index(),
-                    "name":      display_name,
-                    "transform": transform_data,
-                    "light":     light_data,
-                    "mesh":      mesh_data,
-                }),
-            );
-        } else {
-            ctx.ui
-                .send_message("update_selection", serde_json::Value::Null);
-        }
     }
 
     fn on_render_ui(&mut self, frame: &mut GameUiFrame) {
@@ -3252,94 +3172,6 @@ impl GameApp for HelloGame {
 // â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”
 // Outliner payload builder (Phase 11.5A-3)
 // â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”
-
-fn build_outliner_payload(ctx: &EngineContext) -> Vec<OutlinerEntity> {
-    // Collect name map and parent map.
-    let mut name_map: std::collections::HashMap<u32, String> = Default::default();
-    let mut parent_map: std::collections::HashMap<u32, Option<u32>> = Default::default();
-
-    let name_req = ComponentSet::from_ids(vec![ComponentId::of::<Name>()]);
-    for arch in ctx
-        .world
-        .query_archetypes(&name_req, &ComponentSet::empty())
-    {
-        let n_col = arch.column_index(ComponentId::of::<Name>()).unwrap();
-        for row in 0..arch.len() {
-            let name = unsafe { arch.column(n_col).get::<Name>(row) };
-            let entity = arch.entities()[row];
-            name_map.insert(entity.index(), name.as_str().to_string());
-        }
-    }
-
-    let parent_req = ComponentSet::from_ids(vec![ComponentId::of::<Parent>()]);
-    for arch in ctx
-        .world
-        .query_archetypes(&parent_req, &ComponentSet::empty())
-    {
-        let p_col = arch.column_index(ComponentId::of::<Parent>()).unwrap();
-        for row in 0..arch.len() {
-            let parent = unsafe { arch.column(p_col).get::<Parent>(row) };
-            let entity = arch.entities()[row];
-            // Only record if parent entity is not DANGLING sentinel.
-            if parent.entity != Entity::DANGLING {
-                parent_map.insert(entity.index(), Some(parent.entity.index()));
-            } else {
-                parent_map.insert(entity.index(), None);
-            }
-        }
-    }
-
-    // BFS: roots first, then children in order.
-    let mut depth_map: std::collections::HashMap<u32, u32> = Default::default();
-    let mut result: Vec<OutlinerEntity> = Vec::new();
-
-    // Collect all entity indices, sorted for determinism.
-    let mut all_indices: Vec<u32> = ctx.world.entities().map(|e| e.index()).collect();
-    all_indices.sort_unstable();
-
-    // Roots first.
-    for &idx in &all_indices {
-        if parent_map.get(&idx).copied().flatten().is_none() {
-            depth_map.insert(idx, 0);
-            result.push(OutlinerEntity {
-                name: name_map
-                    .get(&idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Entity_{idx}")),
-                index: idx,
-                parent: None,
-                depth: 0,
-            });
-        }
-    }
-
-    // Children (up to 8 levels deep).
-    for _ in 0..8 {
-        let prev_len = result.len();
-        for &idx in &all_indices {
-            if let Some(Some(p_idx)) = parent_map.get(&idx) {
-                if depth_map.contains_key(p_idx) && !depth_map.contains_key(&idx) {
-                    let d = depth_map[p_idx] + 1;
-                    depth_map.insert(idx, d);
-                    result.push(OutlinerEntity {
-                        name: name_map
-                            .get(&idx)
-                            .cloned()
-                            .unwrap_or_else(|| format!("Entity_{idx}")),
-                        index: idx,
-                        parent: Some(*p_idx),
-                        depth: d,
-                    });
-                }
-            }
-        }
-        if result.len() == prev_len {
-            break;
-        }
-    }
-
-    result
-}
 
 // â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”
 // Phase 16-C — the scripting gate
