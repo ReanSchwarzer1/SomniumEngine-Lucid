@@ -260,10 +260,9 @@ fn pixel_angle() -> f32 {
         out.flutter = tilt / .6981317;
         out.plume = vec4(p.rotation, p.flutter, grow, 0.);
     } else if (p.flags & 64u) != 0u {
-        // A bed of coals (bit 6): a disc lying flat; `uv` is metres across it.
-        let offset = (uv - .5) * p.size;
-        corner = p.position + vec3(offset.x, 0., offset.y);
-        out.uv = offset;
+        // A bed of coals (bit 6) lies on whatever stands there, the mound and the logs' feet: a square facing the eye,
+        // wide enough for the whole of it, whose fragments find the surface behind them (`fs_main`).
+        corner = p.position + (pview.camera_right * (uv.x - .5) + pview.camera_up * (.5 - uv.y)) * p.size * 1.5;
     } else if (p.flags & 128u) != 0u {
         // A spark (bit 7): the streak it draws in its shutter, from where it was to where it is, as wide as it is.
         let travel = p.uv_rect.xyz * p.uv_rect.w;
@@ -293,6 +292,12 @@ fn pixel_angle() -> f32 {
         // nearer, or the bed's floor hides them and the fire hangs on the far rim.
         out.position.z *= out.position.w / max(out.position.w - .25 * p.size * out.flutter, .01);
     }
+    if (p.flags & 64u) != 0u {
+        // Its own depth for the fragment, then nearer than anything it may lie on, or the logs would hide it.
+        out.plume = vec4(out.position.z / out.position.w, p.position);
+        out.flutter = p.size;
+        out.position.z *= out.position.w / max(out.position.w - p.size, out.position.w * .2);
+    }
     out.view_dir = corner - pview.camera_pos;
     out.world = corner;
     out.open = vec2(1.);
@@ -306,7 +311,7 @@ fn pixel_angle() -> f32 {
         }
     }
     //!endif
-    if (p.flags & 64u) == 0u { out.uv = p.uv_rect.xy + uv*p.uv_rect.zw; }
+    out.uv = p.uv_rect.xy + uv*p.uv_rect.zw;
     out.local_uv = uv; out.colour = p.color; out.tip = p.tip_tint;
     out.uv_rect = p.uv_rect;
     out.texture_index = p.texture_index; out.flags = p.flags;
@@ -321,6 +326,8 @@ struct Fragment {
     // Derivatives first, in uniform control flow: a book's level of detail.
     let duv_x = dpdx(in.local_uv);
     let duv_y = dpdy(in.local_uv);
+    let ray_x = dpdx(in.view_dir);
+    let ray_y = dpdy(in.view_dir);
     if (in.flags & 32u) != 0u && in.texture_index >= 0 {
         // A flame's card from its simulated book (bit 5): frame A carried forward along its motion and frame B back,
         // blended; luminance from R, colour from the temperature in G through a blackbody, at the book's peak
@@ -391,39 +398,57 @@ struct Fragment {
         return out;
     }
     if (in.flags & 64u) != 0u {
-        // A bed of coals (bit 6): lumps with a dark crust over cracks glowing at the bed's heat, each lump breathing
-        // slowly, the rim cooler and ashen; emission at the blackbody's own luminance, opaque over the pan's floor.
-        let radius = length(in.local_uv * 2. - 1.);
+        // A bed of coals (bit 6): what stands in it, taken from the scene's depth, turned to embers, char and ash. On the
+        // mound lumps of charcoal, lit in their gaps, under a film of ash; on the logs over it a crazed black char that
+        // glows only at their feet and ends raggedly where the flame no longer reaches them.
         let hot = in.colour.x; let fade = clamp(in.colour.y, 0., 1.); let seed = in.colour.z; let clock = in.colour.w;
-        // Two sizes of lump (wood breaks into coals of every size), warped so no cell edge runs straight.
-        let warp = vec2(flame_noise(in.uv * 31. + seed), flame_noise(in.uv * 31. + seed + 7.3)) - .5;
-        let q = in.uv / .022 + seed * 17. + warp * 1.4;
+        let px = vec2<i32>(in.position.xy);
+        let hit = in.view_dir * (in.plume.x / max(textureLoad(scene_depth, px, 0), 1e-9));
+        let hit_x = (in.view_dir + ray_x) * (in.plume.x / max(textureLoad(scene_depth, px + vec2(1, 0), 0), 1e-9));
+        let hit_y = (in.view_dir + ray_y) * (in.plume.x / max(textureLoad(scene_depth, px + vec2(0, 1), 0), 1e-9));
+        var normal = normalize(cross(hit_y - hit, hit_x - hit) + vec3(0., 1e-9, 0.));
+        if dot(normal, hit) > 0. { normal = -normal; }
+        let world = pview.camera_pos + hit;
+        let at = world - in.plume.yzw;
+        let reach = in.flutter * .5;
+        let radius = length(at.xz) / reach;
+        let high = at.y / reach;
+        // On the logs the pattern climbs with them.
+        let q0 = at.xz + at.y * vec2(.31, .83);
+        let rag = flame_noise(q0 * 34. + seed) * .6 + flame_noise(q0 * 90. + seed) * .4;
+        let on_log = smoothstep(.08, .16, high);
+        // A log scorches over a hand's breadth before it is char.
+        let coverage = (1. - smoothstep(0., mix(.1, .45, on_log), radius - .84 - .16 * rag + .34 * on_log))
+            * (1. - smoothstep(0., .4, high - 1.2 - .5 * rag)) * smoothstep(-.6, -.5, high);
+        if coverage <= 0. { discard; }
+        // Lumps of 3 cm, warped so no edge runs straight; on a log the char's own finer cracks.
+        let warp = vec2(flame_noise(q0 * 31. + seed), flame_noise(q0 * 31. + seed + 7.3)) - .5;
+        let q = q0 / mix(.032, .018, on_log) + seed * 17. + warp * .9;
         let c = coal_cells(q);
-        let c2 = coal_cells(q * 2.3 + 5.1);
-        // A gap glows only where the lumps on either side are hot enough: about a third of the gaps, unevenly.
-        let gap = 1. - smoothstep(0., .07 + .05 * flame_noise(q * 3.), c.y - c.x);
-        let gap_hot = smoothstep(.45, .8, flame_noise(q * .7 + seed * 3.)) * gap;
+        let c2 = coal_cells(q * 2.7 + 5.1);
+        let edge = c.y - c.x;
+        let gap = 1. - smoothstep(.02, .22, edge);
         let breath = 1. + .05 * sin(clock * .45 * 6.2831853 + c.z * 6.2831853) + .03 * sin(clock * 1.7 + c.z * 40.);
-        // Most lumps are black-crusted (750-950 K, barely glowing); a few are hot right through.
-        let heat = pow(c.z, 3.) * .8 + .2 * c2.z;
-        var temperature = mix(780., hot - 60., heat) * breath;
-        temperature = mix(temperature, hot + 30., gap_hot);
-        temperature -= 220. * smoothstep(.5, 1., radius);
-        let crust = smoothstep(.25, .75, flame_noise(q * 2.3 + seed)) * (1. - gap_hot) * (1. - .8 * heat);
-        let emissivity = mix(.9, .05, crust);
-        let coverage = (1. - smoothstep(.86, 1., radius)) * soft_depth(in, .003);
-        var rgb = blackbody_rgb(temperature) * (emissivity * blackbody_cd(temperature) * fade * fire_eye());
-        // What is not hot is seen by light: black char, and the grey ash that lies in the gaps and covers the rim, under
-        // the sun, the sky and the flame over it (a wood fire's 1,000 cd/m2 fills about a steradian there).
-        let ashen = smoothstep(.42, .7, flame_noise(in.uv * 23. + seed * 5.) * .55 + .45 * flame_noise(in.uv * 90. + seed) + .35 * smoothstep(.35, 1., radius) - .15 * heat);
-        let albedo = mix(vec3(.028, .025, .023), vec3(.36, .34, .32) * (.7 + .5 * c2.z), ashen);
-        rgb *= 1. - .85 * ashen;
-        var light = vec3(1., .5, .17) * (900. * fade * fire_eye() * (1. - .6 * radius));
+        // The middle glows, the rim is dying; a lump in four is hot right through, the rest only where they touch.
+        let draught = 1. - smoothstep(.35, 1.05, radius + .35 * (flame_noise(q * .45 + seed * 3.) - .5));
+        let through = smoothstep(.45, .9, c.z) * draught;
+        let glow = max(gap * draught, through * (.75 + .25 * c2.z)) * (1. - smoothstep(.04, .3, high));
+        let temperature = mix(760., hot + 90., glow) * breath;
+        var rgb = blackbody_rgb(temperature) * (.9 * glow * blackbody_cd(temperature) * fade * fire_eye());
+        // What is not hot is seen by light: black char, and grey ash in flakes on the lumps' tops, thick toward the rim.
+        let flakes = smoothstep(.5, .75, .5 * c2.z + .5 * rag + .3 * smoothstep(.4, 1., radius));
+        let ashen = flakes * smoothstep(.15, .7, normal.y) * smoothstep(.05, .3, edge) * (1. - .9 * glow) * (1. - .8 * on_log);
+        let albedo = mix(vec3(.042, .039, .037), vec3(.42, .43, .44) * (.6 + .6 * c2.z), ashen);
+        // Each lump is a dome: its sides turn away from the flame over the middle and from the sky, its gaps are deep.
+        let dome = mix(.35, 1., smoothstep(0., .45, edge));
+        let to_flame = normalize(vec3(0., reach * .7, 0.) - at);
+        var light = vec3(1., .5, .17) * (900. * fade * fire_eye() * (.15 + .85 * max(dot(normal, to_flame), 0.)) * (1. - .5 * min(radius, 1.)));
         if sky_on.x > 0.5 {
             let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
-            light += sun.color * (max(normalize(sun.direction).y, 0.) * sun_seen(in.world, length(in.view_dir))) + up * (3.14159265 * sun.ibl_intensity);
+            light += sun.color * (max(dot(normal, normalize(sun.direction)), 0.) * sun_seen(world, length(hit)))
+                + up * (3.14159265 * sun.ibl_intensity * (.5 + .5 * normal.y));
         }
-        rgb += albedo * light * .3183099;
+        rgb += albedo * light * (.3183099 * dome);
         out.colour = vec4(rgb * coverage, coverage);
         out.reactive = vec4(coverage, 0., 0., 0.);
         return out;
