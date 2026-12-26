@@ -15596,6 +15596,8 @@ mod story_host;
 
 #[path = "app_cell_streaming.rs"]
 mod cell_streaming_host;
+#[path = "app_level_streaming.rs"]
+mod level_streaming_host;
 #[path = "app_prop_sets.rs"]
 mod prop_sets_host;
 #[path = "app_editing.rs"]

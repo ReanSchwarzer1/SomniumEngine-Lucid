@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Main-thread time a frame gives streaming once it has done one piece.
-const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+pub(super) const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 /// The longest a first fill may hold the frame before the rest streams in as usual: 90 seconds. Launches where settled
 /// counts and playable does not (looks, films) set `SOMNIUM_FIRST_FILL_SECONDS`, about 240-300: the fill reads with every
 /// reader and nothing drawn, and ends by itself once nothing is left to read.
@@ -197,9 +197,17 @@ impl<G: GameApp> Engine<G> {
         } else {
             self.pump_cell_reads(settings.cells_per_frame.max(1) as usize);
         }
+        if let Some(eye) = focus.filter(|_| *crate::lod_group::LEVELS_NEAR > 0.0) {
+            self.zone_begin("Cell levels");
+            self.stream_levels(eye);
+            self.zone_end();
+        }
 
         // Nothing is being read: the decoded images the readers shared are let go.
-        if self.cell_streamer.reading.is_empty() && self.palette_reads.is_empty() {
+        if self.cell_streamer.reading.is_empty()
+            && self.palette_reads.is_empty()
+            && self.cell_streamer.level_reads.is_empty()
+        {
             somnium_asset::share_decoded_images(0);
         }
 
@@ -370,7 +378,7 @@ impl<G: GameApp> Engine<G> {
                 break;
             }
             if self.cell_streamer.may_read(index, now) {
-                self.start_cell_read(index);
+                self.start_cell_read(index, focus);
                 started += 1;
             }
         }
@@ -382,7 +390,7 @@ impl<G: GameApp> Engine<G> {
 
     /// Start a cell's reader: parse it, then decode and prepare each source it needs that is not uploaded yet, side
     /// by side as the gate gives turns, then read and bake its ground.
-    fn start_cell_read(&mut self, index: usize) {
+    fn start_cell_read(&mut self, index: usize, eye: Option<glam::Vec3>) {
         let path = self.cell_streamer.cells[index].file.clone();
         let root = self.config.project_root.clone();
         let uploaded = self.imported_uploads.source_paths();
@@ -399,11 +407,18 @@ impl<G: GameApp> Engine<G> {
             let document = match crate::scene_file::read(&path) {
                 Ok((_, document)) => document,
                 Err(error) => {
-                    let _ = send.send(Piece::Cell(Err(format!("{}: {error}", path.display())), Vec::new()));
+                    let failed = Err(format!("{}: {error}", path.display()));
+                    let _ = send.send(Piece::Cell(failed, Vec::new(), HashSet::new()));
                     return;
                 }
             };
             let project = root.as_deref().map(crate::authoring::project::ProjectPaths::open);
+            // Models that levels alone draw may wait until the eye is near enough (`SOMNIUM_LEVELS_NEAR`).
+            let near = *crate::lod_group::LEVELS_NEAR;
+            let mut levelled = match eye {
+                Some(eye) if near > 0.0 && drawing => cells::levelled_sources(&document, eye),
+                _ => HashMap::new(),
+            };
             let needed: Vec<(PathBuf, HashSet<usize>)> = cells::sources_of(&document)
                 .into_iter()
                 .filter(|_| drawing)
@@ -415,8 +430,12 @@ impl<G: GameApp> Engine<G> {
                     };
                     // One that does not resolve is the install's to report, as a scene open would.
                     let resolved = resolved.ok()?;
+                    if levelled.contains_key(&source) && cells::names_a_flame(&resolved) {
+                        levelled.remove(&source);
+                    }
                     let known = resolved.canonicalize().is_ok_and(|canonical| uploaded.contains(&canonical));
-                    (!known).then_some((resolved, parts))
+                    let far = levelled.get(&source).is_some_and(|&out| out > near);
+                    (!known && !far).then_some((resolved, parts))
                 })
                 .collect();
             // Side by side: each worker takes the next source and a turn at the gate, which it keeps until this
@@ -463,7 +482,7 @@ impl<G: GameApp> Engine<G> {
                     (terrain.saved_id, read)
                 })
                 .collect();
-            let _ = send.send(Piece::Cell(Ok(document), terrains));
+            let _ = send.send(Piece::Cell(Ok(document), terrains, levelled.into_keys().collect()));
         });
         self.cell_streamer.reading.insert(index, receive);
     }
@@ -491,7 +510,7 @@ impl<G: GameApp> Engine<G> {
                         cells::free_elsewhere(scene);
                         self.cell_streamer.spent[0] += uploading.elapsed();
                     }
-                    Ok(Piece::Cell(parsed, terrains)) => {
+                    Ok(Piece::Cell(parsed, terrains, levelled)) => {
                         pieces += 1;
                         installed += 1;
                         finished = true;
@@ -507,7 +526,7 @@ impl<G: GameApp> Engine<G> {
                             }
                             (parsed, _) => {
                                 let installing = std::time::Instant::now();
-                                let installed = parsed.and_then(|document| self.install_cell(index, &document, terrains));
+                                let installed = parsed.and_then(|document| self.install_cell(index, &document, terrains, &levelled));
                                 self.cell_streamer.spent[1] += installing.elapsed();
                                 if let Err(error) = installed {
                                     warn!(%error, cell = index, "streamed cell skipped");
@@ -536,7 +555,7 @@ impl<G: GameApp> Engine<G> {
 
     /// A decoded, prepared source: its GPU writes, into the same cache a scene open uses. Another cell's reader may
     /// have brought it first; then this one is dropped.
-    fn upload_streamed_source(
+    pub(super) fn upload_streamed_source(
         &mut self,
         path: &Path,
         parts: &HashSet<usize>,
@@ -693,6 +712,7 @@ impl<G: GameApp> Engine<G> {
         index: usize,
         document: &serde_json::Value,
         terrains: Vec<(u32, Result<TerrainSidecar, String>)>,
+        levelled: &HashSet<String>,
     ) -> Result<(), String> {
         // A tile whose ground could not be read fails whole, before anything of it spawns (`pump_cell_reads` reads
         // such a cell again before it gets here).
@@ -711,10 +731,14 @@ impl<G: GameApp> Engine<G> {
         let report = report.map_err(|error| error.to_string())?;
         self.zone_begin("Cell sources");
         // Which uploads this cell keeps alive (for eviction once no loaded cell draws them).
-        let sources: Vec<PathBuf> = cells::sources_of(document)
-            .into_keys()
-            .filter_map(|source| self.imported_source_path(&source).ok()?.canonicalize().ok())
+        let drawn = cells::sources_of(document);
+        let named: HashMap<String, PathBuf> = drawn
+            .keys()
+            .filter_map(|source| Some((source.clone(), self.imported_source_path(source).ok()?.canonicalize().ok()?)))
             .collect();
+        let mut sources: Vec<PathBuf> = named.values().cloned().collect();
+        sources.sort_unstable();
+        sources.dedup();
         for source in &sources {
             *self.cell_streamer.source_users.entry(source.clone()).or_default() += 1;
             self.cell_streamer.cold.remove(source);
@@ -732,7 +756,13 @@ impl<G: GameApp> Engine<G> {
         self.cell_streamer.spent[3] += step.elapsed();
         let step = std::time::Instant::now();
         self.zone_begin("Cell GPU restore");
-        self.restore_entity_gpu(&report.entities);
+        if *crate::lod_group::LEVELS_NEAR > 0.0 {
+            let away = self.track_levels(index, &report.entities, &drawn, &named, levelled);
+            let near: Vec<Entity> = report.entities.iter().copied().filter(|e| !away.contains(e)).collect();
+            self.restore_entity_gpu(&near);
+        } else {
+            self.restore_entity_gpu(&report.entities);
+        }
         self.zone_end();
         self.cell_streamer.spent[4] += step.elapsed();
         let step = std::time::Instant::now();
@@ -919,6 +949,12 @@ impl<G: GameApp> Engine<G> {
         }
         let now = std::time::Instant::now();
         for source in self.cell_streamer.cell_sources.remove(&index).unwrap_or_default() {
+            if let Some(model) = self.cell_streamer.levels.get_mut(&source) {
+                model.uses.retain(|shown| shown.cell != index);
+                if model.uses.is_empty() {
+                    self.cell_streamer.levels.remove(&source);
+                }
+            }
             let users = self.cell_streamer.source_users.entry(source.clone()).or_default();
             *users = users.saturating_sub(1);
             if *users == 0 {
@@ -945,9 +981,7 @@ impl<G: GameApp> Engine<G> {
     // on this thread as the cell installs (as after the half minute). Pin the readers' sources if that stall shows.
     fn evict_cold_sources(&mut self) {
         let now = std::time::Instant::now();
-        let pressed = self.renderer.as_ref().is_some_and(|renderer| {
-            cells::pool_pressed(renderer.geometry.extent_bytes(), renderer.geometry.live_bytes(), *cells::POOL_KEEP_FREE)
-        });
+        let pressed = self.pool_pressed();
         self.evict_cold_palette(pressed);
         if self.cell_streamer.cold.is_empty() {
             self.retry_short_source();
@@ -968,15 +1002,7 @@ impl<G: GameApp> Engine<G> {
         }
         self.cell_streamer.last_eviction = Some(now);
         // The scene's own entities' sources stay (one scan per batch, which is rare).
-        let pinned: HashSet<PathBuf> = self
-            .world
-            .entities_with::<crate::ImportedMesh>()
-            .filter(|e| self.world.get::<Streamed>(*e).is_none())
-            .filter_map(|e| self.world.get::<crate::ImportedMesh>(e).map(|m| m.source.clone()))
-            .collect::<HashSet<String>>()
-            .into_iter()
-            .filter_map(|source| self.imported_source_path(&source).ok()?.canonicalize().ok())
-            .collect();
+        let pinned = self.scene_sources();
         for source in &due {
             self.cell_streamer.cold.remove(source);
             self.cell_streamer.source_users.remove(source);
@@ -988,9 +1014,28 @@ impl<G: GameApp> Engine<G> {
         }
     }
 
+    /// The canonical sources the scene's own (unstreamed) entities draw.
+    pub(super) fn scene_sources(&self) -> HashSet<PathBuf> {
+        self.world
+            .entities_with::<crate::ImportedMesh>()
+            .filter(|e| self.world.get::<Streamed>(*e).is_none())
+            .filter_map(|e| self.world.get::<crate::ImportedMesh>(e).map(|m| m.source.clone()))
+            .collect::<HashSet<String>>()
+            .into_iter()
+            .filter_map(|source| self.imported_source_path(&source).ok()?.canonicalize().ok())
+            .collect()
+    }
+
+    /// Whether less of the geometry pool is free than `SOMNIUM_POOL_KEEP_FREE` asks.
+    pub(super) fn pool_pressed(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|renderer| {
+            cells::pool_pressed(renderer.geometry.extent_bytes(), renderer.geometry.live_bytes(), *cells::POOL_KEEP_FREE)
+        })
+    }
+
     /// Give back the uploads of these canonical sources, waiting for the GPU once: how many sources had any, and the
     /// meshes and textures released.
-    fn release_sources(&mut self, sources: Vec<PathBuf>) -> (usize, usize, usize) {
+    pub(super) fn release_sources(&mut self, sources: Vec<PathBuf>) -> (usize, usize, usize) {
         let (mut meshes, mut materials) = (Vec::new(), Vec::new());
         let mut released = 0;
         for source in sources {

@@ -2221,7 +2221,10 @@ impl<G: GameApp> Engine<G> {
         // Objects whose model failed to load: they keep their source and draw nothing.
         let mut drawing_nothing: BTreeMap<String, usize> = BTreeMap::new();
         for (entity, source, mesh) in &imported {
-            if mesh.is_none() && self.world.get::<crate::ImportedMesh>(*entity).is_some() {
+            // A streamed level too far to be shown has no mesh yet (`SOMNIUM_LEVELS_NEAR`): no fault.
+            let away = *crate::lod_group::LEVELS_NEAR > 0.0
+                && self.world.get::<crate::cell_streaming::Streamed>(*entity).is_some();
+            if mesh.is_none() && !away && self.world.get::<crate::ImportedMesh>(*entity).is_some() {
                 *drawing_nothing.entry(source.clone()).or_default() += 1;
             }
         }
