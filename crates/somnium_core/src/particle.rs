@@ -550,11 +550,12 @@ pub(crate) fn simulate_particles_reflected(
                 aspect: emitter.aspect.clamp(0.01, 100.0),
                 // An untextured flame tongue reads no atlas: it takes its seed and age, for its turbulence.
                 // A fire's smoke (`flame` and `lit` at once) takes the light its fire throws on it: `tip_tint` is the
-                // fire in candela, and a white puff at `d` metres scatters it evenly, I / (4 pi d^2).
+                // fire in candela, and a white puff at `d` metres scatters it evenly, I / (4 pi d^2). Then its seed, by
+                // which the shader tears it.
                 uv_rect: if emitter.flame && emitter.lit && emitter.texture_slot < 0 {
                     let from = if emitter.local_space { p.position } else { p.position - origin };
                     let light = emitter.tip_tint / (4.0 * std::f32::consts::PI * (from.length_squared() + 0.15));
-                    [light.x, light.y, light.z, 0.0]
+                    [light.x, light.y, light.z, p.rotation_seed]
                 } else if emitter.flame && emitter.texture_slot < 0 {
                     [p.rotation_seed, p.age, 0.0, 0.0]
                 } else {

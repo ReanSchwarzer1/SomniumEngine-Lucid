@@ -118,7 +118,7 @@ struct Fragment {
 }
 @fragment fn fs_main(in: Out) -> Fragment {
     var sprite = vec4(1.);
-    // Lit and a flame at once (bits 3 and 4): the smoke of a fire, a soft disc whose `uv_rect` holds the light its own
+    // Lit and a flame at once (bits 3 and 4): the smoke of a fire, a torn puff whose `uv_rect` holds the light its own
     // fire throws on it (somnium_core particle.rs), in cd/m2 for a white puff.
     let by_fire = (in.flags & 24u) == 24u;
     if in.texture_index >= 0 {
@@ -152,6 +152,15 @@ struct Fragment {
         let core = (1. - smoothstep(0., half * .55 + .001, abs(x))) * (1. - smoothstep(.15, .75, hh));
         let hot = mix(vec3(1., .5, .26), vec3(1.45, 1.4, 1.55), core);
         sprite = vec4(hot * (.75 + .5 * n2), edge);
+    } else if by_fire {
+        // A puff of smoke, torn by three sizes of noise and never the disc it is drawn on; no two alike (`uv_rect.w`).
+        let seed = in.uv_rect.w * 17.3 + 40.;
+        let at = in.local_uv - .5;
+        let q = at * vec2(1., -1.);
+        let n = .55 * flame_noise(q * 3. + vec2(seed, -seed)) + .3 * flame_noise(q * 7. + vec2(-seed, seed * 1.7))
+            + .15 * flame_noise(q * 15. + vec2(seed * 2.1, seed));
+        let inside = max(1. - 4. * dot(at, at), 0.);
+        sprite.a = inside * smoothstep(.36, .72, n + .22 * inside);
     } else {
         sprite.a = 1. - smoothstep(.2,.5,distance(in.local_uv,vec2(.5)));
     }

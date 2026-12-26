@@ -30,11 +30,24 @@ fn smoke_by_fire() -> bool {
     *ON.get_or_init(|| std::env::var("SOMNIUM_SMOKE_BY_FIRE").as_deref() == Ok("1"))
 }
 
-/// A fire's smoke by its radius in metres: (its share of a bonfire's, width at birth, width at the end, life in seconds).
-/// A fire 0.3 m in radius or wider smokes as every fire did before.
-fn smoke_size(radius: f32) -> (f32, f32, f32, f32) {
+/// The smoke of a fire `radius` metres wide whose smoke travels at `speed` m/s: (how strong, width at birth, width at the
+/// end, life in seconds). Seven thin puffs a second, each wide enough to reach the next: discs of 0.5 five a second lay
+/// ten deep and made a solid beam, and in a wind a row of dots (the lead, 26 Dec 2026).
+fn smoke_size(radius: f32, speed: f32) -> (f32, f32, f32, f32) {
     let share = (radius / 0.3).clamp(0.0, 1.0);
-    (share, (radius * 2.0).max(0.08 + 0.17 * share), (radius * 6.0).clamp(0.35, 1.8), 2.5 + 4.5 * share)
+    let born = (radius * 1.6).max(0.08 + 0.12 * share).max(1.3 * speed / SMOKE_RATE);
+    (0.17 * (0.6 + 0.4 * share), born, (radius * 8.0).clamp(0.5, 2.4).max(born * 2.2), 3.0 + 3.5 * share)
+}
+/// Puffs a second.
+const SMOKE_RATE: f32 = 7.0;
+/// How much of its fire's light a puff shows, over an even scattering: smoke throws light on, and the flame under it
+/// is far nearer than the lamp's one point says.
+const SMOKE_GLARE: f32 = 3.0;
+
+/// How a column wanders, m/s, at `time`: each puff leaves a little to one side of the last and a little faster or slower.
+fn smoke_sway(time: f32) -> Vec3 {
+    let side = |t: f32| 0.16 * (0.6 * (t * 1.7).sin() + 0.4 * (t * 3.9 + 1.3).sin());
+    Vec3::new(side(time), 0.12 + 0.08 * (time * 2.3 + 0.7).sin(), side(time * 1.13 + 40.0))
 }
 
 /// `SOMNIUM_FLAME_GLARE=1`: a lamp's or a candle's glow is the eye's tight glare round the flame, twice the flame's
@@ -78,6 +91,9 @@ struct Burning {
     open: bool,
     /// Under a roof (see [`roofed`]): no wind moves its smoke or embers.
     roofed: bool,
+    /// Its radius in the world, metres, and its own place in the smoke's wandering.
+    radius: f32,
+    seed: f32,
 }
 
 /// A fire under a roof: its place is a building's inside (the city's hero interiors, `<place>_interior`) or names it a
@@ -239,7 +255,9 @@ impl Fires {
                 let drift = if drift.length() < 0.25 { drift.try_normalize().unwrap_or(glam::Vec2::X) * 0.25 } else { drift };
                 emitter.velocity_bias = [drift.x, 0.0, drift.y];
                 if smoke_by_fire() {
-                    emitter.tip_tint = glare;
+                    emitter.tip_tint = glare * SMOKE_GLARE;
+                    emitter.velocity_bias = (Vec3::from(emitter.velocity_bias) + smoke_sway(time + fire.seed * 60.0)).to_array();
+                    (_, emitter.size_start, emitter.size_end, _) = smoke_size(fire.radius, drift.length().hypot(0.57));
                 }
             }
             if let Some(embers) = fire.embers
@@ -384,7 +402,7 @@ fn burn(
         emitters.push(sparks);
         embers = Some(sparks);
         // A column of grey-brown smoke, lit by the sun and the sky: it rises, widens, thins and leans with the wind.
-        let (share, born, wide, life) = if smoke_by_fire() { smoke_size(radius) } else { (1.0, (radius * 2.0).max(0.25), 1.8, 7.0) };
+        let (born, wide, life) = ((radius * 2.0).max(0.25), 1.8, 7.0);
         let smoke = ParticleEmitter {
             lit: true,
             max_particles: 40,
@@ -398,23 +416,31 @@ fn burn(
             rotation_spread: 3.1,
             color_over_life: ramp(&[
                 (0.0, [0.03, 0.028, 0.025, 0.0]),
-                (0.1, [0.035, 0.031, 0.028, 0.55 * share]),
-                (0.45, [0.1, 0.095, 0.085, 0.35 * share]),
+                (0.1, [0.035, 0.031, 0.028, 0.55]),
+                (0.45, [0.1, 0.095, 0.085, 0.35]),
                 (1.0, [0.16, 0.15, 0.14, 0.0]),
             ]),
             spawn_accum: seed,
             ..Default::default()
         };
-        // Wood smoke is grey, not soot: at the albedos above it was a black beam against any sky. Lit by its own fire.
+        // Wood smoke is grey, not soot: at the albedos above it was a black beam against any sky. Lit by its own fire,
+        // torn by the shader, and nearly gone well before its life is.
         let smoke = if smoke_by_fire() {
+            let (thick, born, wide, life) = smoke_size(radius, 0.6);
             ParticleEmitter {
                 flame: true,
+                max_particles: 48,
+                spawn_rate: SMOKE_RATE,
+                lifetime: life,
+                size_start: born,
+                size_end: wide,
                 tip_tint: Vec3::ZERO,
                 color_over_life: ramp(&[
-                    (0.0, [0.12, 0.11, 0.1, 0.0]),
-                    (0.1, [0.14, 0.13, 0.115, 0.55 * share]),
-                    (0.45, [0.3, 0.285, 0.26, 0.35 * share]),
-                    (1.0, [0.42, 0.4, 0.37, 0.0]),
+                    (0.0, [0.22, 0.21, 0.19, 0.0]),
+                    (0.15, [0.22, 0.21, 0.19, thick]),
+                    (0.35, [0.25, 0.24, 0.22, 0.62 * thick]),
+                    (0.7, [0.29, 0.275, 0.25, 0.2 * thick]),
+                    (1.0, [0.29, 0.275, 0.25, 0.0]),
                 ]),
                 ..smoke
             }
@@ -547,7 +573,7 @@ fn burn(
         let lamp = LampComponent { switched: true, flicker: if open { 0.45 } else { 0.15 } };
         Some(child(world, "fire: light", height * 0.6, None, Some((light, lamp))))
     });
-    Burning { carrier, spot, made, emitters, smoke, glow: glowing, embers, light, lit: None, open, roofed }
+    Burning { carrier, spot, made, emitters, smoke, glow: glowing, embers, light, lit: None, open, roofed, radius, seed }
 }
 
 #[cfg(test)]
@@ -575,9 +601,15 @@ mod tests {
 #[cfg(test)]
 mod smoke_tests {
     #[test]
-    fn a_bonfire_smokes_as_before_and_a_torch_far_less() {
-        assert_eq!(super::smoke_size(0.3), (1.0, 0.6, 1.8, 7.0));
-        let (share, born, wide, life) = super::smoke_size(0.05);
-        assert!(share < 0.2 && born < 0.15 && wide <= 0.35 && life < 3.5);
+    fn smoke_is_thin_and_neither_a_beam_nor_a_row_of_dots() {
+        for (radius, speed) in [(0.05, 0.6), (0.05, 3.0), (0.3, 0.6), (0.3, 3.0)] {
+            let (thick, born, wide, life) = super::smoke_size(radius, speed);
+            assert!(born > speed / super::SMOKE_RATE && wide > born, "each puff reaches the next");
+            assert!(life * super::SMOKE_RATE <= 48.0, "the emitter's cap never breaks the column");
+            // Straight through the middle, every puff there at its full strength: still see-through.
+            let deep = (born * super::SMOKE_RATE / speed).ceil();
+            assert!((1.0 - thick).powf(deep) > 0.25, "{radius} {speed}: {deep} puffs of {thick}");
+        }
+        assert!(super::smoke_size(0.05, 0.6).0 < super::smoke_size(0.3, 0.6).0);
     }
 }
