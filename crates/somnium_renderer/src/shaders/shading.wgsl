@@ -3809,7 +3809,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Far ground keeps its own baked snow (snow.wgsl's `snow_far_ground`).
 //!if DEEP_SNOW
     // The winter country's snow (snow_deep.wgsl); the same as below wherever that is not.
-    if snow_params.p0.x > 0.5 {
+    // Never on what a living body is or wears (`MATERIAL_FLAG_WORN`): he moves, and is warm.
+    if snow_params.p0.x > 0.5 && (material.flags & 512u) == 0u {
         // Fires melt it (`snow_melted`), and what glows itself is too hot for it.
         snow_pixel = in.clip_pos.xy;
         snow_glows = select(0.0, 1.0, material.emissive_map < 0 && material.emissive_r > 0.5);
@@ -3838,7 +3839,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
     }
 //!else
-    if snow_params.p0.x > 0.5 && material.alpha_cutoff <= 0.0
+    if snow_params.p0.x > 0.5 && material.alpha_cutoff <= 0.0 && (material.flags & 512u) == 0u
         && (snow_far_ground || (material.flags & 64u) == 0u) {
         surface = apply_snow(surface, hit_point, geo_normal);
     }
