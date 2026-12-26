@@ -3827,6 +3827,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), snow_colour(), card_snow);
             surface.roughness = mix(surface.roughness, 0.75, card_snow);
         } else {
+            snow_water = (material.flags & 256u) != 0u;
             surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, material.terrain_index >= 0,
                                       (material.flags & 64u) != 0u,
                                       select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), material.terrain_index >= 0));
