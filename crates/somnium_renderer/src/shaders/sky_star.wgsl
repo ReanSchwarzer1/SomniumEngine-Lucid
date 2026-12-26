@@ -96,7 +96,7 @@ fn star_turn(yaw: f32, pitch: f32, roll: f32) -> mat3x3<f32> {
 
 const ROCK_SEED: u32 = 7300u;
 const STAR_PIECE: vec2<f32> = vec2<f32>(1.46, -0.66);          // the torn piece's place
-const STAR_PIECE_HUE: vec3<f32> = vec3<f32>(1.15, 0.74, 0.62);
+const STAR_PIECE_HUE: vec3<f32> = vec3<f32>(1.20, 0.49, 0.35);
 const STAR_OPEN: vec3<f32> = vec3<f32>(0.36, 0.02, -0.933);    // the wound toward the eye
 const STAR_TORN: vec3<f32> = vec3<f32>(0.885, -0.36, -0.295);  // the bite out of its side, where the piece came from
 const STAR_ALONG: vec2<f32> = vec2<f32>(0.941, 0.338);         // the ring's long axis on the sky
@@ -110,7 +110,7 @@ fn star_pose(t: f32) -> mat3x3<f32> {
 
 /// How far into the wound the direction `n` lies: over 0 inside it. Its edge is torn at every size.
 fn star_wound(n: vec3<f32>) -> f32 {
-    let rag = 0.24 * star_fbm(n * 2.1 + 2.0, 2) + 0.17 * (star_ridge(n * 4.3 + 9.0, 4) - 0.45);
+    let rag = 0.26 * star_fbm(n * 2.1 + 2.0, 2) + 0.09 * (star_ridge(n * 4.3 + 9.0, 3) - 0.45) + 0.05 * star_fbm(n * 9.0, 3);
     let deep = max(dot(n, STAR_OPEN) - 0.80, dot(n, STAR_TORN) - 0.70);
     return deep + rag * (1.0 - 0.75 * smoothstep(0.02, 0.12, deep));     // no islands in its middle
 }
@@ -122,7 +122,7 @@ fn star_reach(n: vec3<f32>) -> f32 {
         return 1.0;
     }
     let shelf = star_ridge(n * 3.4 + 21.0, 5) - 0.42;
-    return 1.0 - 0.12 * smoothstep(0.0, 0.02, w) - 0.56 * smoothstep(0.01, 0.30, w) + 0.38 * shelf * smoothstep(0.0, 0.10, w);
+    return 1.0 - 0.10 * smoothstep(0.0, 0.11, w) - 0.56 * smoothstep(0.03, 0.34, w) + 0.26 * shelf * smoothstep(0.02, 0.16, w);
 }
 
 /// The heat of the whole face at `n`: mottled at every size, brighter fields and dark ones, a few fissures from the wound.
@@ -131,14 +131,14 @@ fn star_face(n: vec3<f32>, facing: f32, t: f32, w: f32) -> f32 {
     let q = n + 0.10 * flow;
     let broad = star_fbm(q * 1.7 + 8.0, 3);
     let mid = star_fbm(q * 6.5 + vec3<f32>(0.0, 0.0, t * 0.02), 4);
-    let threads = star_ridge(q * 13.0 + 0.5 * mid + vec3<f32>(0.0, t * 0.03, 0.0), 4);
+    let threads = star_ridge(q * 21.0 + 1.1 * mid + vec3<f32>(0.0, t * 0.03, 0.0), 3);
     let busy = smoothstep(0.12, 0.45, broad);
-    var h = 0.95 + 0.24 * broad + 0.20 * mid + (0.20 + 0.30 * busy) * (threads - 0.45);
+    var h = 0.95 + 0.24 * broad + 0.20 * mid + (0.10 + 0.16 * busy) * (threads - 0.45);
     // Cooler where matter was lost: it dims toward the wound, along dark rifts.
     let near = smoothstep(-0.42, 0.0, w);
     let split = abs(star_fbm(q * 2.7 + 31.0, 5));
-    h -= 0.20 * near * smoothstep(0.10, 0.0, split);
-    h += 0.22 * smoothstep(-0.035, 0.0, w);
+    h -= 0.13 * near * smoothstep(0.26, 0.0, split);
+    h -= 0.34 * smoothstep(-0.17, 0.0, w + 0.13 * broad + 0.10 * mid);
     // The limb: we look through higher, cooler gas.
     return h - 0.34 * pow(1.0 - facing, 1.8);
 }
@@ -243,7 +243,7 @@ fn star_torn(q: vec3<f32>) -> f32 {
     let n = out / length(out);
     let ball = length(q + n * 0.62) - 1.0 - 0.012 * star_noise(q * 9.0);
     let f = q - n * dot(q, n);
-    let broken = 0.05 - dot(q, n) - 0.30 * star_fbm(f * 2.3 + 4.0, 3) + 0.26 * (star_ridge(q * 3.6 + 7.0, 4) - 0.42) - 0.35 * dot(f, f);
+    let broken = 0.05 - dot(q, n) - 0.17 * star_fbm(f * 2.3 + 4.0, 3) + 0.13 * (star_ridge(q * 5.2 + 7.0, 4) - 0.42) - 0.35 * dot(f, f);
     let side = length(f * vec3<f32>(1.0, 0.82, 1.0)) - 0.52 + 0.30 * star_fbm(q * 3.1 + 14.0, 3);
     return max(max(ball, broken), side);
 }
@@ -302,9 +302,9 @@ fn star_ray(p: vec2<f32>, t: f32) -> Star {
                 let dh = length(to_heart);
                 let warm = exp(-dh * dh * 2.3);
                 let crust = star_fbm(q * 7.0 + 3.0, 5);
-                let veins = star_ridge(q * 5.0 + 0.4 * crust + vec3<f32>(0.0, t * 0.02, 0.0), 5);
-                var h = -0.12 + 0.66 * warm + 0.62 * (veins - 0.45) + 0.36 * crust;
-                h += 0.62 * (1.0 - smoothstep(0.0, 0.05, w)) * (0.6 + 0.6 * veins);     // the fresh edge
+                let veins = mix(star_ridge(q * 5.0 + 0.4 * crust + vec3<f32>(0.0, t * 0.02, 0.0), 5), 0.45 + 0.55 * star_fbm(q * 6.0 + 17.0, 4), 0.55);
+                var h = 0.36 + 0.52 * warm + 0.66 * (veins - 0.45) + 0.30 * crust;
+                h += 0.40 * (1.0 - smoothstep(0.0, 0.13, w)) * (0.4 + 0.8 * veins);     // the fresh edge
                 light = star_glow(h);
                 // And by the heart's light on its broken faces.
                 light += vec3<f32>(0.62, 0.30, 0.12) * max(dot(nb, to_heart / dh), 0.0) * 0.050 / (0.05 + dh * dh) * (0.75 + 0.6 * crust);
@@ -353,10 +353,13 @@ fn star_ray(p: vec2<f32>, t: f32) -> Star {
             let crust = star_fbm(q * 7.0 + 3.0, 5);
             let veins = star_ridge(q * 5.0 + 0.4 * crust, 5);
             // It still burns, in a redder light than the body: rose gold over amber.
-            let raw = 0.66 + 0.55 * (veins - 0.40) + 0.30 * crust + 0.34 * exp(-dot(q, q) * 6.0);
-            let old = star_face(round_n, max(-dot(round_n, dd), 0.0), t, -0.25) - 0.02;
+            let run = star_fbm(vec3<f32>(q.xy * 3.0, q.z * 3.0 - t * 1.6), 3);
+            let raw = 0.80 + 0.62 * (veins - 0.40) + 0.16 * crust + 0.30 * run + 0.30 * exp(-dot(q, q) * 6.0);
+            let old = star_face(round_n, 0.45 + 0.55 * max(-dot(round_n, dd), 0.0), t, -0.40) + 0.03;
             light = STAR_PIECE_HUE * star_glow(mix(raw, old, face)) + vec3<f32>(0.55, 0.30, 0.15) * lit * 0.10 * (0.8 + 0.6 * crust);
-            cover = 1.0;
+            let thin = mix(1.0, smoothstep(0.0, 0.24, max(-dot(round_n, dd), 0.0)), face);
+            light *= thin;
+            cover = max(cover, thin);
             depth = at + piece_at.z;
         }
     }
@@ -430,6 +433,17 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
     // The core's beat: never even, never still.
     let beat = 0.60 * star_noise(vec3<f32>(sec * 0.50, 3.0, 1.0)) + 0.40 * star_noise(vec3<f32>(sec * 1.35, 9.0, 4.0));
 
+    // Its limb is burning gas, and ends in tufts that lick outward.
+    if r > 0.90 && r < 1.0 && dot(p - STAR_PIECE, p - STAR_PIECE) > 0.62 {
+        let tuft = star_fbm(vec3<f32>(ray * 11.0, r * 6.0 - sec * 0.10), 3);
+        let on = 1.0 - smoothstep(0.945, 1.0, r + 0.035 * tuft);
+        light *= on;
+        cover *= on;
+    }
+
+    // By day it is too bright for its own detail: the dark parts close up, as in a photograph of a thing that dazzles.
+    light = pow(max(light, vec3<f32>(0.0)), vec3<f32>(mix(0.80, 0.60, day))) * mix(1.05, 1.25, day);
+
     // The whole face seethes; light runs over it in slow waves.
     light *= 1.0 + 0.30 * star_fbm(vec3<f32>(p * 5.5, sec * 0.22), 3) * cover;
 
@@ -446,18 +460,20 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
             let high = max(dp - 0.20, 0.0) / (0.30 + 0.10 * beat);
             let fire = saturate(1.9 * tongue - 0.42) * exp(-high * 1.5);
             light += star_glow(0.62 + 0.52 * tongue - 0.30 * high) * fire * inside * 0.95;
-            // The core itself: a ball whose face boils and whose edge is never round.
-            let c = away / (0.265 * (1.0 + 0.06 * beat));
-            let l = length(c) * (1.0 + 0.17 * star_fbm(vec3<f32>(c * 1.7, sec * 0.38), 4));
-            let ball = (1.0 - smoothstep(0.88, 1.03, l)) * inside;
-            if ball > 0.0 {
-                let nz = sqrt(max(1.0 - min(l * l, 1.0), 0.0));
-                let q = vec3<f32>(c, -nz) * 1.9;
-                let stir = vec3<f32>(star_noise(q * 1.3 + vec3<f32>(0.0, 0.0, sec * 0.36)), star_noise(q * 1.3 + vec3<f32>(11.0, sec * 0.33, 0.0)), star_noise(q * 1.3 + vec3<f32>(sec * 0.30, 23.0, 0.0)));
-                let boil = star_ridge(q * 1.5 + 0.75 * stir + vec3<f32>(0.0, 0.0, sec * 0.20), 5);
-                let heat = 1.12 + 0.62 * (boil - 0.42) + 0.22 * stir.x + 0.16 * beat - 0.20 * (1.0 - nz);
-                light = mix(light, star_glow(heat) * vec3<f32>(1.0, 1.05, 1.16), ball);
-            }
+            // The core itself: fire without an edge. Its cells seethe between darker lanes, it throws arms that reach for the
+            // walls and tear off, and its light fills the hollow.
+            let c = away / (0.30 * (1.0 + 0.08 * beat));
+            let l = length(c);
+            let stir = vec3<f32>(star_noise(vec3<f32>(c * 1.5, sec * 0.36)), star_noise(vec3<f32>(c * 1.5 + 11.0, sec * 0.33)), star_noise(vec3<f32>(c * 2.9 + 23.0, sec * 0.52)));
+            let nz = exp(-0.9 * l * l);
+            let cell = vec3<f32>(c, -nz) * 2.3 + 0.85 * stir + vec3<f32>(0.0, 0.0, sec * 0.16);
+            let boil = mix(star_ridge(cell, 4), 0.46 + 0.75 * star_fbm(cell * 1.5 + 9.0, 4), 0.55);
+            let arms = star_ridge(vec3<f32>(to * 1.9 + 0.5 * stir.xy, l * 0.9 - sec * 0.34), 5);
+            let edge = l - 0.30 * stir.x - 0.55 * max(arms - 0.40, 0.0);
+            let heat = 1.34 + 1.15 * (boil - 0.46) + 0.16 * beat - 0.62 * smoothstep(0.35, 1.45, edge);
+            let body = exp(-pow(max(edge, 0.0), 2.6) * 0.85);
+            light = mix(light, star_glow(heat) * vec3<f32>(1.0, 1.04, 1.12), body * inside);
+            light += vec3<f32>(1.0, 0.66, 0.34) * inside * (0.42 * exp(-l * l * 0.9) + 0.13 * exp(-l * 0.9)) * (1.0 + 0.5 * beat);
         }
     }
 
@@ -483,7 +499,7 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
         let gust = 0.62 + 0.8 * star_noise(vec3<f32>(ray * 1.5 + 0.3 * drift.xy, climb * 0.6 - sec * 0.06));
         let torn_side = 1.0 + 1.1 * smoothstep(0.2, 1.0, dot(ray, normalize(STAR_TORN.xy)));
         let share = saturate(1.9 * veil - 0.50) * saturate(gust) * torn_side;
-        let left = 0.46 * exp(-up / 0.10) + 0.105 * exp(-up / 0.60);
+        let left = (0.46 * exp(-up / 0.10) + 0.105 * exp(-up / 0.60)) * (1.0 + 0.55 * day);
         // White fire at its foot, then rose, then a last violet: as thin hot gas goes out.
         let hue = mix(mix(vec3<f32>(1.0, 0.62, 0.30), vec3<f32>(1.0, 0.42, 0.26), smoothstep(0.0, 0.35, up)), vec3<f32>(0.72, 0.40, 0.62), smoothstep(0.4, 1.9, up));
         light += hue * share * left * smoothstep(0.80, 1.0, r) * (1.0 - 0.85 * cover) * (1.0 + 0.5 * beat) * (1.0 - smoothstep(2.6, 4.3, r));
@@ -500,10 +516,22 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
         let fall = smoothstep(0.0, 0.10, u) * exp(-u * 2.5) * (1.0 - smoothstep(0.8, 1.1, u));
         let dust = star_dust(ang, rr, sec) * fall;
         let lit = 1.0 / (0.35 + 0.65 * rr * rr);
-        light = light * (1.0 - 0.60 * dust * cover) + vec3<f32>(1.0, 0.74, 0.50) * dust * 0.36 * lit * (1.0 - 0.85 * cover);
+        light = light * (1.0 - 0.60 * dust * cover) + vec3<f32>(1.0, 0.66, 0.38) * dust * 0.95 * lit * (1.0 - 0.85 * cover);
         let grains = star_grains(p, ang, rr, sec, 0.075, px, 61u) + star_grains(p, ang, rr, sec, 0.043, px, 67u);
         light = mix(light, vec3<f32>(1.0, 0.80, 0.58) * lit * 0.62 * (1.0 - cover), min(grains * smoothstep(0.0, 0.2, u) * (1.0 - smoothstep(0.75, 1.05, u)), 1.0) * 0.9);
         cover = max(cover, 0.30 * dust);
+    }
+    let lift = dot(p, STAR_ASIDE) / 0.46;
+    let shed = length(vec2<f32>(on_x, lift));
+    if shed > 1.05 && shed < reach && cover < 0.98 {
+        let way = vec2<f32>(on_x, lift) / shed;
+        let swirl = sec * 0.012;      // all turn alike: a faster middle would wind them to grooves
+        let turned = vec2<f32>(way.x * cos(swirl) + way.y * sin(swirl), way.y * cos(swirl) - way.x * sin(swirl));
+        let bend = vec2<f32>(star_noise(vec3<f32>(turned * 2.4, shed * 1.5 - sec * 0.13)), star_noise(vec3<f32>(turned * 2.4 + 9.0, shed * 1.5 - sec * 0.11)));
+        let wisp = star_ridge(vec3<f32>(turned * 2.7 + 0.55 * bend, shed * 0.85 - sec * 0.11), 5);
+        let gone = smoothstep(1.05, 1.5, shed) * exp(-(shed - 1.05) * 0.75) * (1.0 - smoothstep(0.6, 1.0, shed / reach));
+        let flat_on = exp(-abs(way.y) * 1.5);
+        light += mix(vec3<f32>(1.0, 0.55, 0.28), vec3<f32>(0.80, 0.38, 0.50), smoothstep(1.2, 3.2, shed)) * saturate(1.9 * wisp - 0.66) * gone * flat_on * 0.58 * (1.0 - cover);
     }
     let near_ring = abs(dot(p, STAR_ASIDE)) < reach * (STAR_LEAN + 0.13) + 0.16 && abs(on_x) < reach + 0.1;
     for (var i = 0; near_ring && i < rocks; i = i + 1) {
@@ -520,8 +548,8 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
         let to_heart = -at.xyz;
         let dh = length(to_heart);
         let lit = max(dot(hit.xyz, to_heart / dh), 0.0);
-        light = vec3<f32>(0.62, 0.48, 0.37) * (0.006 + lit * 0.70 / (0.4 + 0.6 * dh * dh)) * (0.75 + 0.5 * star_hash(u + 12u));
-        cover = mix(1.0, 0.3, day);      // by day the air before it is brighter than it is dark
+        light = light * 0.42 * s.cover + vec3<f32>(0.70, 0.50, 0.36) * (0.010 + lit * 1.15 / (0.4 + 0.6 * dh * dh)) * (0.75 + 0.5 * star_hash(u + 12u));
+        cover = s.cover;      // the air before it is lit: it is never darker than the sky
     }
     return Star(light + star_glare(p, dp, beat, day), cover);
 }
