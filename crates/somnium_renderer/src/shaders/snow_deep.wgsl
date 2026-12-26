@@ -304,15 +304,22 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
             let crumbs = snow_noise(world.xz, 0.055) - 0.5;
             amount *= smoothstep(0.2, 0.7, open + (fine * 0.4 + crumbs * 0.3) * snow_fade(footprint, 0.19));
         }
+        // The weather's thin cover does not bury the ground's own relief: it whitens the clods and leaves their sides bare
+        // (Mount St. Helens' ash at Connell, 1980; USGS).
+        if snow_dye > 0.0 {
+            amount *= 1.0 - 0.88 * smoothstep(0.06, 0.26, geo_n.y - s.normal.y + fine * 0.10) * snow_fade(footprint, 0.19);
+        }
+        // Soot is dry: where it is trodden the ground is no darker, and no slush lies in it.
+        let damp = select(1.0, 0.0, snow_dye > 0.0 && snow_params.p7.z <= 0.0);
         // A way is trodden: thin, packed and dirty, and through to the ground here and there.
         var lane: SnowLane;
         var wet = s.albedo;
         if way > 0.1 && amount > 0.0 {
             lane = snow_lane(world.xz, way, footprint);
             // What shows is wet from the snow beside it: dark, and it shines a little in the hollows.
-            s.albedo *= mix(1.0, 0.56, lane.bare);
+            s.albedo *= mix(1.0, 0.56, lane.bare * damp);
             wet = s.albedo;
-            s.roughness = mix(s.roughness, 0.52, lane.bare * 0.8);
+            s.roughness = mix(s.roughness, 0.52, lane.bare * 0.8 * damp);
             amount *= 1.0 - 0.95 * lane.bare;
         }
         let thin = smoothstep(0.12, 0.5, way);
@@ -320,7 +327,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         // What lies under still swells through it a little: a rut, a kerb, a stone.
         let under = normalize(mix(geo_n, s.normal, 0.18 + 0.2 * thin));
         s = snow_lay(s, amount, normalize(under - vec3<f32>(skin.x, 0.0, skin.y)), 0.0);
-        let packed = mix(mix(vec3<f32>(0.66, 0.66, 0.655), snow_params.p6.rgb * 0.8, snow_dye), SNOW_SLUSH, lane.dirt * 0.62)
+        let packed = mix(mix(vec3<f32>(0.66, 0.66, 0.655), snow_params.p6.rgb * 0.8, snow_dye), mix(wet, SNOW_SLUSH, damp), lane.dirt * 0.62)
             * (1.0 - 0.36 * lane.hollow);
         s.albedo = mix(s.albedo, mix(wet, packed, amount), thin);
     } else {
