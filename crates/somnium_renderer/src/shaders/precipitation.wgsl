@@ -153,7 +153,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // Rain that stands still in the air is beads, no streaks: many of a millimetre and a few of a centimetre, and what
     // is too small to see far off stays unseen (drawn for its neighbours too, it was a field of white dots: snow).
     let still = select(0.0, 1.0 - smoothstep(0.3, 2.0, length(pp.velocity)), pp.kind < 0.5);
-    let diameter = pp.size * mix(mix(0.5, 2.2, big), mix(0.3, 4.5, pow(k.x, 5.0)), still);
+    let diameter = pp.size * mix(mix(0.5, 2.2, big), mix(0.45, 2.4, k.x * k.x * k.x), still);
     fold = mix(fold, min(fold, 2.0), still);
     let fall = pp.velocity * mix(0.75, 1.3, big);
     // Its wander: a velocity for its streak, and that velocity's own integral for where it is, which stays within a
@@ -229,7 +229,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         aside = vec3<f32>(1.0, 0.0, 0.0);
     }
     // Capped by half its width at each end, so a slow flake is a dot, not a hairline. A held drop hangs a little long.
-    var at = here + aside * (side * width * 0.5) + along * ((0.5 - end) * width * (1.0 + 0.35 * k.y * still));
+    var at = here + aside * (side * width * 0.5) + along * ((0.5 - end) * width * (1.0 + (0.15 + 0.35 * k.y) * still));
 
     // How much of the picture behind a point on the streak the drop covers: the share of the exposure it is over
     // that point, thinned again where it is drawn wider than it is.
@@ -414,11 +414,13 @@ fn held_drop(p: vec2<f32>, toward: vec3<f32>, aside: vec3<f32>, pixels: f32) -> 
     let bend = 2.0 * (asin(r) - asin(r / 1.333));
     let level = sqrt(1.0 - r * r);
     let fresnel = 0.02 + 0.98 * pow(1.0 - level, 5.0);
-    // Soil and stone throw back a fifth of what the sky and the sun give them.
-    let land = 0.2 * (textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb
+    // Soil, stone and trees throw back a tenth of what the sky and the sun give them.
+    let land = 0.1 * (textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb
         + pp.sun_light * sun_through() * max(pp.sun_direction.y, 0.0) / PRECIP_PI);
-    let through = drop_sees(toward * cos(bend) - out_way * sin(bend), land);
-    let mirrored = drop_sees(reflect(toward, out_way * r - toward * level), land);
+    let bent_way = toward * cos(bend) - out_way * sin(bend);
+    let through = drop_sees(bent_way, land);
+    // (What it mirrors along its upper edge is half hidden by the same hills.)
+    let mirrored = 0.5 * drop_sees(reflect(toward, out_way * r - toward * level), land);
     var light = through * (1.0 - fresnel) * (1.0 - fresnel) + mirrored * fresnel;
     // The spot a light makes, no smaller than a pixel or so.
     let spot = clamp(1.6 / max(pixels, 1.0), 0.17, 1.0);
@@ -448,7 +450,9 @@ fn held_drop(p: vec2<f32>, toward: vec3<f32>, aside: vec3<f32>, pixels: f32) -> 
     }
     // Its middle shows what stands behind it all but unbent: let the picture itself through there.
     // And at the very rim, where a face mirrors only what stands just beside it.
-    return vec4<f32>(light, mix(0.15, 1.0, smoothstep(0.2, 0.85, r)) * (1.0 - 0.8 * smoothstep(0.93, 1.0, r)));
+    // Clear, with one bright edge: it hides what is behind it where it holds the sky, half as much where it holds land.
+    let sky_in_it = mix(0.5, 1.0, smoothstep(0.08, 0.45, bent_way.y));
+    return vec4<f32>(light, mix(0.1, 1.0, smoothstep(0.2, 0.85, r)) * sky_in_it * (1.0 - 0.8 * smoothstep(0.93, 1.0, r)));
 }
 
 /// The share of the sun the clouds let through where the eye is.

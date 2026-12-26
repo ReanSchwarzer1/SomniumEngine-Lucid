@@ -3825,7 +3825,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             surface.albedo = mix(surface.albedo, mix(mix(straw, surface.albedo, snow_dye), snow_colour() * 0.9, 0.3), rime);
             card_snow = rime * 0.6;
         } else if material.alpha_cutoff > 0.0 {
-            card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir);
+            card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir,
+                                     dot(surface.albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
             // The leaves and twigs between are wet and dark.
             surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), snow_colour(), card_snow);
             surface.roughness = mix(surface.roughness, 0.75, card_snow);

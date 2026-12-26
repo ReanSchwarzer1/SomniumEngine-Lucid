@@ -451,12 +451,19 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         let least = deep - melt * eaten - field.x;
         let most = least + melt * mix(0.12, 0.34, select(1.0, 0.0, made));
         if dist < 70.0 && geo_n.y > 0.9 && most > -field.y && least < field.y {
-            // On level ground it lasts where the noon sun does not come: at the foot of a wall, along its shady side; one
-            // ray to where that sun stands, its edge wandering.
+            // On level ground it lasts where the noon sun does not come: at the foot of a wall, along its shady side; a
+            // ray to where that sun stands before noon and, where that is stopped, one to where it stands after. (With one
+            // ray a rope's or a post's hair of shade kept snow too: white loops on the paving, s13fire.) The edge is torn
+            // by a hand's breadth near the eye, whatever throws the shade.
             // ponytail: Sunscar's noon (bearing 114, 35 degrees up); a scene's own when another game has a light snow.
-            let wander = vec2<f32>(snow_noise(world.xz, 0.43), snow_noise(world.zx + 7.7, 0.61)) - 0.5;
-            let noon = normalize(vec3<f32>(0.748 + wander.x * 0.3, 0.574, -0.333 + wander.y * 0.3));
-            let shade = select(0.0, 1.0, snow_trace(0x5u, world + vec3<f32>(0.0, 0.03, 0.0), noon, 0.05, 40.0).x >= 0.0);
+            let torn = (vec2<f32>(snow_noise(world.xz, 0.43), snow_noise(world.zx + 7.7, 0.61)) - 0.5) * 0.5
+                + (vec2<f32>(snow_noise(world.xz, 0.071), snow_noise(world.zx + 3.1, 0.083)) - 0.5) * 0.22 * snow_fade(footprint, 0.07);
+            let from_here = world + vec3<f32>(torn.x, 0.03, torn.y);
+            var shade = 0.0;
+            if snow_trace(0x5u, from_here, vec3<f32>(0.6506, 0.574, -0.4972), 0.05, 40.0).x >= 0.0
+                && snow_trace(0x5u, from_here, vec3<f32>(0.8036, 0.574, -0.1565), 0.05, 40.0).x >= 0.0 {
+                shade = 1.0;
+            }
             eaten -= shade * mix(0.12, 0.34, select(1.0, 0.0, made)) * (1.0 - smoothstep(45.0, 70.0, dist));
         }
         deep = saturate(deep - melt * eaten);
@@ -588,8 +595,9 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
 
 /// Snow caught on cut-out cards (needles, leaves, bushes, far trees), 0..1: clumps of it through the crown, more on
 /// what is seen from above and on the crown's top, none on what hangs under. A card's own normal is no guide (it stands
-/// for a whole spray), so the clumps come from the place and the look from the eye's height.
-fn snow_on_card(world: vec3<f32>, crown_n: vec3<f32>, leaf_n: vec3<f32>, view_dir: vec3<f32>) -> f32 {
+/// for a whole spray), so the clumps come from the place and the look from the eye's height. `light` the leaf's own albedo:
+/// near, the needles that stand up are paler than the gaps between them.
+fn snow_on_card(world: vec3<f32>, crown_n: vec3<f32>, leaf_n: vec3<f32>, view_dir: vec3<f32>, light: f32) -> f32 {
     let deep = snow_deep(world);
     if deep <= 0.0 {
         return 0.0;
@@ -611,8 +619,19 @@ fn snow_on_card(world: vec3<f32>, crown_n: vec3<f32>, leaf_n: vec3<f32>, view_di
     let c = snow_noise(world.xz - world.y * 0.4, 1.6) - 0.5;
     let mean = 0.31 + 0.22 * smoothstep(-0.75, 0.35, view_dir.y) + 0.2 * saturate(crown_n.y) + 0.55 * low
         + c * 0.3 * snow_fade(footprint, 1.6);
-    // Near, clumps; far, where a pixel holds many needles, the share of them that is white.
-    let clumps = smoothstep(0.44, 0.6, mean + a * 0.6 + b * 0.5);
+    // Near, clumps; far, where a pixel holds many needles, the share of them that is white. Within a few metres a clump is
+    // crumbs caught among the needles, with a sharp edge, and thin where it ends (a whole spray went white with an
+    // airbrushed border: s12 m30, dustlab/needles2.py).
+    let near = snow_fade(footprint, 0.031);
+    var rise = mean + a * 0.6 + b * 0.5 - 0.52;
+    if near > 0.0 {
+        let q = world.xz + world.y * vec2<f32>(0.83, -0.57);
+        let close = snow_fade(footprint, 0.0088);
+        rise += near * ((snow_noise(q, 0.031) - 0.5) * 0.42 + (snow_noise(q.yx + 3.1, 0.0088) - 0.5) * 0.34 * close - 0.07
+            + clamp(0.5 * log2(max(light, 0.004) / 0.066), -1.0, 1.0) * 0.24 * close);
+    }
+    let soft = mix(0.08, 0.018, near);
+    let clumps = smoothstep(-soft, soft, rise) * (1.0 - 0.45 * near * exp(-max(rise, 0.0) / 0.09));
     // There it lies in patches on what the spray's own relief turns up; a wood from afar is dark, white on its shoulders.
     let relief = normalize(crown_n * 0.35 + leaf_n);
     let lumps = (snow_noise(world.xz + world.y * vec2<f32>(0.83, -0.57), 3.7) - 0.5) * 0.9 * snow_fade(footprint, 3.7)
