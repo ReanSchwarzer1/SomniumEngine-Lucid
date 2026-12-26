@@ -395,6 +395,14 @@ struct FOut {
     @location(1) reactive: vec4<f32>,
 }
 
+/// What a drop sees along `way`. The sky's picture has light down to a bare horizon, but hills and houses stand there: up
+/// to some 25 degrees it is the land's light, so a drop is no pearl with a white rim all round (s11mo).
+fn drop_sees(way: vec3<f32>) -> vec3<f32> {
+    let sky = textureSampleLevel(env_cube, env_sampler, way, 2.0).rgb;
+    let land = textureSampleLevel(env_cube, env_sampler, vec3<f32>(way.x, -0.6, way.z), 2.0).rgb;
+    return mix(land * 0.7, sky, smoothstep(0.08, 0.45, way.y));
+}
+
 /// What a drop of water standing in the air shows at `p` of its round face (right, up; 1 at the rim), `pixels` wide: it
 /// is a lens. A ray through its middle goes straight on; one `r` out is bent across it by twice the difference of its
 /// angles in and out, up to 82 degrees: so the land stands above and the sky below, the whole of both within the rim.
@@ -408,8 +416,8 @@ fn held_drop(p: vec2<f32>, toward: vec3<f32>, aside: vec3<f32>, pixels: f32) -> 
     let bend = 2.0 * (asin(r) - asin(r / 1.333));
     let level = sqrt(1.0 - r * r);
     let fresnel = 0.02 + 0.98 * pow(1.0 - level, 5.0);
-    let through = textureSampleLevel(env_cube, env_sampler, toward * cos(bend) - out_way * sin(bend), 2.0).rgb;
-    let mirrored = textureSampleLevel(env_cube, env_sampler, reflect(toward, out_way * r - toward * level), 2.0).rgb;
+    let through = drop_sees(toward * cos(bend) - out_way * sin(bend));
+    let mirrored = drop_sees(reflect(toward, out_way * r - toward * level));
     var light = through * (1.0 - fresnel) * (1.0 - fresnel) + mirrored * fresnel;
     // The spot a light makes, no smaller than a pixel or so.
     let spot = clamp(1.6 / max(pixels, 1.0), 0.17, 1.0);
@@ -438,7 +446,8 @@ fn held_drop(p: vec2<f32>, toward: vec3<f32>, aside: vec3<f32>, pixels: f32) -> 
         light += lux * hg(cos_away, 0.75) * exp(-dot(off, off) / (spot * spot)) / (spot * spot);
     }
     // Its middle shows what stands behind it all but unbent: let the picture itself through there.
-    return vec4<f32>(light, mix(0.15, 1.0, smoothstep(0.2, 0.85, r)));
+    // And at the very rim, where a face mirrors only what stands just beside it.
+    return vec4<f32>(light, mix(0.15, 1.0, smoothstep(0.2, 0.85, r)) * (1.0 - 0.8 * smoothstep(0.93, 1.0, r)));
 }
 
 /// The share of the sun the clouds let through where the eye is.
