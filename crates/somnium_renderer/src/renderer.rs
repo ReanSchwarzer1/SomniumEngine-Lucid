@@ -3053,6 +3053,8 @@ impl SomniumRenderer {
         snow[8..11].copy_from_slice(&self.snow_sun.unwrap_or(self.light_direction).normalize_or_zero().to_array());
         // Metres per pixel per metre of distance: the snow's finer patterns fade where a pixel cannot hold them.
         snow[11] = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1e-6) * self.render_height.max(1) as f32);
+        // Metres from the eye to the winter country's map: nearer than that shading.wgsl does none of its work.
+        snow[22] = self.deep_snow.as_ref().map_or(f32::MAX, |m| m.away(self.camera_pos.x, self.camera_pos.z));
         // SOMNIUM_SNOW_AB=1 (measuring its cost): the layer is off for alternate 120-frame stretches, offset by 60, so a
         // run with SOMNIUM_PROFILE_EVERY=120 logs blocks without it (frame=120, 360, ...) and with it (240, 480, ...)
         // under the same clocks.

@@ -3740,7 +3740,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 //!if DEEP_SNOW
     // The winter country's snow (snow_deep.wgsl); the same as below wherever that is not.
     if snow_params.p0.x > 0.5 {
-        if is_grass {
+        if distance(hit_point.xz, view.camera_pos.xz) < snow_params.p5.z {
+            // Nearer than winter's map: what the text without it does, and nothing more.
+            if material.alpha_cutoff <= 0.0 && (snow_far_ground || (material.flags & 64u) == 0u) {
+                surface = apply_snow(surface, hit_point, geo_normal);
+            }
+        } else if is_grass {
             // What stands out of the snow is winter's straw, rimed.
             let rime = snow_deep(hit_point);
             let straw = dot(surface.albedo, vec3<f32>(0.3, 0.6, 0.1)) * vec3<f32>(1.25, 1.06, 0.78);

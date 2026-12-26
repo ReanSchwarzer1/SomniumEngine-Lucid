@@ -36,6 +36,13 @@ impl SnowMap {
         let t = ((y - line - 500.0) / 300.0).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
+
+    /// Metres from `(x, z)` to the map, 0 on it: nearer to the eye than that no ground is winter's.
+    #[must_use]
+    pub fn away(&self, x: f32, z: f32) -> f32 {
+        let off = |at: f32, from: f32, cells: u32| (from - at).max(at - from - cells as f32 * self.cell).max(0.0);
+        off(x, self.x0, self.width).hypot(off(z, self.z0, self.height))
+    }
 }
 
 const MAGIC: &[u8; 8] = b"SNOWLN01";
@@ -95,6 +102,14 @@ mod tests {
         assert_eq!(map.deep(-80.0, 300.0, 255.0), 0.0);
         assert_eq!(map.deep(-101.0, 300.0, 255.0), 0.0);
         assert_eq!(map.deep(-90.0, 0.0, 255.0), 0.5);
+    }
+
+    #[test]
+    fn the_way_to_the_map_is_none_on_it() {
+        let map = parse(&file(2, 3, 16.0, &[0.0; 6])).unwrap();
+        assert_eq!((map.away(-90.0, 260.0), map.away(-100.0, 298.0), map.away(-68.0, 250.0)), (0.0, 0.0, 0.0));
+        assert_eq!((map.away(-110.0, 260.0), map.away(-58.0, 260.0), map.away(-90.0, 308.0)), (10.0, 10.0, 10.0));
+        assert_eq!(map.away(-103.0, 246.0), 5.0);
     }
 
     #[test]

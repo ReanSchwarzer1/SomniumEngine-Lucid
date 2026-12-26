@@ -5,7 +5,7 @@
 //   p1 = (shade bias, cos of the slope past which no snow holds, age 0 fresh .. 1 old and dirty, unused)
 //   p2 = (direction toward the sun, metres per pixel per metre of distance)
 //   p3 = (wind direction x, z, scour, unused)
-//   p4 = (snowline map: x0, z0 in scene metres, 1 / cell, on), p5 = (its width, height, unused, unused)
+//   p4 = (snowline map: x0, z0 in scene metres, 1 / cell, on), p5 = (its width, height, metres from the eye to it, unused)
 // The map (binding 35: metres, row by row along +Z, in a storage buffer: shading's fragment stage already holds the
 // device's 16 sampled textures) replaces the snowline where it covers; it already carries the sun's shade.
 // Off (p0.x 0) costs one branch.
