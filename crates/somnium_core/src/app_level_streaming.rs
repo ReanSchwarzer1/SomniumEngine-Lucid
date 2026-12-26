@@ -146,6 +146,11 @@ impl<G: GameApp> Engine<G> {
             self.restore_entity_gpu(&restore);
         }
         self.cell_streamer.levels_waiting = wanted.len();
+        // Where a level shows and is not in, its group draws another meanwhile: a launch's proof counts these.
+        let late = wanted.iter().filter(|(out, _)| *out <= 0.0).count();
+        if late > 0 {
+            info!(late, waiting = wanted.len(), "World cells: levels shown late");
+        }
         wanted.retain(|(_, path)| !self.cell_streamer.level_reads.contains_key(path));
         wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
         let room = cells::LEVEL_READERS.saturating_sub(self.cell_streamer.level_reads.len());
