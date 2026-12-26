@@ -31,6 +31,11 @@ pub struct Fallen {
     pub reach: f32,
     /// How far the sun and the warm ground eat it, 0..1: 1 a thin snow in patches, 0 what does not melt.
     pub melt: f32,
+    /// How thickly everything that faces up glitters in the sun, 0..1 (fallen glass), whether or not it is covered.
+    pub glitter: f32,
+    /// Crystals in the air: a ring round the sun on the open sky. Above 0 ice, 22 degrees with its two false suns; below 0
+    /// glass, 37 degrees; the size says how thick.
+    pub ring: f32,
 }
 
 impl Fallen {
@@ -43,7 +48,7 @@ impl Fallen {
     #[must_use]
     pub fn words(&self) -> [f32; 8] {
         let [r, g, b] = self.colour;
-        [r, g, b, self.lies, self.rise, self.reach, self.melt, 0.0]
+        [r, g, b, self.lies, self.rise, self.reach, self.melt, self.glitter]
     }
 }
 
@@ -83,7 +88,7 @@ impl SnowMap {
     /// the weather's own cover lies.
     #[must_use]
     pub fn away(&self, x: f32, z: f32) -> f32 {
-        if self.fallen.lies > 0.0 {
+        if self.fallen.lies > 0.0 || self.fallen.glitter > 0.0 {
             return 0.0;
         }
         let off = |at: f32, from: f32, cells: u32| (from - at).max(at - from - cells as f32 * self.cell).max(0.0);
@@ -163,12 +168,14 @@ mod tests {
         let mut map = parse(&file(2, 1, 16.0, &[-650.0, 1000.0])).unwrap();
         let (off, winter) = ((5000.0, 60.0, 5000.0), (-90.0, 300.0, 255.0));
         assert_eq!((map.deep(off.0, off.1, off.2), map.away(5000.0, 5000.0) > 4000.0), (0.0, true));
-        map.fallen = Fallen { colour: [0.05, 0.05, 0.05], lies: 0.5, rise: 0.0025, reach: 4000.0, melt: 0.0 };
+        map.fallen = Fallen { colour: [0.05, 0.05, 0.05], lies: 0.5, rise: 0.0025, reach: 4000.0, ..Fallen::default() };
         assert_eq!((map.deep(off.0, off.1, off.2), map.away(5000.0, 5000.0)), (0.5, 0.0));
         assert!(map.deep(0.0, 260.0, 9000.0) > 0.7, "more on high ground");
         assert_eq!(map.deep(winter.0, winter.1, winter.2), 1.0, "deep winter keeps its own");
         assert!(map.bright(off.0, off.1, off.2) < 0.04, "soot sends no snow's light on");
         assert_eq!(map.fallen.words(), [0.05, 0.05, 0.05, 0.5, 0.0025, 4000.0, 0.0, 0.0]);
+        map.fallen = Fallen { glitter: 0.7, ..Fallen::default() };
+        assert_eq!((map.deep(off.0, off.1, off.2), map.away(5000.0, 5000.0), map.fallen.words()[7]), (0.0, 0.0, 0.7), "glass glitters and covers nothing");
     }
 
     #[test]

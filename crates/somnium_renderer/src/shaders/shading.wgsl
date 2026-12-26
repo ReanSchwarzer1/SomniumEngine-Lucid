@@ -2715,6 +2715,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // ray, so it stays lit after the ground's sunset.
         let wreck = light.sun_form.y > 0.5;
         var detail = sky_detail(ray_dir, sun_dir, select(sun_illuminance, 0.0, wreck), moon_dir, moon_strength, star_strength);
+//!if DEEP_SNOW
+        detail += crystal_ring(ray_dir, sun_dir, light.sun_above.rgb * view_extinction_rgb(sun_dir.y), snow_params.p5.w);
+//!endif
         // The debris ring orbits far nearer than the planet, so it lies in front of it; the stars and the sun behind.
         var ring = vec3<f32>(0.0);
         if wreck {
@@ -4242,6 +4245,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // something different at noon and at dusk.
         var direct_light = evaluate_brdf_area(surface, light_dir, light.sun_angular_radius)
             * light_color * shadow_factor + moonlight;
+
+//!if DEEP_SNOW
+        // Fallen glass, and snow a little, throws the sun back in sparks (snow_deep.wgsl).
+        direct_light += light_color * shadow_factor * snow_glitter(hit_point, geo_normal, surface.view_dir, light_dir);
+//!endif
 
         // The light ramp (`PostProcessComponent::light_ramp`, the top byte of `shading_mode`; 0 skips it): the sun's
         // N.L times its shadow is replaced by a soft ramp of itself, so a lit face comes up fast and flat and the

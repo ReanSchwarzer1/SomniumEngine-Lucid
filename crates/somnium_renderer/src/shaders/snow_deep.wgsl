@@ -14,6 +14,32 @@ var<private> snow_dye: f32 = 0.0;
 /// How much of this pixel is lying cover that takes a low sun's cold shade (`snow_sky`).
 var<private> snow_shade: f32 = 0.0;
 
+/// How thickly this pixel glitters in the sun, 0..1: snow a little, fallen glass much (`snow_deep`, `snow_lay`).
+var<private> snow_spark: f32 = 0.0;
+
+/// The sun in the facets of what lies, a share of the sun's own light: each cell of a millimetre or a few (never less
+/// than a pixel and a half) is one facet with its own tilt, and it flashes when it stands between the eye and the sun.
+/// So the sparks hold still on the ground and change as the eye moves. Gone where a pixel holds a hand's breadth.
+fn snow_glitter(world: vec3<f32>, n: vec3<f32>, to_eye: vec3<f32>, to_sun: vec3<f32>) -> f32 {
+    if snow_spark <= 0.0 {
+        return 0.0;
+    }
+    let footprint = distance(world, view.camera_pos) * snow_params.p2.w;
+    let near = 1.0 - smoothstep(0.03, 0.12, footprint);
+    let lit = smoothstep(0.0, 0.1, dot(n, to_sun));
+    if near * lit <= 0.0 {
+        return 0.0;
+    }
+    let cell = 0.003 * exp2(ceil(max(log2(footprint * 1.6 / 0.003), 0.0)));
+    let q = vec2<i32>(floor((world.xz + world.y * vec2<f32>(0.73, -0.41)) / cell));
+    if snow_cell(q + vec2<i32>(3571, -7919)) > snow_spark {
+        return 0.0;
+    }
+    let r = vec3<f32>(snow_cell(q), snow_cell(q + vec2<i32>(7919, 104729)), snow_cell(q + vec2<i32>(-15511, 86243)));
+    let facet = normalize(n + (r - 0.5) * 1.7);
+    return 5.0 * near * lit * pow(saturate(dot(facet, normalize(to_eye + to_sun))), 900.0);
+}
+
 /// How much of the weather's own cover lies here, 0..1.
 fn snow_fallen(world: vec3<f32>) -> f32 {
     if snow_params.p6.w <= 0.0 {
@@ -29,6 +55,7 @@ fn snow_deep(world: vec3<f32>) -> f32 {
     let local = snow_line_at(world.xz);
     let winter = smoothstep(500.0, 800.0, world.y - local.x) * local.y;
     let fallen = snow_fallen(world);
+    snow_spark = snow_params.p7.w;
     snow_dye = select(0.0, 1.0, fallen > winter);
     return max(winter, fallen);
 }
@@ -123,6 +150,7 @@ fn snow_lay(s_in: Surface, amount: f32, n: vec3<f32>, edge: f32) -> Surface {
     s.albedo = mix(s.albedo, albedo, amount);
     s.roughness = mix(s.roughness, mix(mix(0.62, 0.8, age), 0.92, dark), amount);
     snow_shade = amount * (1.0 - dark);
+    snow_spark = max(snow_spark, 0.2 * snow_shade);
     s.metallic *= 1.0 - amount;
     s.normal = normalize(mix(s.normal, n, amount));
     s.bent_normal = normalize(mix(s.bent_normal, n, amount));

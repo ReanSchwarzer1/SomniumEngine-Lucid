@@ -53,6 +53,8 @@ struct PrecipParams {
     /// Lightning and lamps: xyz where, w 1 if lit; rgb candela.
     flash_pos: array<vec4<f32>, 4>,
     flash_color: array<vec4<f32>, 4>,
+    /// xyz how far the mean drop has fallen, metres (its velocity summed); w 0..1, the flakes are glass.
+    fallen: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> pp: PrecipParams;
@@ -175,7 +177,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
 
     // Where it is: its own start, carried by its fall, wrapped into the box round the eye.
     let box = pp.extent * 2.0 * scale;
-    let u = fract(h + (fall * pp.time + strayed) / box - pp.centre / box + 0.5) - 0.5;
+    let u = fract(h + (pp.fallen.xyz * mix(0.75, 1.3, big) + strayed) / box - pp.centre / box + 0.5) - 0.5;
     let head = pp.centre + u * box - pp.camera_pos;
     var fade = smoothstep(0.0, 0.15, 1.0 - 2.0 * max(max(abs(u.x), abs(u.y)), abs(u.z)));
     if layer > 0u {
@@ -263,6 +265,31 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         }
     }
 
+    let glass = select(0.0, pp.fallen.w, pp.kind > 0.5 && pp.kind < 1.5);
+    if glass > 0.0 {
+        // A thin pane that turns as it sinks: what stands behind it, a tenth of what it mirrors, and for the moment it
+        // faces halfway between the eye and a light, that light itself (a lobe of some six degrees: broken glass is
+        // not optically flat). Its edges split the spark a little.
+        let spin = pp.time * mix(1.2, 4.0, k.x) + k.y * 6.2832;
+        let axis = normalize(k * 2.0 - 1.0 + vec3<f32>(0.001, 0.0, 0.0));
+        let first = normalize(cross(axis, vec3<f32>(0.31, 0.91, 0.27)));
+        let facing = first * cos(spin) + cross(axis, first) * sin(spin);
+        let mirrored = textureSampleLevel(env_cube, env_sampler, reflect(toward, facing), 2.0).rgb;
+        let fresnel = 0.08 + 0.92 * pow(1.0 - abs(dot(toward, facing)), 5.0);
+        var spark = sun * pow(abs(dot(facing, normalize(normalize(pp.sun_direction) - toward))), 200.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            if pp.flash_pos[i].w > 0.5 {
+                let to_light = pp.flash_pos[i].xyz - (here + pp.camera_pos);
+                spark += pp.flash_color[i].rgb / (dot(to_light, to_light) + 1.0)
+                    * pow(abs(dot(facing, normalize(normalize(to_light) - toward))), 200.0);
+            }
+        }
+        // (p + 2) / 8 pi for p = 200, by the glass's tenth.
+        let split = mix(vec3<f32>(1.0), 1.5 * vec3<f32>(k.z, 1.0 - abs(2.0 * k.z - 1.0), 1.0 - k.z) + 0.25, 0.35);
+        radiance = mix(radiance, 0.6 * (0.5 * sky + 0.5 * land) + mirrored * fresnel + spark * split * 1.8, glass);
+        glint = mix(glint, 1.0, glass);
+    }
+
     var out: VOut;
     out.clip = pp.view_proj * vec4<f32>(at, 1.0);
     // In fog a flake is lit by the fog all round it, which the env cube does not hold: in a white-out the fog behind
@@ -297,7 +324,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     }
     out.across = side;
     out.radiance = lit;
-    out.cover = cover;
+    // Glass lets most of what is behind it through.
+    out.cover = cover * mix(1.0, 0.45, glass);
     out.along = end * 2.0 - 1.0;
     out.middle = length_m / (length_m + width);
     out.flake = select(0.0, 1.0, (pp.kind > 0.5 && pp.kind < 1.5) || pp.kind > 2.5);
@@ -326,14 +354,18 @@ fn fs_main(in: VOut) -> FOut {
     // beads and thinning, a flake's lobes). Sampled before any branch on the drop, as derivatives need.
     let uv = vec2<f32>(in.across * in.sprite.y * 0.5 + 0.5, 0.5 - in.along * 0.5);
     let shape = textureSample(sprites, sprite_sampler, uv, i32(in.sprite.x)).a;
-    body = select(body, shape, pp.extra.y > 0.5);
+    // A drop that hangs in the air is no streak but a bead, a lens: the sky stands upside down in it, bright at its foot,
+    // the land dark at its top, and its rim is dark.
+    let bead = select(0.0, 1.0 - smoothstep(0.1, 0.5, in.middle), pp.kind < 0.5);
+    body = mix(select(body, shape, pp.extra.y > 0.5), smoothstep(0.0, 0.35, 1.0 - r2), bead);
+    let lens = mix(1.0, (0.2 + 1.9 * smoothstep(-0.35, 0.75, in.along)) * (0.35 + 0.65 * smoothstep(0.0, 0.5, 1.0 - r2)), bead);
     // The shape after the clamp: a far drop that stands for many covers fully, and its edge must still fall away.
     let cover = min(in.cover * 1.5, 1.0) * body;
     if cover <= 0.0 {
         discard;
     }
     var out: FOut;
-    out.colour = vec4<f32>(in.radiance * cover, cover);
+    out.colour = vec4<f32>(in.radiance * lens * cover, cover);
     out.reactive = vec4<f32>(clamp(cover * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
     return out;
 }

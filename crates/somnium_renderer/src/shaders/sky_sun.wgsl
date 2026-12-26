@@ -33,6 +33,39 @@ fn sun_hg(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g * g) / (4.0 * 3.14159265 * d * sqrt(d));
 }
 
+/// Crystals in the air round the sun (sky, 26 Dec 2026), lit by `beside` lux: what a ray `ray` gathers from them. A prism
+/// of 60 degrees bends light by no less than its least angle, 22 degrees for ice and 37 for glass, and most by just that: so
+/// a ring, sharp and red inside, fading outward. Ice plates float level, so ice brightens it into two false suns at the
+/// sun's own height, further out the higher it stands. `amount`: above 0 ice, below 0 glass.
+fn crystal_ring(ray: vec3<f32>, sun: vec3<f32>, beside: vec3<f32>, amount: f32) -> vec3<f32> {
+    if amount == 0.0 || sun.y < -0.02 || ray.y < -0.02 {
+        return vec3<f32>(0.0);
+    }
+    let ice = amount > 0.0;
+    let least = select(vec3<f32>(36.6, 37.3, 38.2), vec3<f32>(21.6, 21.95, 22.5), ice);
+    let away = degrees(acos(clamp(dot(ray, sun), -1.0, 1.0)));
+    let out = vec3<f32>(away) - least;
+    let around = atan2(ray.y - sun.y, dot(ray, normalize(vec3<f32>(-sun.z, 0.0, sun.x) + vec3<f32>(1e-5, 0.0, 0.0))));
+    let uneven = 0.8 + 0.12 * sin(around * 3.0 + 1.3) + 0.08 * sin(around * 7.0 + 0.4) + 0.25 * smoothstep(0.7, 1.0, sin(around));
+    let width = select(5.0, 3.2, ice);
+    var light = smoothstep(vec3<f32>(-0.55), vec3<f32>(0.35), out) * exp(-max(out, vec3<f32>(0.0)) / width) * uneven * 1.1;
+    // The prisms send almost nothing inside the least angle: the sky within the ring is a little darker than beyond it.
+    light += 0.10 * smoothstep(0.0, 6.0, out.g) * exp(-max(out.g, 0.0) / 22.0);
+    if ice && sun.y < 0.8 {
+        let flat_ray = normalize(ray.xz + vec2<f32>(1e-5, 0.0));
+        let flat_sun = normalize(sun.xz + vec2<f32>(1e-5, 0.0));
+        let turn = degrees(acos(clamp(dot(flat_ray, flat_sun), -1.0, 1.0))) * sqrt(max(1.0 - sun.y * sun.y, 0.01));
+        let rise = degrees(asin(clamp(ray.y, -1.0, 1.0)) - asin(clamp(sun.y, -1.0, 1.0)));
+        let past = vec3<f32>(turn) - least * (1.0 + 0.35 * sun.y * sun.y);
+        let mock = smoothstep(vec3<f32>(-0.7), vec3<f32>(0.25), past) * (0.8 * exp(-max(past, vec3<f32>(0.0)) / 0.9)
+            + 0.2 * exp(-max(past, vec3<f32>(0.0)) / 5.0));
+        light += 14.0 * mock * exp(-rise * rise / 0.5) * (1.0 - smoothstep(0.55, 0.8, sun.y));
+        // And the plates' faces mirror it all round the sky at its height, faintly.
+        light += 0.22 * exp(-rise * rise / 0.12) * smoothstep(1.0, 8.0, turn);
+    }
+    return beside * light * abs(amount) * 0.06 * smoothstep(-0.02, 0.05, ray.y);
+}
+
 /// One lane of the wreck: (cover 0..1, dust 0..1) at `p` (degrees from the sun). `angle` its direction, `offset` its
 /// centre line's distance from the sun and `width` its opaque core, degrees; `ragged` how far its edges wander (a share
 /// of the width); `reach` how far its dust trails on its two sides (degrees, along +/- its direction).
