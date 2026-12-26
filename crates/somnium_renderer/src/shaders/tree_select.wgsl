@@ -1,4 +1,5 @@
 //!include "depth_tie.wgsl"
+//!include "hiz_read.wgsl"
 // The tree renderer (`pass/tree.rs`, Sunscar, 3 Dec 2026): trees culled from coarse to fine, each tree's geometry
 // tied to its size on screen. `tree_lod.rs` holds the level rule this file transliterates, and its tests.
 //
@@ -294,16 +295,7 @@ fn is_occluded(world_min: vec3<f32>, world_max: vec3<f32>) -> bool {
     if (hi.x - lo.x) * (hi.y - lo.y) > 0.25 {
         return false;
     }
-    let extent = max(max((hi.x - lo.x) * params.hiz.x, (hi.y - lo.y) * params.hiz.y), 1.0);
-    let level = clamp(i32(ceil(log2(extent))) - 1, 0, i32(params.hiz.z) - 1);
-    let dims = vec2<f32>(textureDimensions(hiz, level));
-    let t0 = vec2<i32>(clamp(lo * dims, vec2<f32>(0.0), dims - vec2<f32>(1.0)));
-    let t1 = vec2<i32>(clamp(hi * dims, vec2<f32>(0.0), dims - vec2<f32>(1.0)));
-    var furthest = 1.0;
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t0.x, t0.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t1.x, t0.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t0.x, t1.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t1.x, t1.y), level).r);
+    let furthest = hiz_furthest(lo, hi, params.hiz.xy, i32(params.hiz.z));
     if furthest <= 0.0 {
         return false;
     }

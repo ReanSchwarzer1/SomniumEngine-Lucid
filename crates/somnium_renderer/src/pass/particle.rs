@@ -45,16 +45,22 @@ pub struct ParticlePass {
     sky_layout: wgpu::BindGroupLayout,
     sky_group: wgpu::BindGroup,
     sky_on: wgpu::Buffer,
+    tlas: Option<wgpu::Tlas>,
 }
 impl ParticlePass {
     pub fn new(
         device: &wgpu::Device,
         shaders: &crate::shaders::Shaders,
         global: &wgpu::BindGroupLayout,
+        // The scene's rays, for smoke under a roof (`SOMNIUM_SMOKE_ROOFED`); None: as before.
+        tlas: Option<&wgpu::Tlas>,
     ) -> Self {
+        let defines = if tlas.is_some() { crate::shaders::define::LOCAL_SHADOWS } else { somnium_shader::Defines::NONE };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Textured particles"),
-            source: wgpu::ShaderSource::Wgsl(shaders.source_or_panic("particle.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                shaders.source("particle.wgsl", defines).unwrap_or_else(|e| panic!("shader composition failed: {e}")).into(),
+            ),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Particle view and instances"),
@@ -87,7 +93,7 @@ impl ParticlePass {
                 },
             ],
         });
-        let sky_layout = sky_layout(device);
+        let sky_layout = sky_layout(device, tlas.is_some());
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Particle pipeline layout"),
             bind_group_layouts: &[Some(&layout), Some(global), Some(&sky_layout)],
@@ -150,11 +156,12 @@ impl ParticlePass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let (sky_group, sky_on) = stand_in_sky(device, &sky_layout);
+        let (sky_group, sky_on) = stand_in_sky(device, &sky_layout, tlas);
         Self {
             sky_layout,
             sky_group,
             sky_on,
+            tlas: tlas.cloned(),
             pipeline,
             layout,
             sampler,
@@ -223,10 +230,7 @@ impl ParticlePass {
         cloud_shadow: &wgpu::TextureView,
         cloud_shadow_params: &wgpu::Buffer,
     ) {
-        self.sky_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Particle sky light"),
-            layout: &self.sky_layout,
-            entries: &[
+        let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(shadow_atlas) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(env_cube) },
@@ -234,7 +238,12 @@ impl ParticlePass {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(cloud_shadow) },
                 wgpu::BindGroupEntry { binding: 5, resource: cloud_shadow_params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: self.sky_on.as_entire_binding() },
-            ],
+        ];
+        entries.extend(self.tlas.as_ref().map(rays));
+        self.sky_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Particle sky light"),
+            layout: &self.sky_layout,
+            entries: &entries,
         });
     }
     /// This frame's depth-tested sprite coverage; cleared even when emission stops.
@@ -333,7 +342,11 @@ impl ParticlePass {
     }
 }
 
-fn sky_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+fn rays(tlas: &wgpu::Tlas) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::AccelerationStructure(tlas) }
+}
+
+fn sky_layout(device: &wgpu::Device, traced: bool) -> wgpu::BindGroupLayout {
     let fragment = wgpu::ShaderStages::FRAGMENT;
     let texture = |binding, sample_type, view_dimension| wgpu::BindGroupLayoutEntry {
         binding,
@@ -354,9 +367,7 @@ fn sky_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         count: None,
     };
     let float = wgpu::TextureSampleType::Float { filterable: true };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Particle sky light BGL"),
-        entries: &[
+    let mut entries = vec![
             texture(0, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2),
             sampler(1, wgpu::SamplerBindingType::Comparison),
             texture(2, float, wgpu::TextureViewDimension::Cube),
@@ -364,12 +375,23 @@ fn sky_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             texture(4, float, wgpu::TextureViewDimension::D2),
             uniform(5),
             uniform(6),
-        ],
+    ];
+    if traced {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+            count: None,
+        });
+    }
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Particle sky light BGL"),
+        entries: &entries,
     })
 }
 
 /// One-texel stand-ins for the sky group, with `sky_on` 0 (the old fill), and the buffer `bind_sky` binds with 1.
-fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> (wgpu::BindGroup, wgpu::Buffer) {
+fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, tlas: Option<&wgpu::Tlas>) -> (wgpu::BindGroup, wgpu::Buffer) {
     use wgpu::util::DeviceExt;
     let texel = |label, format, layers| {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -405,10 +427,7 @@ fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> (wgpu:
         contents: bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 0.0]),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Particle sky stand-ins"),
-        layout,
-        entries: &[
+    let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&compare) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&cube) },
@@ -416,7 +435,12 @@ fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> (wgpu:
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&flat) },
             wgpu::BindGroupEntry { binding: 5, resource: zeros.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: zeros.as_entire_binding() },
-        ],
+    ];
+    entries.extend(tlas.map(rays));
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Particle sky stand-ins"),
+        layout,
+        entries: &entries,
     });
     (group, on)
 }

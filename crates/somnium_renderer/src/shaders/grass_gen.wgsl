@@ -17,6 +17,7 @@
 // runs over its capacity drops the rest; the draw clamps its count.
 
 //!include "grass_blade.wgsl"
+//!include "hiz_read.wgsl"
 
 struct BladeSlot {
     a: vec4<f32>,
@@ -211,16 +212,7 @@ fn occluded(p: vec3<f32>, h: f32, r: f32) -> bool {
     let reach = r / (min(a.w, b.w) * params.eye.w) / params.hiz.xy + 1.0 / params.hiz.xy;
     lo = clamp(lo - reach, vec2<f32>(0.0), vec2<f32>(1.0));
     hi = clamp(hi + reach, vec2<f32>(0.0), vec2<f32>(1.0));
-    let extent = max(max((hi.x - lo.x) * params.hiz.x, (hi.y - lo.y) * params.hiz.y), 1.0);
-    let level = clamp(i32(ceil(log2(extent))) - 1, 0, i32(params.hiz.z) - 1);
-    let dims = vec2<f32>(textureDimensions(hiz, level));
-    let t0 = vec2<i32>(clamp(lo * dims, vec2<f32>(0.0), dims - 1.0));
-    let t1 = vec2<i32>(clamp(hi * dims, vec2<f32>(0.0), dims - 1.0));
-    var furthest = 1.0;
-    furthest = min(furthest, textureLoad(hiz, t0, level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t1.x, t0.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t0.x, t1.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, t1, level).r);
+    let furthest = hiz_furthest(lo, hi, params.hiz.xy, i32(params.hiz.z));
     if furthest <= 0.0 {
         return false;
     }

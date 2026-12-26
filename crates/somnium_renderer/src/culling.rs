@@ -553,6 +553,14 @@ pub fn hiz_mip_level(rect: [f32; 4], width: u32, height: u32, mip_count: u32) ->
     level.clamp(0, mip_count as i32 - 1) as u32
 }
 
+/// The texels of `level` a footprint lies on, `[x0, y0, x1, y1]` inclusive, as hiz_read.wgsl reads them with
+/// `SOMNIUM_HIZ_WHOLE`: up to three a side. `None` over the strip a level leaves out when its size was rounded down.
+pub fn hiz_texels(rect: [f32; 4], width: u32, height: u32, level: u32) -> Option<[u32; 4]> {
+    let at = |v: f32, size: u32| ((v * size as f32) as u32).min(size - 1) >> level;
+    let t = [at(rect[0], width), at(rect[1], height), at(rect[2], width), at(rect[3], height)];
+    (t[2] < (width >> level).max(1) && t[3] < (height >> level).max(1)).then_some(t)
+}
+
 /// Decide whether a candidate is hidden.
 ///
 /// `furthest_depth` is the minimum (reversed-Z) of the (up to) four Hi-Z texels
@@ -642,6 +650,22 @@ mod hiz_tests {
             hiz_mip_level([0.0, 0.0, 2.0 / 1024.0, 2.0 / 1024.0], 1024, 1024, 11),
             0
         );
+    }
+
+    #[test]
+    fn the_opening_between_two_near_walls_is_read() {
+        // places-deep's stair, 26 Dec 2026: a wall behind a door, from 2.6 to 4.2 texels of its level. Near rock lies
+        // in texels 2 and 4, the opening in 3.
+        let (w, h) = (1920u32, 1080u32);
+        let px = 256.0;
+        let rect = [2.6 * px / w as f32, 0.1, 4.2 * px / w as f32, 0.3];
+        let level = hiz_mip_level(rect, w, h, 11);
+        assert_eq!(level, 8);
+        let [x0, _, x1, _] = hiz_texels(rect, w, h, level).unwrap();
+        assert_eq!((x0, x1), (2, 4), "texel 3, where one sees through, lies between");
+        // 1080 >> 8 is 4 rows, 1,024 pixels: what lies under them has no texel.
+        assert!(hiz_texels([0.1, 0.9, 0.2, 0.99], w, h, 8).is_none());
+        assert!(hiz_texels([0.9, 0.9, 1.0, 1.0], 1024, 1024, 5).is_some());
     }
 
     #[test]

@@ -177,6 +177,7 @@ impl Shaders {
             "gtao.wgsl",
             "hextile.wgsl",
             "hiz.wgsl",
+            "hiz_read.wgsl",
             "ibl_gen.wgsl",
             "light_gizmo.wgsl",
             "lighting_extra.wgsl",
@@ -576,6 +577,8 @@ mod tests {
             water_nets: 1.0,
             day_flames: 0.1,
             smoke_by_night: true,
+            smoke_roofed: true,
+            hiz_whole: true,
             night_fill: 3.0,
             cliff_true: true,
         };

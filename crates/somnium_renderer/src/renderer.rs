@@ -1512,7 +1512,12 @@ impl SomniumRenderer {
         );
 
         // Phase 11.5J: GPU billboard particle pass.
-        let particle_pass = ParticlePass::new(&ctx.device, &shaders, &global_pool.layout);
+        let particle_pass = ParticlePass::new(
+            &ctx.device,
+            &shaders,
+            &global_pool.layout,
+            raytrace_pass.tlas().filter(|_| crate::light_switches::get().smoke_roofed),
+        );
 
         // Phase 11.5I: Selection outline (stencil-based, renders to swapchain).
         let outline_pass = OutlinePass::new(

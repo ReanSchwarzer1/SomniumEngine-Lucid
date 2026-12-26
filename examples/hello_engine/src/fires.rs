@@ -237,6 +237,14 @@ impl Fires {
             {
                 emitter.enabled = lit && night > 0.5;
             }
+            // A torch's narrow column is a string of beads against a bright sky, until it is drawn better: only by night.
+            if smoke_by_fire()
+                && fire.radius < 0.15
+                && let Some(smoke) = fire.smoke
+                && let Some(emitter) = world.get_mut::<ParticleEmitter>(smoke)
+            {
+                emitter.enabled = lit && night > 0.5;
+            }
             if fire.roofed {
                 // Under a roof the draught takes it straight up the hood and the flue; set once, at its making.
                 continue;

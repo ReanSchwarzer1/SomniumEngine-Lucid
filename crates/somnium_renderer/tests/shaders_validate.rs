@@ -244,6 +244,17 @@ fn the_traced_fog_compiles_only_for_the_ray_query_variant() {
     assert!(!portable.contains("enable wgpu_ray_query"));
 }
 
+/// `SOMNIUM_SMOKE_ROOFED=1` builds the sprites with the TLAS (pass/particle.rs); without it they are as they were.
+#[test]
+fn the_smoke_that_knows_a_roof_compiles_only_for_the_ray_query_variant() {
+    let shaders = Shaders::new();
+    let traced = shaders.source("particle.wgsl", somnium_renderer::shaders::define::LOCAL_SHADOWS).unwrap();
+    check("particle+roofed", &traced);
+    let portable = shaders.source_or_panic("particle.wgsl");
+    assert!(!portable.contains("var smoke_accel"));
+    assert!(!portable.contains("enable wgpu_ray_query"));
+}
+
 #[test]
 fn the_lighting_extra_module_validates() {
     check("lighting_extra", &composed("lighting_extra.wgsl"));

@@ -1,4 +1,5 @@
 //!include "depth_tie.wgsl"
+//!include "hiz_read.wgsl"
 // Phase 15B: GPU instance frustum culling.
 // Phase 15E2: plus two-phase Hi-Z occlusion culling.
 //
@@ -125,21 +126,7 @@ fn is_occluded(world_min: vec3<f32>, world_max: vec3<f32>) -> bool {
         return false;
     }
 
-    // Pick the level where the footprint spans at most 2x2 texels, so four
-    // samples cover any candidate however large it is on screen.
-    let extent = max(max((hi.x - lo.x) * params.hiz_size.x,
-                         (hi.y - lo.y) * params.hiz_size.y), 1.0);
-    let level = clamp(i32(ceil(log2(extent))) - 1, 0, i32(params.hiz_mip_count) - 1);
-
-    let dims = vec2<f32>(textureDimensions(hiz, level));
-    let t0 = vec2<i32>(clamp(lo * dims, vec2<f32>(0.0), dims - vec2<f32>(1.0)));
-    let t1 = vec2<i32>(clamp(hi * dims, vec2<f32>(0.0), dims - vec2<f32>(1.0)));
-
-    var furthest = 1.0;
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t0.x, t0.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t1.x, t0.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t0.x, t1.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t1.x, t1.y), level).r);
+    let furthest = hiz_furthest(lo, hi, params.hiz_size, i32(params.hiz_mip_count));
 
     // A region still at infinity (the cleared 0) records no occluder at all.
     if furthest <= 0.0 {

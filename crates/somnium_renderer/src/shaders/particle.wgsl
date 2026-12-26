@@ -1,5 +1,8 @@
 // Linear HDR sprites; texture alpha, depth, lifetime and colour are independent.
 enable wgpu_binding_array;
+//!if LOCAL_SHADOWS
+enable wgpu_ray_query;
+//!endif
 struct ParticleView {
     view_proj: mat4x4<f32>,
     camera_right: vec3<f32>, _pad0: f32,
@@ -45,6 +48,21 @@ struct GpuParticle {
 @group(2) @binding(4) var cloud_shadow_tex: texture_2d<f32>;
 @group(2) @binding(5) var<uniform> cloud_shadow_params: vec4<f32>;
 @group(2) @binding(6) var<uniform> sky_on: vec4<f32>;
+//!if LOCAL_SHADOWS
+// `SOMNIUM_SMOKE_ROOFED=1` (lane engine, 26 Dec 2026): smoke asks the scene itself for its sun and sky. Under the traced
+// sun the cascades hold no opaque casters, and the sky's cube knows no roof: a hearth's smoke stood in a dark hall as a
+// solid white beam, lit as in an open field.
+@group(2) @binding(7) var smoke_accel: acceleration_structure;
+fn way_open(origin: vec3<f32>, dir: vec3<f32>, reach: f32) -> f32 {
+    var rq: ray_query;
+    // 0x5: force opaque and stop at the first hit; mask 0x1: opaque casters, as the sun's own ray.
+    rayQueryInitialize(&rq, smoke_accel, RayDesc(0x5u, 0x1u, 0.02, reach, origin, dir));
+    rayQueryProceed(&rq);
+    return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
+}
+//!endif
+// What a room lets in of the sky, through its windows and doors.
+const ROOM_SKY: f32 = 0.03;
 // How much of the sun reaches a point: one tap of its cascade (smoke is soft; a 3x3 filter buys nothing here).
 fn sun_seen(world: vec3<f32>, depth: f32) -> f32 {
     var c = 3u;
@@ -82,6 +100,8 @@ struct Out {
     @location(7) @interpolate(flat) flutter: f32,
     @location(8) view_dir: vec3<f32>,
     @location(9) world: vec3<f32>,
+    // How open the way is to the sun and to the sky, 0 to 1.
+    @location(10) open: vec2<f32>,
 }
 // A flame tongue's turbulence (bit 4).
 fn flame_hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -106,6 +126,17 @@ fn flame_noise(p: vec2<f32>) -> f32 {
     out.position = pview.view_proj * vec4(corner,1.);
     out.view_dir = corner - pview.camera_pos;
     out.world = corner;
+    out.open = vec2(1.);
+    //!if LOCAL_SHADOWS
+    if (p.flags & 8u) != 0u {
+        // Four rays to a puff, one a corner, so what is open fades across it.
+        let side = (corner - p.position) / max(p.size, .01);
+        out.open.y = way_open(p.position, normalize(vec3(0., 1.2, 0.) + side), 60.);
+        if dot(sun.color, vec3(1.)) > 0. {
+            out.open.x = way_open(mix(p.position, corner, .5), normalize(sun.direction), 2000.);
+        }
+    }
+    //!endif
     out.uv = p.uv_rect.xy + uv*p.uv_rect.zw;
     out.local_uv = uv; out.colour = p.color; out.tip = p.tip_tint;
     out.uv_rect = p.uv_rect; out.flutter = p.flutter;
@@ -188,7 +219,7 @@ struct Fragment {
             // (a scattering puff sees the whole sphere; the cube scaled as the surfaces' IBL is). So spray at a low
             // sun no longer glows in a shaded lane, and smoke at night is lit by the night sky, not black.
             let world = in.world;
-            var seen = sun_seen(world, length(in.view_dir));
+            var seen = sun_seen(world, length(in.view_dir)) * in.open.x;
             var clouds = 1.0;
             if cloud_shadow_params.w > 0.0 {
                 let cuv = (world.xz - cloud_shadow_params.xy) / max(cloud_shadow_params.z, 1.0) * 0.5 + 0.5;
@@ -209,7 +240,8 @@ struct Fragment {
             }
             let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
             let down = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, -1.0, 0.0), 6.0).rgb;
-            rgb *= sun.color * (phase * seen) + 0.5 * (up + down) * sun.ibl_intensity + by_night + own_fire;
+            let sky_open = mix(ROOM_SKY, 1.0, in.open.y);
+            rgb *= sun.color * (phase * seen) + (0.5 * (up + down) * sun.ibl_intensity + by_night) * sky_open + own_fire;
         } else {
             rgb *= sun.color * phase + sun.color * (0.08 * sun.ibl_intensity) + own_fire;
         }
