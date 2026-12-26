@@ -6,11 +6,48 @@
 //   - soft: broad swells, drifts and grain, and the ground's own small relief under it;
 //   - in patches on needles, leaves and bushes, more of it seen from above; and on the far ground.
 // Everywhere else `snow_deep` is 0 and the answer is `apply_snow`'s, unchanged.
+// The weather can lay a cover of its own on any land (sky, 26 Dec 2026; `SnowMap::fallen`, p6 and p7): the light snow of
+// the hill towns, which melts, and soot in the desert, in its own colour. It lies by the same rules.
 
-/// How far the ground stands in winter, 0..1: 0 wherever the map does not hold.
+/// 1 where what lies is the weather's cover and not deep winter's: `snow_deep` sets it.
+var<private> snow_dye: f32 = 0.0;
+/// How much of this pixel is lying cover that takes a low sun's cold shade (`snow_sky`).
+var<private> snow_shade: f32 = 0.0;
+
+/// How much of the weather's own cover lies here, 0..1.
+fn snow_fallen(world: vec3<f32>) -> f32 {
+    if snow_params.p6.w <= 0.0 {
+        return 0.0;
+    }
+    let high = clamp((world.y - 60.0) * snow_params.p7.x, -0.4, 1.2);
+    let way = distance(world.xz, view.camera_pos.xz) / max(snow_params.p7.y, 1.0);
+    return saturate(snow_params.p6.w * (1.0 + high)) * (1.0 - smoothstep(0.45, 1.0, way));
+}
+
+/// How far the ground stands in winter, 0..1: 0 wherever neither the map nor the weather's cover holds.
 fn snow_deep(world: vec3<f32>) -> f32 {
     let local = snow_line_at(world.xz);
-    return smoothstep(500.0, 800.0, world.y - local.x) * local.y;
+    let winter = smoothstep(500.0, 800.0, world.y - local.x) * local.y;
+    let fallen = snow_fallen(world);
+    snow_dye = select(0.0, 1.0, fallen > winter);
+    return max(winter, fallen);
+}
+
+/// The colour of what lies, after `snow_deep`.
+fn snow_colour() -> vec3<f32> {
+    return mix(vec3<f32>(0.80, 0.835, 0.875), snow_params.p6.rgb, snow_dye);
+}
+
+/// The sky's light on lying snow. Under a low sun the deck and the air round it are orange, and snow lit by them alone
+/// was brown and could be sand (the lead, 26 Dec): an eye at dusk sees the shade on snow blue and only what the sun
+/// touches warm. The light keeps its strength; its colour goes cold as the sun sinks.
+fn snow_sky(sky: vec3<f32>) -> vec3<f32> {
+    if snow_shade <= 0.0 {
+        return sky;
+    }
+    let low = 1.0 - smoothstep(0.03, 0.36, snow_params.p2.y);
+    let cold = dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722)) * vec3<f32>(0.78, 1.0, 1.46);
+    return mix(sky, cold, 0.8 * low * snow_shade);
 }
 
 /// Metres along `dir` to the first solid thing (opaque casters; leaves and needles let snow by), or -1. `front` of the
@@ -81,9 +118,11 @@ fn snow_skin(xz: vec2<f32>, footprint: f32, drift: f32) -> vec2<f32> {
 fn snow_lay(s_in: Surface, amount: f32, n: vec3<f32>, edge: f32) -> Surface {
     var s = s_in;
     let age = saturate(snow_params.p1.z * 0.5 + edge);
-    let albedo = mix(vec3<f32>(0.80, 0.835, 0.875), vec3<f32>(0.60, 0.615, 0.63), age);
+    let albedo = mix(mix(vec3<f32>(0.80, 0.835, 0.875), vec3<f32>(0.60, 0.615, 0.63), age), snow_params.p6.rgb, snow_dye);
+    let dark = 1.0 - saturate(albedo.g * 1.2);
     s.albedo = mix(s.albedo, albedo, amount);
-    s.roughness = mix(s.roughness, mix(0.62, 0.8, age), amount);
+    s.roughness = mix(s.roughness, mix(mix(0.62, 0.8, age), 0.92, dark), amount);
+    snow_shade = amount * (1.0 - dark);
     s.metallic *= 1.0 - amount;
     s.normal = normalize(mix(s.normal, n, amount));
     s.bent_normal = normalize(mix(s.bent_normal, n, amount));
@@ -209,7 +248,14 @@ fn snow_lane(xz: vec2<f32>, way: f32, footprint: f32) -> SnowLane {
 /// `far_ground` the stand-ins and backdrop past it.
 fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face_n: vec3<f32>, ground: bool,
                    far_ground: bool, way: f32) -> Surface {
-    let deep = snow_deep(world);
+    var deep = snow_deep(world);
+    if snow_dye > 0.0 && snow_params.p7.z > 0.0 {
+        // A thin snow that melts: roofs and walls are colder than the ground and hold it, trodden ways lose it first,
+        // slopes turned to the sun before those in shade.
+        let sun = snow_params.p2.xz / max(length(snow_params.p2.xz), 1e-4);
+        let eaten = select(-0.16, 0.08 + 0.45 * way, ground || far_ground) + 0.5 * dot(geo_n.xz, sun);
+        deep = saturate(deep - snow_params.p7.z * eaten * smoothstep(0.0, 0.2, deep));
+    }
     if deep <= 0.0 {
         if far_ground && !snow_far_ground {
             return surface_in;
@@ -246,7 +292,8 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         // What lies under still swells through it a little: a rut, a kerb, a stone.
         let under = normalize(mix(geo_n, s.normal, 0.18 + 0.2 * thin));
         s = snow_lay(s, amount, normalize(under - vec3<f32>(skin.x, 0.0, skin.y)), 0.0);
-        let packed = mix(vec3<f32>(0.66, 0.66, 0.655), SNOW_SLUSH, lane.dirt * 0.62) * (1.0 - 0.36 * lane.hollow);
+        let packed = mix(mix(vec3<f32>(0.66, 0.66, 0.655), snow_params.p6.rgb * 0.8, snow_dye), SNOW_SLUSH, lane.dirt * 0.62)
+            * (1.0 - 0.36 * lane.hollow);
         s.albedo = mix(s.albedo, mix(wet, packed, amount), thin);
     } else {
         // A made thing, a rock, a trunk: what faces up holds it, what stands upright does not.
@@ -272,6 +319,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     if !far_ground || snow_far_ground {
         old = apply_snow(surface_in, world, geo_n);
     }
+    snow_shade *= whole;
     s.albedo = mix(old.albedo, s.albedo, whole);
     s.roughness = mix(old.roughness, s.roughness, whole);
     s.metallic = mix(old.metallic, s.metallic, whole);
@@ -313,5 +361,7 @@ fn snow_on_card(world: vec3<f32>, crown_n: vec3<f32>, leaf_n: vec3<f32>, view_di
         + (snow_noise(world.xz - world.y * vec2<f32>(0.46, 0.9), 1.3) - 0.5) * 0.9 * snow_fade(footprint, 1.3)
         + (snow_noise(world.xz, 23.0) - 0.5) * 0.35;
     let far_share = 0.03 + 0.5 * smoothstep(-0.05, 0.42, relief.y * 0.45 - 0.2 + lumps);
-    return mix(far_share, clumps, snow_fade(footprint, 0.3)) * 0.92 * deep;
+    let lies = mix(far_share, clumps, snow_fade(footprint, 0.3)) * 0.92 * deep;
+    snow_shade = lies * snow_colour().g;
+    return lies;
 }

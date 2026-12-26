@@ -6,6 +6,8 @@
 //   p2 = (direction toward the sun, metres per pixel per metre of distance)
 //   p3 = (wind direction x, z, scour, unused)
 //   p4 = (snowline map: x0, z0 in scene metres, 1 / cell, on), p5 = (its width, height, metres from the eye to it, unused)
+//   p6 = (colour of what the weather laid down, how much of it lies 0..1), p7 = (more of it per metre of height over
+//        60 m, metres from the eye it reaches, how far sun and warm ground eat it 0..1, unused): snow_deep.wgsl
 // The map (binding 35: metres, row by row along +Z, in a storage buffer: shading's fragment stage already holds the
 // device's 16 sampled textures) replaces the snowline where it covers; it already carries the sun's shade.
 // Off (p0.x 0) costs one branch.
@@ -17,6 +19,8 @@ struct SnowParams {
     p3: vec4<f32>,
     p4: vec4<f32>,
     p5: vec4<f32>,
+    p6: vec4<f32>,
+    p7: vec4<f32>,
 }
 @group(1) @binding(34) var<uniform> snow_params: SnowParams;
 @group(1) @binding(35) var<storage, read> snow_map: array<f32>;
