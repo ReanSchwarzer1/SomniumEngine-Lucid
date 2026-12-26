@@ -50,6 +50,8 @@ struct GpuParticle {
 @group(2) @binding(5) var<uniform> cloud_shadow_params: vec4<f32>;
 @group(2) @binding(6) var<uniform> sky_on: vec4<f32>;
 @group(2) @binding(8) var scene_depth: texture_depth_2d;
+// The auto exposure's reading: [0] its multiplier, [1] the adapted EV100, a frame old.
+@group(2) @binding(9) var<storage, read> metered: array<f32>;
 //!if LOCAL_SHADOWS
 // `SOMNIUM_SMOKE_ROOFED=1` (lane engine, 26 Dec 2026): smoke asks the scene itself for its sun and sky. Under the traced
 // sun the cascades hold no opaque casters, and the sky's cube knows no roof: a hearth's smoke stood in a dark hall as a
@@ -158,22 +160,131 @@ fn flame_noise(p: vec2<f32>) -> f32 {
     let i = floor(p); let f = fract(p); let u = f * f * (3. - 2. * f);
     return mix(mix(flame_hash(i), flame_hash(i + vec2(1., 0.)), u.x), mix(flame_hash(i + vec2(0., 1.)), flame_hash(i + vec2(1., 1.)), u.x), u.y);
 }
+// ── Sunscar's fire, 19 Nov 2026 (design/fire/FIRE.md) ─────────────────────────────────────────────────────────────
+// A blackbody from 800 to 2,200 K in steps of 100 K (Planck through the CIE 1931 observer; the game's
+// tools/fire/fire_book.py): its colour in linear Rec.709 at unit luminance, and its luminance's log2 in cd/m2.
+const BB_RGB = array<vec3<f32>, 15>(vec3(4.8649, -0.0386, -0.0919), vec3(4.5980, 0.0410, -0.0942), vec3(4.3193, 0.1240, -0.0953), vec3(4.0502, 0.2039, -0.0944), vec3(3.7996, 0.2780, -0.0911), vec3(3.5704, 0.3456, -0.0854), vec3(3.3626, 0.4065, -0.0771), vec3(3.1751, 0.4612, -0.0663), vec3(3.0060, 0.5101, -0.0532), vec3(2.8535, 0.5539, -0.0379), vec3(2.7157, 0.5931, -0.0206), vec3(2.5909, 0.6283, -0.0016), vec3(2.4776, 0.6599, 0.0190), vec3(2.3745, 0.6883, 0.0410), vec3(2.2805, 0.7139, 0.0641));
+const BB_LOG2_CD = array<f32, 15>(-6.9350, -2.3061, 1.4390, 4.5328, 7.1324, 9.3481, 11.2593, 12.9251, 14.3900, 15.6883, 16.8471, 17.8877, 18.8274, 19.6802, 20.4576);
+// A candle's foot glows blue (CH and C2 near 431 and 516 nm): linear Rec.709 at unit luminance.
+const BLUE_FOOT = vec3<f32>(0.53, 0.88, 3.53);
+// The book's encoding (fire_book.py): R and a small book's B are log2(Y / peak) over 16 stops; motion +-12 px.
+const BOOK_STOPS = 16.0;
+const BOOK_MOTION_PX = 12.0;
+// A flame's card is never drawn smaller than this, pixels tall: past it, it is a soft point of its own whole light.
+const FAR_PX = 2.5;
+
+fn blackbody_rgb(t: f32) -> vec3<f32> {
+    let x = clamp((t - 800.) / 100., 0., 13.999);
+    let i = u32(floor(x));
+    return max(mix(BB_RGB[i], BB_RGB[i + 1u], fract(x)), vec3(0.));
+}
+fn blackbody_cd(t: f32) -> f32 {
+    let x = clamp((t - 800.) / 100., 0., 13.999);
+    let i = u32(floor(x));
+    return exp2(mix(BB_LOG2_CD[i], BB_LOG2_CD[i + 1u], fract(x)));
+}
+// A fire's own light as an eye fixed on it sees it: when the camera exposes darker than FIRE_EYE_EV (the auto exposure's EV
+// in use, [1]), the fire's own pixels are taken down by the difference; its light on the world is never changed. A night at
+// EV -2 against EV 5 keeps a flame's core white, its edges yellow and orange and its tips red instead of one white blob.
+const FIRE_EYE_EV: f32 = 5.0;
+fn fire_eye() -> f32 { return exp2(min(metered[1] - FIRE_EYE_EV, 0.0)); }
+// How far in front of what it meets this fragment is, along the eye's ray, as a 0..1 fade over `reach` metres.
+fn soft_depth(in: Out, reach: f32) -> f32 {
+    let far = length(in.view_dir);
+    return saturate(far * (in.position.z / max(textureLoad(scene_depth, vec2<i32>(in.position.xy), 0), 1e-9) - 1.) / reach);
+}
+fn book_decode(code: f32) -> f32 {
+    return select(0., exp2((code - 1.) * BOOK_STOPS), code > 1.5 / 255.);
+}
+fn book_texel(index: i32, frame: u32, band0: u32, cols: u32, cell: vec2<f32>, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    let origin = vec2(f32(frame % cols), f32(frame / cols + band0)) * cell;
+    return textureSampleLevel(textures[index], sprite_sampler, origin + clamp(uv, vec2(.002), vec2(.998)) * cell, lod);
+}
+// Voronoi cells for the coal bed: the nearest and second-nearest feature and the nearest cell's id.
+fn coal_cells(p: vec2<f32>) -> vec3<f32> {
+    let i = floor(p);
+    var d1 = 8.0; var d2 = 8.0; var id = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let c = i + vec2(f32(x), f32(y));
+            let h = vec2(flame_hash(c), flame_hash(c + vec2(17.3, 5.1)));
+            let d = distance(p, c + 0.15 + 0.7 * h);
+            if d < d1 { d2 = d1; d1 = d; id = flame_hash(c + vec2(3.7, 9.2)); } else if d < d2 { d2 = d; }
+        }
+    }
+    return vec3(d1, d2, id);
+}
+
+// One pixel's angle, radians: the view-projection's second row is as long as the projection's own.
+fn pixel_angle() -> f32 {
+    let row = vec3(pview.view_proj[0].y, pview.view_proj[1].y, pview.view_proj[2].y);
+    return 2. / max(length(row) * f32(textureDimensions(scene_depth).y), 1.);
+}
+
 @vertex fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Out {
     let p = particles[iid]; let uv = UV[vid];
     if (p.flags & PLUME) != 0u { return plume_vertex(p, iid, uv); }
-    let xy = vec2((uv.x - .5) * p.size, (.5 - uv.y) * p.size * p.aspect);
-    let c = cos(p.rotation); let s = sin(p.rotation);
-    let offset = vec2(c*xy.x-s*xy.y,s*xy.x+c*xy.y);
-    var right = pview.camera_right; var up = pview.camera_up;
-    if (p.flags & 2u) != 0u {
-        let horizontal = vec3(right.x, 0., right.z);
-        right = horizontal / max(length(horizontal),0.00001);
-        if length(horizontal) < 0.00001 { right = vec3(1.,0.,0.); }
-        up = vec3(0.,1.,0.);
-    }
     var out: Out;
-    let corner = p.position + right*offset.x + up*offset.y;
+    var corner: vec3<f32>;
+    out.flutter = p.flutter;
+    if (p.flags & 32u) != 0u {
+        // A flame's card (bit 5): it stands on its bed, turns to face the eye about the vertical, and as the eye rises
+        // over the fire tilts toward it, up to 40 degrees, where the book's 40-degree view takes over; its top leans
+        // with the wind.
+        let w = p.size; let h = p.size * p.aspect; let bed_v = p.tip_tint.x;
+        let to_eye = pview.camera_pos - p.position;
+        let flat_len = length(to_eye.xz);
+        var f = vec3(0., 0., 1.);
+        if flat_len > 1.0e-4 { f = vec3(to_eye.x, 0., to_eye.z) / flat_len; }
+        let has_down = p.tip_tint.z > .5;
+        let tilt = select(0., clamp(atan2(to_eye.y, max(flat_len, 1.0e-4)), 0., .6981317), has_down);
+        let right = vec3(f.z, 0., -f.x);
+        let up = cos(tilt) * vec3(0., 1., 0.) - sin(tilt) * f;
+        // A card smaller than FAR_PX pixels grows about its light's centre to that size, its light spread over the
+        // larger card (the fragment's far blob), so a far lamp is a steady point of its own light, never a sprite
+        // that falls between pixels and blinks under FSR (photoreal's glints draw only the 256 nearest lamps).
+        let centre_y = .35 * h * bed_v;
+        let seen = h / max((pview.view_proj * vec4(p.position + up * centre_y, 1.)).w * pixel_angle(), 1.0e-6);
+        let grow = max(1., FAR_PX / max(seen, 1.0e-4));
+        let x = (uv.x - .5) * w * grow;
+        let y = centre_y + ((bed_v - uv.y) * h - centre_y) * grow;
+        let rise = clamp(y / max(h * bed_v, 1.0e-4), 0., 1.);
+        corner = p.position + right * x + up * y + vec3(p.color.z, 0., p.color.w) * rise * rise;
+        out.flutter = tilt / .6981317;
+        out.plume = vec4(p.rotation, p.flutter, grow, 0.);
+    } else if (p.flags & 64u) != 0u {
+        // A bed of coals (bit 6): a disc lying flat; `uv` is metres across it.
+        let offset = (uv - .5) * p.size;
+        corner = p.position + vec3(offset.x, 0., offset.y);
+        out.uv = offset;
+    } else if (p.flags & 128u) != 0u {
+        // A spark (bit 7): the streak it draws in its shutter, from where it was to where it is, as wide as it is.
+        let travel = p.uv_rect.xyz * p.uv_rect.w;
+        let to_eye = normalize(pview.camera_pos - p.position);
+        var along = travel;
+        if length(along) < p.size * .25 { along = pview.camera_up * p.size * .25; }
+        let side = normalize(cross(along, to_eye)) * p.size * .5;
+        let dir = normalize(along);
+        corner = p.position - along * uv.y + dir * p.size * .5 * (1. - 2. * uv.y) + side * (uv.x * 2. - 1.);
+    } else {
+        let xy = vec2((uv.x - .5) * p.size, (.5 - uv.y) * p.size * p.aspect);
+        let c = cos(p.rotation); let s = sin(p.rotation);
+        let offset = vec2(c*xy.x-s*xy.y,s*xy.x+c*xy.y);
+        var right = pview.camera_right; var up = pview.camera_up;
+        if (p.flags & 2u) != 0u {
+            let horizontal = vec3(right.x, 0., right.z);
+            right = horizontal / max(length(horizontal),0.00001);
+            if length(horizontal) < 0.00001 { right = vec3(1.,0.,0.); }
+            up = vec3(0.,1.,0.);
+        }
+        corner = p.position + right*offset.x + up*offset.y;
+    }
     out.position = pview.view_proj * vec4(corner,1.);
+    if (p.flags & 32u) != 0u {
+        // Seen from above, the flames of the near half of the bed stand in front of the card: it is tested as if so much
+        // nearer, or the bed's floor hides them and the fire hangs on the far rim.
+        out.position.z *= out.position.w / max(out.position.w - .25 * p.size * out.flutter, .01);
+    }
     out.view_dir = corner - pview.camera_pos;
     out.world = corner;
     out.open = vec2(1.);
@@ -187,9 +298,9 @@ fn flame_noise(p: vec2<f32>) -> f32 {
         }
     }
     //!endif
-    out.uv = p.uv_rect.xy + uv*p.uv_rect.zw;
+    if (p.flags & 64u) == 0u { out.uv = p.uv_rect.xy + uv*p.uv_rect.zw; }
     out.local_uv = uv; out.colour = p.color; out.tip = p.tip_tint;
-    out.uv_rect = p.uv_rect; out.flutter = p.flutter;
+    out.uv_rect = p.uv_rect;
     out.texture_index = p.texture_index; out.flags = p.flags;
     return out;
 }
@@ -198,6 +309,93 @@ struct Fragment {
     @location(1) reactive: vec4<f32>,
 }
 @fragment fn fs_main(in: Out) -> Fragment {
+    var out: Fragment;
+    // Derivatives first, in uniform control flow: a book's level of detail.
+    let duv_x = dpdx(in.local_uv);
+    let duv_y = dpdy(in.local_uv);
+    if (in.flags & 32u) != 0u && in.texture_index >= 0 {
+        // A flame's card from its simulated book (bit 5): frame A carried forward along its motion and frame B back,
+        // blended; luminance from R, colour from the temperature in G through a blackbody, at the book's peak
+        // luminance scaled to its lamp; the 40-degree band blended in as the eye rises; faded where it meets the
+        // pan or the wick.
+        let frames = max(u32(in.tip.y + .5), 1u);
+        let down0 = u32(in.tip.z + .5);
+        let cols = max(u32(in.uv_rect.z + .5), 1u);
+        let rows = max(u32(in.uv_rect.w + .5), 1u);
+        let fa = u32(in.uv_rect.x + .5) % frames;
+        let fb = (fa + 1u) % frames;
+        let t = in.uv_rect.y;
+        let dims = vec2<f32>(textureDimensions(textures[in.texture_index]));
+        let cell = vec2(1. / f32(cols), 1. / f32(rows + down0));
+        let frame_px = dims * cell;
+        let footprint = max(length(duv_x * frame_px), length(duv_y * frame_px));
+        let lod = max(log2(max(footprint, 1.0e-4)), 0.);
+        let small = (in.flags & 512u) != 0u;
+        let down = clamp(in.flutter, 0., 1.) * select(0., 1., down0 > 0u);
+        var y = 0.; var yt = 0.; var blue = 0.;
+        for (var band = 0u; band < 2u; band++) {
+            let share = select(1. - down, down, band == 1u);
+            if share <= .001 { continue; }
+            let band0 = select(0u, down0, band == 1u);
+            var mv = vec2(0.);
+            if !small {
+                let m = book_texel(in.texture_index, fa, band0, cols, cell, in.local_uv, lod);
+                mv = (m.ba - .5) * 2. * BOOK_MOTION_PX / frame_px;
+            }
+            let a = book_texel(in.texture_index, fa, band0, cols, cell, in.local_uv - mv * t, lod);
+            let b = book_texel(in.texture_index, fb, band0, cols, cell, in.local_uv + mv * (1. - t), lod);
+            let ya = book_decode(a.r) * (1. - t); let yb = book_decode(b.r) * t;
+            y += (ya + yb) * share;
+            yt += (ya * (800. + 1400. * a.g) + yb * (800. + 1400. * b.g)) * share;
+            if small && in.local_uv.y > .4 { blue += (book_decode(a.b) * (1. - t) + book_decode(b.b) * t) * share; }
+        }
+        let temperature = yt / max(y, 1.0e-12);
+        let gain = in.colour.x * clamp(in.colour.y, 0., 1.) * fire_eye()
+            * soft_depth(in, .06);
+        var rgb = (y * blackbody_rgb(temperature) + blue * BLUE_FOOT) * gain;
+        // Far (bit 5 grown, `plume.z`): the card's whole light, its mean over its peak (`plume.x`) at this frame's power
+        // (`plume.y`), as a soft blob over the grown card, so a point's light is the flame's at any distance.
+        let grow = in.plume.z;
+        if grow > 1.001 {
+            let c = vec2(.5, in.tip.x * .65);
+            let q = (in.local_uv - c) / .18;
+            let blob = exp(-.5 * dot(q, q)) / .2036;
+            let far = in.plume.x * in.plume.y / (grow * grow) * blob;
+            rgb = mix(rgb, far * blackbody_rgb(select(1750., 1800., small)) * gain, smoothstep(1., 2., grow));
+            y = mix(y, far, smoothstep(1., 2., grow));
+        }
+        out.colour = vec4(max(rgb, vec3(0.)), 0.);
+        // Fast-moving light: as reactive as it is bright, so FSR does not smear a tongue's last place.
+        out.reactive = vec4(clamp(log2(max(y, 1.0e-6)) / 8. + 1., 0., 1.) * clamp(in.colour.y, 0., 1.), 0., 0., 0.);
+        return out;
+    }
+    if (in.flags & 64u) != 0u {
+        // A bed of coals (bit 6): lumps with a dark crust over cracks glowing at the bed's heat, each lump breathing
+        // slowly, the rim cooler and ashen; emission at the blackbody's own luminance, opaque over the pan's floor.
+        let radius = length(in.local_uv * 2. - 1.);
+        let hot = in.colour.x; let fade = clamp(in.colour.y, 0., 1.); let seed = in.colour.z; let clock = in.colour.w;
+        // Two sizes of lump (wood breaks into coals of every size), warped so no cell edge runs straight.
+        let warp = vec2(flame_noise(in.uv * 31. + seed), flame_noise(in.uv * 31. + seed + 7.3)) - .5;
+        let q = in.uv / .022 + seed * 17. + warp * 1.4;
+        let c = coal_cells(q);
+        let c2 = coal_cells(q * 2.3 + 5.1);
+        // A gap glows only where the lumps on either side are hot enough: about a third of the gaps, unevenly.
+        let gap = 1. - smoothstep(0., .07 + .05 * flame_noise(q * 3.), c.y - c.x);
+        let gap_hot = smoothstep(.45, .8, flame_noise(q * .7 + seed * 3.)) * gap;
+        let breath = 1. + .05 * sin(clock * .45 * 6.2831853 + c.z * 6.2831853) + .03 * sin(clock * 1.7 + c.z * 40.);
+        // Most lumps are black-crusted (750-950 K, barely glowing); a few are hot right through.
+        let heat = pow(c.z, 3.) * .8 + .2 * c2.z;
+        var temperature = mix(780., hot - 60., heat) * breath;
+        temperature = mix(temperature, hot + 30., gap_hot);
+        temperature -= 220. * smoothstep(.5, 1., radius);
+        let crust = smoothstep(.25, .75, flame_noise(q * 2.3 + seed)) * (1. - gap_hot) * (1. - .8 * heat);
+        let emissivity = mix(.9, .05, crust);
+        let coverage = (1. - smoothstep(.86, 1., radius)) * soft_depth(in, .03);
+        let rgb = blackbody_rgb(temperature) * (emissivity * blackbody_cd(temperature) * fade * fire_eye());
+        out.colour = vec4(rgb * coverage, coverage);
+        out.reactive = vec4(coverage, 0., 0., 0.);
+        return out;
+    }
     var sprite = vec4(1.);
     // Lit and a flame at once (bits 3 and 4): the smoke of a fire, a torn puff whose `uv_rect` holds the light its own
     // fire throws on it (somnium_core particle.rs), in cd/m2 for a white puff.
@@ -214,6 +412,10 @@ struct Fragment {
         let far = length(in.view_dir);
         let wall = far * in.position.z / max(textureLoad(scene_depth, vec2<i32>(in.position.xy), 0), 1e-9);
         sprite.a = body.x * saturate((wall - far) / (in.plume.y * .7)) * saturate(far / (in.plume.y + .3) - .3);
+    } else if (in.flags & 128u) != 0u {
+        // A spark's streak (bit 7): soft across, brightest at its head, fading toward its tail.
+        let across = 1. - abs(in.local_uv.x * 2. - 1.);
+        sprite.a = across * across * mix(1., .35, in.local_uv.y) * soft_depth(in, .1);
     } else if in.texture_index >= 0 {
         // Bend the textured silhouette, with zero displacement at the wick.
         // Sampling is clamped to this atlas cell, never its neighbour.
@@ -260,7 +462,10 @@ struct Fragment {
     let alpha = clamp(select(in.colour.a, 1., is_plume) * sprite.a,0.,1.);
     let tint = select(mix(vec3(1.),in.tip,smoothstep(.12,.72,1.-in.local_uv.y)), vec3(1.), by_fire || is_plume);
     var rgb = max(in.colour.rgb * tint * sprite.rgb,vec3(0.)) * alpha;
-    if DAY_FLAMES > 0.0 && (in.flags & 9u) == 1u && sky_on.x > 0.5 {
+    if (in.flags & 128u) != 0u {
+        // A spark is the fire's own light too, at its own luminance.
+        rgb *= fire_eye();
+    } else if DAY_FLAMES > 0.0 && (in.flags & 9u) == 1u && sky_on.x > 0.5 {
         let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
         let down = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, -1.0, 0.0), 6.0).rgb;
         let sky = dot(0.5 * (up + down), vec3<f32>(0.2126, 0.7152, 0.0722)) * sun.ibl_intensity;
@@ -314,7 +519,6 @@ struct Fragment {
             rgb *= sun.color * phase + sun.color * (0.08 * sun.ibl_intensity) + own_fire;
         }
     }
-    var out: Fragment;
     out.colour = vec4(rgb,select(alpha,0.,(in.flags & 1u) != 0u));
     // Texture alpha and scene depth decide actual visible coverage. Empty sprite
     // corners leave static history intact, including for additive flame sprites.

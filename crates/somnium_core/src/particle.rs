@@ -125,12 +125,64 @@ pub struct ParticleEmitter {
     /// emitter a volume, which is what rain needs: a camera-anchored box
     /// overhead, so precipitation exists where the player is and nowhere else.
     pub spawn_extents: [f32; 3],
+    /// A flame's card: one instance from a simulated flipbook in place of spawned particles (Sunscar's fire). Never
+    /// saved: the shell makes it.
+    pub card: Option<FlameCard>,
+    /// A bed of coals lying flat under an open fire, drawn by the coal shader in place of particles.
+    pub coals: Option<CoalBed>,
+    /// Seconds of a camera's shutter: above zero each particle is drawn as the streak it makes in that time (sparks).
+    pub stretch: f32,
 
     // ── Runtime state (not user-facing) ──────────────────────────────────────
     /// Live particles owned by this emitter.
     pub particles: Vec<ParticleState>,
     /// Fractional carry-over for sub-frame spawning.
     pub spawn_accum: f32,
+}
+
+/// One flame drawn from its kind's simulated flipbook (`somnium_core::fire::FlameBook`): a card standing on the
+/// emitter's point, its bed there, turning to face the eye and leaning toward it as the eye rises over the fire.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlameCard {
+    /// Width and height, metres.
+    pub size: [f32; 2],
+    /// Where the bed sits on the card, down from its top (0..1): the emitter's point is there.
+    pub bed_v: f32,
+    /// Luminance where the book's R is 1, cd/m2.
+    pub peak_cd_m2: f32,
+    pub frames: u32,
+    pub columns: u32,
+    pub rows: u32,
+    /// The first row of the 40-degree view (0: level only).
+    pub down_row0: u32,
+    pub fps: f32,
+    /// Seconds into the book; the simulation advances it, so it pauses with the scene.
+    pub clock: f32,
+    /// A candle's or a lantern's book: its B channel is a blue foot, not motion.
+    pub small: bool,
+    /// Metres the card's top leans at its full height (the wind), x and z.
+    pub lean: [f32; 2],
+    /// 0..1: lit and put out with its lamp.
+    pub fade: f32,
+    /// The card's mean luminance over its peak (its book's intensity over peak times area): what a far card spreads.
+    pub mean_rel: f32,
+    /// The book's power at this frame over its mean (the shell's): a far card's flicker.
+    pub power: f32,
+    /// The atlas's bindless slot when the shell uploaded it itself (-1: the emitter's `texture`, through the asset
+    /// database). The app's per-frame texture pass never writes this one.
+    pub slot: i32,
+}
+
+/// A bed of embers: lumps with a dark crust and cracks glowing at `hot_k`, each breathing slowly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoalBed {
+    /// Across, metres.
+    pub diameter: f32,
+    /// The hottest cracks' temperature, kelvin (a brazier's 1,150 K, a forge's under the blast 1,400 K).
+    pub hot_k: f32,
+    pub seed: f32,
+    pub clock: f32,
+    pub fade: f32,
 }
 
 /// SplitMix64's last step: every bit of the seed reaches every bit of the draw.
@@ -365,6 +417,66 @@ mod tests {
         assert_eq!(p.uv_rect, [0.0, 0.5, 0.25, 0.5]);
         assert_eq!(std::mem::size_of_val(&p), 80);
     }
+
+    #[test]
+    fn a_flame_card_is_one_instance_on_its_clock_and_a_bed_lies_flat() {
+        let mut world = World::new();
+        let card = FlameCard {
+            size: [0.6, 0.9],
+            bed_v: 0.85,
+            peak_cd_m2: 1100.0,
+            frames: 96,
+            columns: 12,
+            rows: 8,
+            down_row0: 8,
+            fps: 30.0,
+            clock: 0.0,
+            small: false,
+            lean: [0.1, 0.0],
+            fade: 1.0,
+            mean_rel: 0.2,
+            power: 1.0,
+            slot: -1,
+        };
+        let e = world.spawn((
+            Transform::from_translation(glam::Vec3::new(1.0, 0.9, 2.0)),
+            ParticleEmitter { card: Some(card), texture_slot: 3, ..Default::default() },
+        ));
+        world.spawn((ParticleEmitter {
+            coals: Some(CoalBed { diameter: 0.32, hot_k: 1150.0, seed: 0.3, clock: 0.0, fade: 1.0 }),
+            ..Default::default()
+        },));
+        let out = simulate_particles(&mut world, 0.05, 1);
+        assert_eq!(out.len(), 2, "one card, one bed, nothing spawned");
+        let c = out.iter().find(|p| p.flags & (1 << 5) != 0).expect("the card");
+        assert_eq!(c.position, [1.0, 0.9, 2.0]);
+        assert_eq!((c.uv_rect[0], c.uv_rect[2], c.uv_rect[3]), (1.0, 12.0, 8.0), "frame 1 at 1.5 frames in");
+        assert!((c.uv_rect[1] - 0.5).abs() < 1e-4);
+        assert_eq!(c.tip_tint, [0.85, 96.0, 8.0]);
+        assert!((c.aspect - 1.5).abs() < 1e-4);
+        assert!(out.iter().any(|p| p.flags == 1 << 6 && p.size == 0.32));
+        assert!(world.get::<ParticleEmitter>(e).unwrap().particles.is_empty());
+        // Out with its lamp: nothing drawn, but its clock still runs.
+        world.get_mut::<ParticleEmitter>(e).unwrap().card.as_mut().unwrap().fade = 0.0;
+        assert_eq!(simulate_particles(&mut world, 0.05, 2).len(), 1);
+        assert!((world.get::<ParticleEmitter>(e).unwrap().card.unwrap().clock - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_spark_is_drawn_as_the_streak_of_its_shutter() {
+        let mut world = World::new();
+        world.spawn((ParticleEmitter {
+            enabled: false,
+            burst: 1,
+            gravity: 0.0,
+            initial_speed: 0.0,
+            velocity_bias: [0.0, 2.0, 0.0],
+            stretch: 1.0 / 60.0,
+            ..Default::default()
+        },));
+        let out = simulate_particles(&mut world, 0.01, 1);
+        assert_eq!((out[0].flags & (1 << 7), out[0].uv_rect), (1 << 7, [0.0, 2.0, 0.0, 1.0 / 60.0]));
+    }
 }
 
 impl Default for ParticleEmitter {
@@ -404,6 +516,9 @@ impl Default for ParticleEmitter {
             ),
             velocity_bias: [0.0; 3],
             spawn_extents: [0.0; 3],
+            card: None,
+            coals: None,
+            stretch: 0.0,
             gravity: 1.0,
             particles: Vec::new(),
             spawn_accum: 0.0,
@@ -523,6 +638,49 @@ pub(crate) fn simulate_particles_reflected(
         let Some(emitter) = world.get_mut::<ParticleEmitter>(entity) else {
             continue;
         };
+
+        // A flame's card or a bed of coals: one instance where the emitter stands, its clock run by the simulation.
+        if let Some(card) = emitter.card.as_mut() {
+            card.clock += dt;
+            let card = *card;
+            let slot = if card.slot >= 0 { card.slot } else { emitter.texture_slot };
+            if card.fade > 0.0 && slot >= 0 && card.frames > 0 {
+                let f = (card.clock * card.fps).max(0.0);
+                let frame = (f.floor() as u64 % u64::from(card.frames)) as f32;
+                gpu_particles.push(GpuParticle {
+                    position: origin.to_array(),
+                    size: card.size[0],
+                    color: [card.peak_cd_m2, card.fade, card.lean[0], card.lean[1]],
+                    tip_tint: [card.bed_v, card.frames as f32, card.down_row0 as f32],
+                    aspect: (card.size[1] / card.size[0].max(1e-4)).clamp(0.01, 100.0),
+                    uv_rect: [frame, f.fract(), card.columns.max(1) as f32, card.rows.max(1) as f32],
+                    rotation: card.mean_rel,
+                    texture_index: slot,
+                    flags: 2 | (1 << 5) | (u32::from(card.small) << 9),
+                    flutter: card.power,
+                });
+            }
+            continue;
+        }
+        if let Some(bed) = emitter.coals.as_mut() {
+            bed.clock += dt;
+            let bed = *bed;
+            if bed.fade > 0.0 {
+                gpu_particles.push(GpuParticle {
+                    position: origin.to_array(),
+                    size: bed.diameter,
+                    color: [bed.hot_k, bed.fade, bed.seed, bed.clock],
+                    tip_tint: [0.0; 3],
+                    aspect: 1.0,
+                    uv_rect: [0.0; 4],
+                    rotation: 0.0,
+                    texture_index: -1,
+                    flags: 1 << 6,
+                    flutter: 0.0,
+                });
+            }
+            continue;
+        }
 
         if plumes
             && let Some(mut body) = plume(emitter, origin, wind, emitter.spawn_accum)
@@ -656,6 +814,9 @@ pub(crate) fn simulate_particles_reflected(
                     let from = if emitter.local_space { p.position } else { p.position - origin };
                     let light = emitter.tip_tint / (4.0 * std::f32::consts::PI * (from.length_squared() + 0.15));
                     [light.x, light.y, light.z, p.rotation_seed]
+                } else if emitter.stretch > 0.0 {
+                    // A spark: its velocity and the shutter it streaks over.
+                    [p.velocity.x, p.velocity.y, p.velocity.z, emitter.stretch.min(0.1)]
                 } else if emitter.flame && emitter.texture_slot < 0 {
                     [p.rotation_seed, p.age, 0.0, 0.0]
                 } else {
@@ -671,7 +832,8 @@ pub(crate) fn simulate_particles_reflected(
                 flags: u32::from(emitter.additive)
                     | (u32::from(emitter.world_up) << 1)
                     | (u32::from(emitter.lit) << 3)
-                    | (u32::from(emitter.flame) << 4),
+                    | (u32::from(emitter.flame) << 4)
+                    | (u32::from(emitter.stretch > 0.0) << 7),
                 flutter: emitter.flutter.clamp(0.0, 0.4)
                     * ((p.age * emitter.flutter_hz.clamp(0.0, 30.0) * std::f32::consts::TAU
                         + p.rotation_seed * 3.0)

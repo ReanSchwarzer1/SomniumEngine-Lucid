@@ -2431,7 +2431,11 @@ impl GameApp for HelloGame {
         zone(&mut ctx.renderer, None);
         // After the transforms, so a flame that just streamed in is lit where it stands.
         zone(&mut ctx.renderer, Some("Shell fires"));
-        self.fires.update(ctx.world, self.lamps.night(), ctx.time.elapsed().as_secs_f32());
+        let eye = ctx.renderer.as_ref().map_or(glam::Vec3::ZERO, |renderer| renderer.camera_pos);
+        if let (Some(renderer), Some(render_ctx)) = (ctx.renderer.as_mut(), ctx.render_ctx) {
+            self.fires.read_books(ctx.config.project_root.as_deref(), renderer, render_ctx);
+        }
+        self.fires.update(ctx.world, self.lamps.night(), ctx.time.elapsed().as_secs_f32(), eye);
         zone(&mut ctx.renderer, None);
         let (view_mat, eye) = self
             .combat
@@ -2764,8 +2768,10 @@ impl GameApp for HelloGame {
                                 if lit <= 0.0 {
                                     continue;
                                 }
+                                // A fire's light follows its flame's book: its output and where it shines from.
+                                let (drive, shift) = self.fires.drive(archetype.entities()[row]);
                                 // Spot/rect axis = travel direction. A spot keeps its cookie.
-                                if let Some(lamp) = light.local_light(transform.translation, forward, flicker * lit) {
+                                if let Some(lamp) = light.local_light(transform.translation + shift, forward, flicker * lit * drive) {
                                     renderer.submit_local_light(lamp);
                                 }
                             }

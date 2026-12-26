@@ -8237,6 +8237,7 @@ impl SomniumRenderer {
             &self.cloud_pass.shadow_view,
             &self.cloud_pass.shadow_params,
             &self.vis_pass.depth_view,
+            self.auto_exposure_pass.exposure_buffer(),
         );
         self.particle_pass.record(
             &ctx.device,

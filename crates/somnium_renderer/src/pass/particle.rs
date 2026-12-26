@@ -13,7 +13,9 @@ pub struct GpuParticle {
     pub texture_index: i32,
     /// Bit 0 additive; bit 1 world-up billboard; bit 2 mirrored sprite UV; bit 3 lit by the sun and sky
     /// (`colour` is then an albedo); bit 4 an untextured sprite drawn as a flame's tongue; bit 10 one length of a
-    /// smoke drawn as one body (particle.wgsl `PLUME` gives what each field then holds).
+    /// smoke drawn as one body (particle.wgsl `PLUME` gives what each field then holds). A fire's (somnium_core
+    /// `FlameCard`, `CoalBed`): bit 5 a flame's card from its simulated book, bit 9 a small one; bit 6 a bed of coals
+    /// lying flat; bit 7 a spark drawn as its streak.
     pub flags: u32,
     /// Tip displacement in sprite-width units; its base stays pinned.
     pub flutter: f32,
@@ -232,6 +234,8 @@ impl ParticlePass {
         cloud_shadow_params: &wgpu::Buffer,
         // The scene's depth, for smoke that fades where it meets a wall.
         depth: &wgpu::TextureView,
+        // The auto exposure's result, by which a fire's own light is seen.
+        exposure: &wgpu::Buffer,
     ) {
         let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(shadow_atlas) },
@@ -242,6 +246,7 @@ impl ParticlePass {
                 wgpu::BindGroupEntry { binding: 5, resource: cloud_shadow_params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: self.sky_on.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 9, resource: exposure.as_entire_binding() },
         ];
         entries.extend(self.tlas.as_ref().map(rays));
         self.sky_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -299,10 +304,12 @@ impl ParticlePass {
             })
             .take(MAX_PARTICLES)
             .collect();
+        // Back to front; a bed of coals as if a metre farther, so it is drawn before the flames standing on it.
+        let key = |p: &GpuParticle| {
+            view.transform_point3(glam::Vec3::from(p.position)).z - if p.flags & (1 << 6) != 0 { 1.0 } else { 0.0 }
+        };
         sorted.sort_by(|a, b| {
-            view.transform_point3(glam::Vec3::from(a.position))
-                .z
-                .total_cmp(&view.transform_point3(glam::Vec3::from(b.position)).z)
+            key(a).total_cmp(&key(b))
         });
         if !sorted.is_empty() {
             queue.write_buffer(&buffers.instances, 0, bytemuck::cast_slice(&sorted));
@@ -379,7 +386,21 @@ fn sky_layout(device: &wgpu::Device, traced: bool) -> wgpu::BindGroupLayout {
             texture(4, float, wgpu::TextureViewDimension::D2),
             uniform(5),
             uniform(6),
-            texture(8, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2),
+            wgpu::BindGroupLayoutEntry {
+                // The vertex stage asks its size, for how large a far flame's card is on the screen.
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ..texture(8, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2)
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: fragment,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
     ];
     if traced {
         entries.push(wgpu::BindGroupLayoutEntry {
@@ -425,7 +446,7 @@ fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, tlas: Opt
     let zeros = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Particle sky off"),
         contents: bytemuck::cast_slice(&[0.0f32; 4]),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
     });
     let on = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Particle sky on"),
@@ -441,6 +462,7 @@ fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, tlas: Opt
             wgpu::BindGroupEntry { binding: 5, resource: zeros.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: zeros.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&depth) },
+            wgpu::BindGroupEntry { binding: 9, resource: zeros.as_entire_binding() },
     ];
     entries.extend(tlas.map(rays));
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {

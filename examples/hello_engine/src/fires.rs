@@ -7,14 +7,15 @@
 //! What is made here is never saved: it has no persistent id, so no scene and no edits layer holds it, and it goes
 //! when the flame's entity goes (its cell leaves, the scene closes).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
-use somnium_core::fire::{Flame, FlameSource};
+use somnium_core::fire::{Flame, FlameBook, FlameKind, FlameSource};
 use somnium_core::light_flicker::LampComponent;
 use somnium_core::weather::WeatherComponent;
-use somnium_core::{LightComponent, Name, ParticleEmitter, Parent, Transform, WorldTransform};
+use somnium_core::{CoalBed, FlameCard, LightComponent, Name, ParticleEmitter, Parent, Transform, WorldTransform};
 use somnium_ecs::curve::{Gradient, GradientStop};
 use somnium_ecs::{Entity, World};
 
@@ -104,6 +105,8 @@ struct Burning {
     /// Its radius in the world, metres, and its own place in the smoke's wandering.
     radius: f32,
     seed: f32,
+    /// The book it burns from, if it does.
+    book: Option<BookFire>,
 }
 
 /// A fire under a roof: its place is a building's inside (the city's hero interiors, `<place>_interior`) or names it a
@@ -130,6 +133,10 @@ pub struct Fires {
     burning: Vec<Burning>,
     carriers: HashSet<Entity>,
     spots: HashSet<(i32, i32, i32)>,
+    /// Each kind's book and its atlas's bindless slot (`SOMNIUM_FIRE_BOOKS`), once read.
+    books: Option<HashMap<FlameKind, (Arc<FlameBook>, i32)>>,
+    /// Lights a book drives this frame: their output over the lamp's, and how far the light stands from its rest.
+    drive: HashMap<Entity, (f32, Vec3)>,
 }
 
 fn spot_of(at: Vec3) -> (i32, i32, i32) {
@@ -147,8 +154,34 @@ fn ramp(stops: &[(f32, [f32; 4])]) -> Gradient {
 }
 
 impl Fires {
+    /// Read the kinds' books and upload their atlases (their bytes are linear), once. Before `update`, for a flame takes its
+    /// book when it arrives; one whose book is missing burns as on 13 Nov.
+    pub fn read_books(&mut self, project: Option<&Path>, renderer: &mut somnium_renderer::SomniumRenderer, ctx: &somnium_renderer::context::RenderContext) {
+        let Some(project) = project.filter(|_| fire_books() && self.books.is_none()) else { return };
+        let mut books = HashMap::new();
+        for kind in FlameKind::ALL.into_iter().filter(|&kind| book_of(kind) == kind) {
+            let Some(book) = FlameBook::load(project, kind) else { continue };
+            match somnium_asset::material::load_material_texture(project.join(&book.texture)) {
+                Ok(texture) => {
+                    let slot = renderer.upload_material_texture(ctx, &texture.data, texture.width, texture.height, false);
+                    books.insert(kind, (Arc::new(book), slot));
+                }
+                Err(error) => tracing::warn!(%error, kind = kind.name(), "fire: a book's atlas did not load"),
+            }
+        }
+        tracing::info!(books = books.len(), "fire: the kinds' simulated books");
+        self.books = Some(books);
+    }
+
+    /// A light's output over its lamp's this frame, and how far from where it stands it shines (its book's frame).
+    #[must_use]
+    pub fn drive(&self, light: Entity) -> (f32, Vec3) {
+        self.drive.get(&light).copied().unwrap_or((1.0, Vec3::ZERO))
+    }
+
     /// Once a frame, after the transforms: light what arrived, put out what left, and burn each while its lamp does.
-    pub fn update(&mut self, world: &mut World, night: f32, time: f32) {
+    /// `eye` is the camera's place: a book's light sways across it, as its card does.
+    pub fn update(&mut self, world: &mut World, night: f32, time: f32, eye: Vec3) {
         // What left: its cell unloaded or the scene closed. What was made for it goes too.
         let mut gone = Vec::new();
         self.burning.retain(|fire| {
@@ -188,6 +221,10 @@ impl Fires {
                 .collect();
             for (carrier, flames) in arrived {
                 self.carriers.insert(carrier);
+                // The near level carries the same flame, and burns at every distance.
+                if fire_books() && under_far_level(world, carrier) {
+                    continue;
+                }
                 let Some(model) = world.get::<WorldTransform>(carrier).map(|w| w.0) else { continue };
                 let roofed = roofed(world, carrier);
                 for flame in flames.iter() {
@@ -205,7 +242,11 @@ impl Fires {
                     // ponytail: a place's own smoke (the Kept's rose brazier) did not show in any still, so every
                     // open fire makes its own column; take `smoke` into account again if the two ever show doubled.
                     let smoked = smoke.iter().any(|p| p.distance(at) <= 1.0) && false;
-                    let fire = burn(world, carrier, model, flame, spot, own, smoked, roofed);
+                    let kind = kind_at(world, carrier, flame);
+                    let fire = match self.books.as_ref().and_then(|books| books.get(&book_of(kind))).cloned() {
+                        Some((book, slot)) => burn_book(world, carrier, model, flame, kind, spot, own, roofed, book, slot),
+                        None => burn(world, carrier, model, flame, spot, own, smoked, roofed),
+                    };
                     self.burning.push(fire);
                 }
             }
@@ -217,6 +258,7 @@ impl Fires {
             .next()
             .and_then(|entity| world.get::<WeatherComponent>(entity))
             .map_or([0.0; 2], WeatherComponent::wind_vector);
+        self.drive.clear();
         for fire in &mut self.burning {
             let lit = fire.light.is_none_or(|light| {
                 match (world.get::<LampComponent>(light), world.get::<WorldTransform>(light)) {
@@ -224,8 +266,12 @@ impl Fires {
                     _ => true,
                 }
             });
+            if let Some(book) = &fire.book {
+                self.drive.extend(turn_page(world, book, fire.light, lit, glam::Vec2::from(wind), eye));
+            }
             // A fire's own light (the place's) flickers as hard as the fire does: the ground and walls with it.
             if fire.open
+                && fire.book.is_none()
                 && let Some(light) = fire.light
                 && let Some(lamp) = world.get_mut::<LampComponent>(light)
                 && lamp.flicker < 0.45
@@ -291,6 +337,358 @@ impl Fires {
             }
         }
     }
+}
+
+/// The smoke of an open fire `radius` metres wide.
+fn smoke_emitter(radius: f32, seed: f32, roofed: bool) -> ParticleEmitter {
+    // A column of grey-brown smoke, lit by the sun and the sky: it rises, widens, thins and leans with the wind.
+    let (born, wide, life) = ((radius * 2.0).max(0.25), 1.8, 7.0);
+    let smoke = ParticleEmitter {
+        lit: true,
+        max_particles: 40,
+        spawn_rate: 5.0,
+        lifetime: life,
+        initial_speed: 0.45,
+        spread_angle: 0.15,
+        gravity: -0.03,
+        size_start: born,
+        size_end: wide,
+        rotation_spread: 3.1,
+        color_over_life: ramp(&[
+            (0.0, [0.03, 0.028, 0.025, 0.0]),
+            (0.1, [0.035, 0.031, 0.028, 0.55]),
+            (0.45, [0.1, 0.095, 0.085, 0.35]),
+            (1.0, [0.16, 0.15, 0.14, 0.0]),
+        ]),
+        spawn_accum: seed,
+        ..Default::default()
+    };
+    // Wood smoke is grey, not soot: at the albedos above it was a black beam against any sky. Lit by its own fire,
+    // torn by the shader, and nearly gone well before its life is.
+    let smoke = if smoke_by_fire() {
+        let (thick, born, wide, life) = smoke_size(radius, 0.6);
+        ParticleEmitter {
+            flame: true,
+            max_particles: 48,
+            spawn_rate: SMOKE_RATE,
+            lifetime: life,
+            size_start: born,
+            size_end: wide,
+            tip_tint: Vec3::ZERO,
+            color_over_life: ramp(&[
+                (0.0, [0.22, 0.21, 0.19, 0.0]),
+                (0.15, [0.22, 0.21, 0.19, thick]),
+                (0.35, [0.25, 0.24, 0.22, 0.62 * thick]),
+                (0.7, [0.29, 0.275, 0.25, 0.2 * thick]),
+                (1.0, [0.29, 0.275, 0.25, 0.0]),
+            ]),
+            ..smoke
+        }
+    } else {
+        smoke
+    };
+    // Under a roof: soot, not lit by a sky it cannot see, thinner and narrower, rising straight into the hood and
+    // gone within its flue (the Rocca hall's white smear, 4 Dec).
+    if smoke_plume() {
+        let (depth, born, rise, life) = plume_size(radius);
+        ParticleEmitter {
+            flame: true,
+            size_start: born,
+            size_end: born * 8.0,
+            initial_speed: rise,
+            lifetime: life,
+            velocity_bias: [0.0; 3],
+            // Wood smoke scatters most of what it meets, a little less of the blue.
+            color_over_life: ramp(&[(0.0, [0.5, 0.49, 0.47, depth * 0.5]), (1.0, [0.5, 0.49, 0.47, depth * 0.5])]),
+            ..smoke
+        }
+    } else if roofed {
+        ParticleEmitter {
+            lit: false,
+            flame: false,
+            tip_tint: Vec3::ONE,
+            max_particles: 16,
+            spawn_rate: 4.0,
+            lifetime: 3.0,
+            initial_speed: 0.5,
+            spread_angle: 0.08,
+            size_end: (radius * 3.0).clamp(0.4, 0.8),
+            velocity_bias: [0.0; 3],
+            color_over_life: ramp(&[
+                (0.0, [0.012, 0.011, 0.01, 0.0]),
+                (0.15, [0.014, 0.012, 0.011, 0.3]),
+                (0.6, [0.02, 0.018, 0.016, 0.18]),
+                (1.0, [0.025, 0.023, 0.02, 0.0]),
+            ]),
+            ..smoke
+        }
+    } else {
+        smoke
+    }
+}
+
+/// `SOMNIUM_FIRE_BOOKS=1` (sunscar-fire, 19 Nov 2026, `design/fire/FIRE.md`; brought to today's engine by lane engine, 26 Dec):
+/// a flame burns from its kind's simulated flipbook (`assets/fire/<kind>.png` and `.fire.json`, our own Mantaflow runs) at
+/// a fire's real luminance, over a bed of coals, with sparks drawn as the streaks a camera sees; its light follows the
+/// book's own frames, so the ground flickers as the flame does. Unset, the licks of 13 Nov burn.
+fn fire_books() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOMNIUM_FIRE_BOOKS").as_deref() == Ok("1"))
+}
+
+/// A blackbody's colour at `kelvin`, linear Rec.709 at unit luminance, negatives cut (as particle.wgsl's table).
+fn blackbody(kelvin: f32) -> Vec3 {
+    const T: [(f32, [f32; 3]); 6] = [
+        (1000.0, [4.32, 0.12, 0.0]),
+        (1200.0, [3.80, 0.28, 0.0]),
+        (1400.0, [3.36, 0.41, 0.0]),
+        (1600.0, [3.01, 0.51, 0.0]),
+        (1800.0, [2.72, 0.59, 0.0]),
+        (2000.0, [2.48, 0.66, 0.02]),
+    ];
+    let k = kelvin.clamp(T[0].0, T[5].0);
+    let i = T.windows(2).position(|w| k <= w[1].0).unwrap_or(4);
+    let (a, b) = (T[i], T[i + 1]);
+    Vec3::from(a.1).lerp(Vec3::from(b.1), (k - a.0) / (b.0 - a.0))
+}
+
+/// Whether `entity` stands under a far level of detail: a `LOD1`, `LOD2`... below a `somnium.LodGroup` (the near
+/// level `LOD0` carries the same flame, and burns at every distance).
+fn under_far_level(world: &World, entity: Entity) -> bool {
+    let mut at = entity;
+    for _ in 0..32 {
+        if world.get::<Name>(at).is_some_and(|name| {
+            let name = name.as_str();
+            name.strip_prefix("LOD").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 0)
+        }) {
+            return true;
+        }
+        match world.get::<Parent>(at) {
+            Some(parent) => at = parent.entity,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// What burns there: the flame's own kind, or, for an open fire nothing names, what the place it stands in is called.
+fn kind_at(world: &World, mut entity: Entity, flame: &Flame) -> FlameKind {
+    if flame.kind.open() {
+        for _ in 0..16 {
+            if let Some(name) = world.get::<Name>(entity) {
+                let name = name.as_str().to_ascii_lowercase();
+                for (word, kind) in [("hearth", FlameKind::Hearth), ("forge", FlameKind::Forge), ("bonfire", FlameKind::Bonfire), ("beacon", FlameKind::Bonfire)] {
+                    if name.contains(word) {
+                        return kind;
+                    }
+                }
+            }
+            match world.get::<Parent>(entity) {
+                Some(parent) => entity = parent.entity,
+                None => break,
+            }
+        }
+    }
+    flame.kind
+}
+
+/// The book a kind burns from. The forge's and the bonfire's own are a dome and two lumps (26 Dec, off screen): a hearth's
+/// at their size has the tongues.
+fn book_of(kind: FlameKind) -> FlameKind {
+    if matches!(kind, FlameKind::Forge | FlameKind::Bonfire) { FlameKind::Hearth } else { kind }
+}
+
+/// A wide fire is no one column: a tall tongue off the middle and lower ones round it, each at its own moment of the book.
+/// (Its place across the bed, as a share of the radius and an angle; its width and its height, as shares of the fire's.)
+static TONGUES: [(f32, f32, f32, f32); 4] = [(0.12, 0.7, 0.62, 1.0), (0.55, 2.6, 0.5, 0.72), (0.55, 4.6, 0.44, 0.55), (0.6, 0.4, 0.4, 0.42)];
+
+/// How a kind burns: (its light's kelvin, a made light's reach m, its coals' kelvin or 0, sparks a second, their speed m/s).
+fn look(kind: FlameKind) -> (f32, f32, f32, f32, f32) {
+    match kind {
+        FlameKind::Candle => (1900.0, 4.0, 0.0, 0.0, 0.0),
+        FlameKind::Lantern => (1900.0, 6.0, 0.0, 0.0, 0.0),
+        FlameKind::Torch => (1700.0, 9.0, 0.0, 1.2, 1.1),
+        FlameKind::Brazier => (1750.0, 10.0, 1150.0, 3.0, 1.0),
+        FlameKind::Hearth => (1800.0, 9.0, 1120.0, 0.8, 0.8),
+        FlameKind::Forge => (1900.0, 9.0, 1380.0, 1.0, 1.4),
+        FlameKind::Bonfire => (1750.0, 25.0, 1150.0, 12.0, 2.0),
+    }
+}
+
+/// What a fire that burns from a book keeps: the book, its scale over the book's own size, and its light's height at rest.
+struct BookFire {
+    book: Arc<FlameBook>,
+    scale: f32,
+    rest: glam::Vec2,
+    open: bool,
+    cards: Vec<Entity>,
+    coals: Option<Entity>,
+    at: Vec3,
+}
+
+/// A book's fire this frame: its tongues and coals lit or out with its lamp, leaning in the wind; and what it does to its
+/// light: the light's output over the lamp's, and its sway (the book's centre of light against its mean).
+fn turn_page(world: &mut World, fire: &BookFire, light: Option<Entity>, lit: bool, wind: glam::Vec2, eye: Vec3) -> Option<(Entity, (f32, Vec3))> {
+    let fade = if lit { 1.0 } else { 0.0 };
+    let mut clock = 0.0;
+    // Gently: a whole card sheared reads as a jet (20 Nov). A lantern's stands still in its glass, and a room has no wind.
+    let lean = if fire.open { wind.clamp_length_max(6.0) * 0.035 } else { glam::Vec2::ZERO };
+    for (k, &card) in fire.cards.iter().enumerate() {
+        if let Some(card) = world.get_mut::<ParticleEmitter>(card).and_then(|emitter| emitter.card.as_mut()) {
+            if k == 0 {
+                clock = card.clock / fire.scale.sqrt();
+            }
+            card.fade = fade;
+            card.power = fire.book.power_at(card.clock / fire.scale.sqrt());
+            card.lean = (lean * card.size[1]).to_array();
+        }
+    }
+    if let Some(bed) = fire.coals.and_then(|coals| world.get_mut::<ParticleEmitter>(coals)).and_then(|emitter| emitter.coals.as_mut()) {
+        bed.fade = fade;
+    }
+    let light = light?;
+    // The lamp's own flicker is the flame's now.
+    if let Some(lamp) = world.get_mut::<LampComponent>(light).filter(|lamp| lamp.flicker != 0.0) {
+        lamp.flicker = 0.0;
+    }
+    let centre = fire.book.centre_at(clock) * fire.scale - fire.rest;
+    let toward = ((eye - fire.at) * Vec3::new(1.0, 0.0, 1.0)).try_normalize().unwrap_or(Vec3::Z);
+    Some((light, (fire.book.power_at(clock), Vec3::new(toward.z, 0.0, -toward.x) * centre.x + Vec3::Y * centre.y)))
+}
+
+/// Make one flame's fire from its kind's book: its tongues, and for an open fire a bed of coals, smoke and sparks; and a
+/// light if it has none. All are children of the flame's entity, so they go where it is moved.
+#[allow(clippy::too_many_arguments)]
+fn burn_book(
+    world: &mut World,
+    carrier: Entity,
+    model: Mat4,
+    flame: &Flame,
+    kind: FlameKind,
+    spot: (i32, i32, i32),
+    own: Option<Entity>,
+    roofed: bool,
+    book: Arc<FlameBook>,
+    slot: i32,
+) -> Burning {
+    let (kelvin, range, coal_k, spark_rate, spark_speed) = look(kind);
+    // The model's scale up its height: sizes are in world metres, offsets in the flame's own space.
+    let unit = model.y_axis.truncate().length().max(1e-3);
+    let at = model.transform_point3(flame.base);
+    let seed = salt(at);
+    let open = kind.open();
+    // The book's size to the made flame's: a lamp's or a torch's by its height, a fire on a bed by its spread.
+    let scale = match kind {
+        FlameKind::Candle | FlameKind::Lantern | FlameKind::Torch => flame.height * unit / book.flame_height_m.max(1e-3),
+        _ => 2.0 * flame.radius * unit / book.bed.width_m.max(1e-3),
+    }
+    .clamp(0.4, 5.0);
+    // Under the bellows' blast the bed is the fire: its flames are low.
+    let tall = if kind == FlameKind::Forge { 0.45 } else { 1.0 };
+    let candela = book.intensity_cd * scale * scale;
+    let lumens = own.and_then(|light| world.get::<LightComponent>(light).map(|l| l.intensity)).filter(|lumens| *lumens > 0.0);
+    // The flame is as bright as its lamp says, within what a flame can be.
+    let gain = lumens.map_or(1.0, |lumens| lumens / (4.0 * std::f32::consts::PI * candela.max(1e-6))).clamp(0.5, 2.0);
+    let radius = book.bed.width_m * scale * 0.5;
+    let height = book.flame_height_m * scale * tall;
+    let mut made = Vec::new();
+    let mut emitters = Vec::new();
+    let mut child = |world: &mut World, name: &str, off: Vec3, emitter: Option<ParticleEmitter>, light: Option<(LightComponent, LampComponent)>| {
+        let local = Transform::from_translation(flame.base + off / unit);
+        let world_matrix = WorldTransform(model * Mat4::from_translation(local.translation));
+        let entity = world.spawn((Name::new(name), local, world_matrix, Parent { entity: carrier }));
+        if let Some(emitter) = emitter {
+            let _ = world.insert_component(entity, emitter);
+        }
+        if let Some((light, lamp)) = light {
+            let _ = world.insert_component(entity, light);
+            let _ = world.insert_component(entity, lamp);
+        }
+        made.push(entity);
+        entity
+    };
+    let tongues: &[_] = match kind {
+        FlameKind::Candle | FlameKind::Lantern => &[(0.0, 0.0, 1.0, 1.0)],
+        FlameKind::Torch => &TONGUES[..3],
+        _ => &TONGUES,
+    };
+    let area: f32 = tongues.iter().map(|t| t.2 * t.3).sum();
+    let secs = book.frames as f32 / book.fps.max(1.0);
+    let cards = tongues
+        .iter()
+        .enumerate()
+        .map(|(k, &(away, turn, wide, high))| {
+            // Turned by the fire's own seed, so no two pans hold the same picture.
+            let turn = turn + seed * std::f32::consts::TAU;
+            let card = FlameCard {
+                size: [book.card_m[0] * scale * wide, book.card_m[1] * scale * high * tall],
+                bed_v: book.bed.v,
+                peak_cd_m2: book.peak_cd_m2 * gain / area.max(1.0),
+                frames: book.frames,
+                columns: book.columns,
+                rows: book.rows,
+                down_row0: book.down_row0(),
+                // A great fire's tongues are slower than a small one's.
+                fps: book.fps / scale.sqrt(),
+                clock: (seed + k as f32 * 0.381_966).fract() * secs * scale.sqrt(),
+                small: !open,
+                lean: [0.0; 2],
+                fade: 0.0,
+                mean_rel: (book.intensity_cd / (book.peak_cd_m2 * book.card_m[0] * book.card_m[1]).max(1.0e-6)).min(1.0),
+                power: 1.0,
+                slot,
+            };
+            let off = Vec3::new(turn.cos(), 0.0, turn.sin()) * away * radius;
+            child(world, "fire: tongue", off, Some(ParticleEmitter { max_particles: 0, spawn_rate: 0.0, card: Some(card), ..Default::default() }), None)
+        })
+        .collect();
+    let coals = (coal_k > 0.0).then(|| {
+        let bed = CoalBed { diameter: radius * 1.9, hot_k: coal_k, seed, clock: seed * 30.0, fade: 0.0 };
+        let bed = ParticleEmitter { max_particles: 0, spawn_rate: 0.0, coals: Some(bed), ..Default::default() };
+        child(world, "fire: coals", Vec3::Y * 0.005, Some(bed), None)
+    });
+    let (mut smoke, mut embers) = (None, None);
+    if open {
+        let column = child(world, "fire: smoke", Vec3::Y * height * 0.75, Some(smoke_emitter(radius, seed, roofed)), None);
+        // A spark is a speck of burning wood at 1,600-1,800 K cooling to 1,000 K as it rises: a 5 mm sprite carries a
+        // 1 mm speck's light, drawn as the streak a 1/60 s shutter makes.
+        let (hot, warm, cool) = (blackbody(1750.0) * 2500.0, blackbody(1350.0) * 600.0, blackbody(1050.0) * 60.0);
+        let sparks = ParticleEmitter {
+            additive: true,
+            max_particles: 40,
+            spawn_rate: spark_rate,
+            lifetime: 1.7,
+            initial_speed: spark_speed * scale.sqrt(),
+            spread_angle: 0.6,
+            gravity: -0.6,
+            size_start: 0.005,
+            size_end: 0.003,
+            stretch: 1.0 / 60.0,
+            spawn_extents: [radius * 0.7, 0.0, radius * 0.7],
+            color_over_life: ramp(&[
+                (0.0, [hot.x, hot.y, hot.z, 1.0]),
+                (0.35, [warm.x, warm.y, warm.z, 1.0]),
+                (1.0, [cool.x, cool.y, cool.z, 0.0]),
+            ]),
+            spawn_accum: seed,
+            ..Default::default()
+        };
+        let sparks = child(world, "fire: sparks", Vec3::Y * height * 0.25, Some(sparks), None);
+        emitters.extend([column, sparks]);
+        (smoke, embers) = (Some(column), Some(sparks));
+    }
+    // Where the book's light stands on average; a place's own light stays where it was put and sways about there.
+    let rest = book.light_centre_m.iter().fold(glam::Vec2::ZERO, |s, c| s + glam::Vec2::from(*c)) / book.light_centre_m.len().max(1) as f32 * scale;
+    // A flame with no light of its own gets one, lit and put out as a lamp is.
+    let light = own.or_else(|| {
+        let mut light = LightComponent::point(4.0 * std::f32::consts::PI * candela, range);
+        light.color_temperature_k = kelvin;
+        light.source_radius = (book.card_m[0] * scale * 0.25).clamp(0.005, 0.5);
+        let lamp = LampComponent { switched: true, flicker: 0.0 };
+        Some(child(world, "fire: light", Vec3::Y * rest.y * tall, None, Some((light, lamp))))
+    });
+    let book = Some(BookFire { book, scale, rest, open, cards, coals, at });
+    Burning { carrier, spot, made, emitters, smoke, glow: None, embers, light, lit: None, open, roofed, radius, seed, book }
 }
 
 /// Make one flame's fire: its emitters (and a light if it has none) as children of the flame's entity, so they go
@@ -425,90 +823,7 @@ fn burn(
         let sparks = child(world, "fire: sparks", height * 0.4, Some(sparks), None);
         emitters.push(sparks);
         embers = Some(sparks);
-        // A column of grey-brown smoke, lit by the sun and the sky: it rises, widens, thins and leans with the wind.
-        let (born, wide, life) = ((radius * 2.0).max(0.25), 1.8, 7.0);
-        let smoke = ParticleEmitter {
-            lit: true,
-            max_particles: 40,
-            spawn_rate: 5.0,
-            lifetime: life,
-            initial_speed: 0.45,
-            spread_angle: 0.15,
-            gravity: -0.03,
-            size_start: born,
-            size_end: wide,
-            rotation_spread: 3.1,
-            color_over_life: ramp(&[
-                (0.0, [0.03, 0.028, 0.025, 0.0]),
-                (0.1, [0.035, 0.031, 0.028, 0.55]),
-                (0.45, [0.1, 0.095, 0.085, 0.35]),
-                (1.0, [0.16, 0.15, 0.14, 0.0]),
-            ]),
-            spawn_accum: seed,
-            ..Default::default()
-        };
-        // Wood smoke is grey, not soot: at the albedos above it was a black beam against any sky. Lit by its own fire,
-        // torn by the shader, and nearly gone well before its life is.
-        let smoke = if smoke_by_fire() {
-            let (thick, born, wide, life) = smoke_size(radius, 0.6);
-            ParticleEmitter {
-                flame: true,
-                max_particles: 48,
-                spawn_rate: SMOKE_RATE,
-                lifetime: life,
-                size_start: born,
-                size_end: wide,
-                tip_tint: Vec3::ZERO,
-                color_over_life: ramp(&[
-                    (0.0, [0.22, 0.21, 0.19, 0.0]),
-                    (0.15, [0.22, 0.21, 0.19, thick]),
-                    (0.35, [0.25, 0.24, 0.22, 0.62 * thick]),
-                    (0.7, [0.29, 0.275, 0.25, 0.2 * thick]),
-                    (1.0, [0.29, 0.275, 0.25, 0.0]),
-                ]),
-                ..smoke
-            }
-        } else {
-            smoke
-        };
-        // Under a roof: soot, not lit by a sky it cannot see, thinner and narrower, rising straight into the hood and
-        // gone within its flue (the Rocca hall's white smear, 4 Dec).
-        let smoke = if smoke_plume() {
-            let (depth, born, rise, life) = plume_size(radius);
-            ParticleEmitter {
-                flame: true,
-                size_start: born,
-                size_end: born * 8.0,
-                initial_speed: rise,
-                lifetime: life,
-                velocity_bias: [0.0; 3],
-                // Wood smoke scatters most of what it meets, a little less of the blue.
-                color_over_life: ramp(&[(0.0, [0.5, 0.49, 0.47, depth * 0.5]), (1.0, [0.5, 0.49, 0.47, depth * 0.5])]),
-                ..smoke
-            }
-        } else if roofed {
-            ParticleEmitter {
-                lit: false,
-                flame: false,
-                tip_tint: Vec3::ONE,
-                max_particles: 16,
-                spawn_rate: 4.0,
-                lifetime: 3.0,
-                initial_speed: 0.5,
-                spread_angle: 0.08,
-                size_end: (radius * 3.0).clamp(0.4, 0.8),
-                velocity_bias: [0.0; 3],
-                color_over_life: ramp(&[
-                    (0.0, [0.012, 0.011, 0.01, 0.0]),
-                    (0.15, [0.014, 0.012, 0.011, 0.3]),
-                    (0.6, [0.02, 0.018, 0.016, 0.18]),
-                    (1.0, [0.025, 0.023, 0.02, 0.0]),
-                ]),
-                ..smoke
-            }
-        } else {
-            smoke
-        };
+        let smoke = smoke_emitter(radius, seed, roofed);
         if smoked {
             None
         } else {
@@ -610,12 +925,37 @@ fn burn(
         let lamp = LampComponent { switched: true, flicker: if open { 0.45 } else { 0.15 } };
         Some(child(world, "fire: light", height * 0.6, None, Some((light, lamp))))
     });
-    Burning { carrier, spot, made, emitters, smoke, glow: glowing, embers, light, lit: None, open, roofed, radius, seed }
+    Burning { carrier, spot, made, emitters, smoke, glow: glowing, embers, light, lit: None, open, roofed, radius, seed, book: None }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flame_under_a_far_level_does_not_burn_twice() {
+        let mut world = World::new();
+        let root = world.spawn((Name::new("torch"),));
+        let near = world.spawn((Name::new("LOD0"), Parent { entity: root }));
+        let far = world.spawn((Name::new("LOD1"), Parent { entity: root }));
+        let near_flame = world.spawn((Name::new("kp_flame"), Parent { entity: near }));
+        let far_flame = world.spawn((Name::new("kp_flame"), Parent { entity: far }));
+        assert!(!under_far_level(&world, near_flame));
+        assert!(under_far_level(&world, far_flame));
+        assert!(!under_far_level(&world, root));
+    }
+
+    #[test]
+    fn a_fire_is_the_kind_its_place_is_called_and_a_forge_burns_from_the_hearths_book() {
+        let mut world = World::new();
+        let smithy = world.spawn((Name::new("kept_Forge_2"),));
+        let node = world.spawn((Name::new("kp_flame"), Parent { entity: smithy }));
+        let flame = |kind| Flame { base: Vec3::ZERO, height: 0.3, radius: 0.2, tongues: 5, kind };
+        assert_eq!(kind_at(&world, node, &flame(FlameKind::Brazier)), FlameKind::Forge);
+        assert_eq!(kind_at(&world, node, &flame(FlameKind::Candle)), FlameKind::Candle, "a candle in a smithy");
+        assert_eq!(book_of(FlameKind::Forge), FlameKind::Hearth);
+        assert_eq!(blackbody(500.0), blackbody(1000.0));
+    }
 
     #[test]
     fn a_fire_in_an_interior_or_a_hearth_is_roofed_and_a_brazier_is_not() {
