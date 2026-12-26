@@ -286,7 +286,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         }
         // (p + 2) / 8 pi for p = 200, by the glass's tenth.
         let split = mix(vec3<f32>(1.0), 1.5 * vec3<f32>(k.z, 1.0 - abs(2.0 * k.z - 1.0), 1.0 - k.z) + 0.25, 0.35);
-        radiance = mix(radiance, 0.6 * (0.5 * sky + 0.5 * land) + mirrored * fresnel + spark * split * 1.8, glass);
+        radiance = mix(radiance, 0.6 * (0.5 * sky + 0.5 * land) + mirrored * fresnel
+            + min(spark * split * 1.8, vec3<f32>(50000.0)), glass);
         glint = mix(glint, 1.0, glass);
     }
 

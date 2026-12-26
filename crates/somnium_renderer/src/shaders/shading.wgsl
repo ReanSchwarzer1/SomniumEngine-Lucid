@@ -2716,7 +2716,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let wreck = light.sun_form.y > 0.5;
         var detail = sky_detail(ray_dir, sun_dir, select(sun_illuminance, 0.0, wreck), moon_dir, moon_strength, star_strength);
 //!if DEEP_SNOW
-        detail += crystal_ring(ray_dir, sun_dir, light.sun_above.rgb * view_extinction_rgb(sun_dir.y), snow_params.p5.w);
+        // A ring of crystals round the sun (sky_sun.wgsl), the sky and it together held under fp16's end.
+        detail = min(detail + crystal_ring(ray_dir, sun_dir, light.sun_above.rgb * view_extinction_rgb(sun_dir.y), snow_params.p5.w),
+            max(vec3<f32>(60000.0) - sky, detail));
 //!endif
         // The debris ring orbits far nearer than the planet, so it lies in front of it; the stars and the sun behind.
         var ring = vec3<f32>(0.0);
@@ -4247,8 +4249,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             * light_color * shadow_factor + moonlight;
 
 //!if DEEP_SNOW
-        // Fallen glass, and snow a little, throws the sun back in sparks (snow_deep.wgsl).
-        direct_light += light_color * shadow_factor * snow_glitter(hit_point, geo_normal, surface.view_dir, light_dir);
+        // Fallen glass, and snow a little, throws the sun back in sparks (snow_deep.wgsl), held well under fp16's end.
+        direct_light += min(light_color * shadow_factor * snow_glitter(hit_point, geo_normal, surface.view_dir, light_dir),
+            vec3<f32>(30000.0));
 //!endif
 
         // The light ramp (`PostProcessComponent::light_ramp`, the top byte of `shading_mode`; 0 skips it): the sun's
