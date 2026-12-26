@@ -91,6 +91,16 @@ pub(crate) struct ProjectEntry {
 }
 
 impl ProjectEntry {
+    /// Every model file the kind is drawn with: its own, its far form, its card.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &std::path::Path> {
+        [Some(&self.source), self.lod.as_ref().map(|lod| &lod.source), self.impostor.as_ref().map(|far| &far.source)]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::as_path)
+    }
+}
+
+impl ProjectEntry {
     /// Whether this kind's instances go into the ray-traced scene.
     pub(crate) fn traced(&self) -> bool {
         self.ray_traced.unwrap_or(self.ground_cover.is_none())

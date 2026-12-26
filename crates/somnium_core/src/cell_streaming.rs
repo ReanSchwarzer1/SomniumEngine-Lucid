@@ -642,6 +642,11 @@ pub struct CellStreamer {
     pub(crate) cold: HashMap<PathBuf, std::time::Instant>,
     /// When cold sources were last released (batched: each release waits for the GPU).
     pub(crate) last_eviction: Option<std::time::Instant>,
+    /// Palette sources (trees, plants) no ground in the world grows, since when; and when that was last looked at.
+    pub(crate) palette_cold: HashMap<PathBuf, std::time::Instant>,
+    pub(crate) palette_checked: Option<std::time::Instant>,
+    /// Models some of whose meshes did not fit the geometry pool ([`Short`]), uploaded again once they do.
+    pub(crate) short: HashMap<PathBuf, Short>,
     /// Cell index -> the renderer terrains its tiles hold.
     pub(crate) cell_terrains: HashMap<usize, Vec<TerrainSlot>>,
     /// Terrains retired with their cells, kept for the next tile of the same shape.
@@ -732,6 +737,30 @@ pub(crate) const COLD_SECONDS: u64 = 30;
 pub(crate) static POOL_KEEP_FREE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
     std::env::var("SOMNIUM_POOL_KEEP_FREE").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(0).min(50)
 });
+
+/// A model part of which did not fit the geometry pool: what was refused (vertex and index bytes), how often it was
+/// tried, and when it may be tried again.
+pub(crate) struct Short {
+    pub(crate) refused: [u64; 2],
+    pub(crate) tries: u32,
+    pub(crate) next: std::time::Instant,
+}
+
+impl Short {
+    /// Refused again, or for the first time: tried after 5, 10, 20, then every 40 seconds.
+    pub(crate) fn again(last: Option<&Short>, refused: [u64; 2], now: std::time::Instant) -> Self {
+        let tries = last.map_or(0, |last| last.tries + 1);
+        Self { refused, tries, next: now + std::time::Duration::from_secs(5 << tries.min(3)) }
+    }
+
+    /// Whether its turn has come and the pool has twice the room it wanted (free spans lie apart).
+    pub(crate) fn due(&self, extent: [u64; 4], live: (u64, u64), now: std::time::Instant) -> bool {
+        let [vertex, _, index, _] = extent;
+        now >= self.next
+            && vertex.saturating_sub(live.0) >= self.refused[0] * 2
+            && index.saturating_sub(live.1) >= self.refused[1] * 2
+    }
+}
 
 /// Whether less than `keep` percent of the vertex or the index pool is free. `extent` and `live` are
 /// `GeometryPool::extent_bytes` and `live_bytes`.
@@ -1396,6 +1425,20 @@ mod tests {
         assert!(pool_pressed(extent, (mib(1901), mib(484)), 5), "vertices");
         assert!(pool_pressed(extent, (mib(100), mib(609)), 5), "indices");
         assert!(!pool_pressed(extent, (mib(2000), mib(640)), 0), "off by default");
+    }
+
+    #[test]
+    fn a_model_that_did_not_fit_is_tried_again_once_there_is_room() {
+        let mib = |n: u64| n << 20;
+        let (extent, now) = ([mib(2000), 0, mib(640), 0], std::time::Instant::now());
+        let after = |s: u64| now + std::time::Duration::from_secs(s);
+        let short = Short::again(None, [mib(10), mib(3)], now);
+        assert!(!short.due(extent, (mib(1900), mib(500)), after(4)), "not at once");
+        assert!(short.due(extent, (mib(1900), mib(500)), after(5)));
+        assert!(!short.due(extent, (mib(1985), mib(500)), after(5)), "no vertices free");
+        assert!(!short.due(extent, (mib(1900), mib(636)), after(5)), "no indices free");
+        let again = Short::again(Some(&short), [mib(10), mib(3)], now);
+        assert!(!again.due(extent, (0, 0), after(9)) && again.due(extent, (0, 0), after(10)), "waits longer each time");
     }
 
     #[test]

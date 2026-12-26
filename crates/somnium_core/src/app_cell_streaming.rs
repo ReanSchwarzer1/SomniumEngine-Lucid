@@ -431,9 +431,10 @@ impl<G: GameApp> Engine<G> {
                             if dropped.load(Relaxed) {
                                 return;
                             }
-                            let Ok(scene) = somnium_asset::load_gltf_streamed(resolved, Some(parts)) else {
+                            let Ok(mut scene) = somnium_asset::load_gltf_streamed(resolved, Some(parts)) else {
                                 continue; // the install retries it on the main thread and logs why
                             };
+                            somnium_asset::weld_doubles(&mut scene);
                             let prepared =
                                 somnium_renderer::SomniumRenderer::prepare_scene_for(&scene, Some(parts), compressing);
                             let piece = Piece::Source { path: resolved.clone(), parts: parts.clone(), scene, prepared };
@@ -554,10 +555,135 @@ impl<G: GameApp> Engine<G> {
         let Some((renderer, ctx)) = self.renderer.as_mut().zip(self.render_ctx.as_ref()) else {
             return;
         };
+        let refused = renderer.geometry.refused_bytes;
         let nodes = renderer.upload_prepared_scene_for(ctx, scene, Some(parts), prepared);
+        let refused = [0, 1].map(|i| renderer.geometry.refused_bytes[i] - refused[i]);
         if let Some(stamp) = stamp {
             self.imported_uploads.insert(stamp, &nodes, Some(parts.clone()));
         }
+        self.note_short(path, refused);
+    }
+
+    /// Remember a model part of which did not fit the pool (`refused`: its bytes), or that it is whole now.
+    pub(super) fn note_short(&mut self, path: &Path, refused: [u64; 2]) {
+        if *cells::POOL_KEEP_FREE == 0 || (refused == [0; 2] && self.cell_streamer.short.is_empty()) {
+            return;
+        }
+        let Ok(source) = path.canonicalize() else { return };
+        let last = self.cell_streamer.short.remove(&source);
+        if refused != [0; 2] {
+            let short = cells::Short::again(last.as_ref(), refused, std::time::Instant::now());
+            self.cell_streamer.short.insert(source, short);
+        }
+    }
+
+    /// Upload one model again that lacked room before, for everything drawn with it, once the pool has the room.
+    fn retry_short_source(&mut self) {
+        let now = std::time::Instant::now();
+        let Some(source) = self.renderer.as_ref().and_then(|renderer| {
+            let (extent, live) = (renderer.geometry.extent_bytes(), renderer.geometry.live_bytes());
+            self.cell_streamer.short.iter().find(|(_, short)| short.due(extent, live, now)).map(|(source, _)| source.clone())
+        }) else {
+            return;
+        };
+        // A tree or a plant: let go whole, and the ground that grows it asks for it again, off this thread.
+        let grown = self.project_foliage_sources.keys().find(|path| path.canonicalize().is_ok_and(|p| p == source)).cloned();
+        if let Some(path) = grown {
+            info!(source = %path.display(), "World cells: a plant that did not fit is read again");
+            self.release_palette(&HashSet::from([path]));
+        }
+        let mut by_name: HashMap<String, bool> = HashMap::new();
+        let drawn: Vec<Entity> = self
+            .world
+            .entities_with::<crate::ImportedMesh>()
+            .filter(|&entity| {
+                self.world.get::<crate::ImportedMesh>(entity).is_some_and(|mesh| {
+                    *by_name.entry(mesh.source.clone()).or_insert_with(|| {
+                        self.imported_source_path(&mesh.source).is_ok_and(|path| path.canonicalize().is_ok_and(|p| p == source))
+                    })
+                })
+            })
+            .collect();
+        if drawn.is_empty() {
+            // Its next try is counted if it is a plant's: until it is read again it waits its turn.
+            if let Some(short) = self.cell_streamer.short.get_mut(&source) {
+                short.next = now + std::time::Duration::from_secs(60);
+            }
+            return;
+        }
+        info!(source = %source.display(), entities = drawn.len(), "World cells: a model that did not fit is uploaded again");
+        self.release_sources(vec![source]);
+        self.restore_entity_gpu(&drawn);
+        self.sync_authored_material_components();
+    }
+
+    /// Let go of the trees and plants no ground in the world has grown for `COLD_SECONDS` (at once, from the second
+    /// look on, while the pool is nearly full). They stayed for the whole session: Sunscar has 1,440 MB of tree
+    /// models, and each region walked through left its own in the pool.
+    fn evict_cold_palette(&mut self, pressed: bool) {
+        let now = std::time::Instant::now();
+        // A tree renderer's models (`tree_hier.rs`) and patches hold their own offsets: those worlds keep the palette.
+        if *cells::POOL_KEEP_FREE == 0
+            || crate::tree_hier::enabled()
+            || !self.palette_reads.is_empty()
+            || self.cell_streamer.palette_checked.is_some_and(|t| now.duration_since(t).as_secs() < 5)
+        {
+            return;
+        }
+        self.cell_streamer.palette_checked = Some(now);
+        let wanted: HashSet<PathBuf> = self
+            .palette_kinds_wanted()
+            .iter()
+            .filter_map(|kind| self.project_foliage.get(kind))
+            .flat_map(|entry| entry.sources().map(Path::to_path_buf))
+            .collect();
+        let cold = &mut self.cell_streamer.palette_cold;
+        cold.retain(|source, _| !wanted.contains(source));
+        let mut due = HashSet::new();
+        for source in self.project_foliage_sources.keys().filter(|source| !wanted.contains(*source)) {
+            let since = *cold.entry(source.clone()).or_insert(now);
+            if since < now && (pressed || now.duration_since(since).as_secs() >= cells::COLD_SECONDS) {
+                due.insert(source.clone());
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        let (sources, (meshes, textures)) = (due.len(), self.release_palette(&due));
+        info!(sources, meshes, textures, pressed, "World cells: released trees and plants no ground here grows");
+    }
+
+    /// Give back these palette sources and forget the kinds drawn with them: a kind asked for again is read again.
+    fn release_palette(&mut self, due: &HashSet<PathBuf>) -> (usize, usize) {
+        let kinds: Vec<usize> = self
+            .project_foliage
+            .iter()
+            .filter(|(_, entry)| entry.sources().any(|source| due.contains(source)))
+            .map(|(kind, _)| usize::from(*kind))
+            .collect();
+        for kind in kinds {
+            for meshes in [&mut self.foliage_meshes, &mut self.foliage_lod_meshes, &mut self.foliage_impostor_meshes] {
+                if let Some(slot) = meshes.get_mut(kind) {
+                    *slot = None;
+                }
+            }
+        }
+        let parts: Vec<FoliagePart> = due
+            .iter()
+            .filter_map(|source| {
+                self.cell_streamer.palette_cold.remove(source);
+                self.project_foliage_sources.remove(source)
+            })
+            .flatten()
+            .collect();
+        let Some((renderer, ctx)) = self.renderer.as_mut().zip(self.render_ctx.as_ref()) else {
+            return (0, 0);
+        };
+        renderer.wait_gpu(ctx);
+        let meshes: std::collections::BTreeSet<u32> =
+            parts.iter().filter(|part| part.index_count > 0).map(|part| part.vertex_offset).collect();
+        let materials: std::collections::BTreeSet<u32> = parts.iter().map(|part| part.material_id).collect();
+        renderer.release_uploads(ctx, meshes, materials)
     }
 
     /// Put a parsed cell's entities into the world and restore their GPU state (from the cache, as a rule). Its
@@ -819,12 +945,14 @@ impl<G: GameApp> Engine<G> {
     // on this thread as the cell installs (as after the half minute). Pin the readers' sources if that stall shows.
     fn evict_cold_sources(&mut self) {
         let now = std::time::Instant::now();
-        if self.cell_streamer.cold.is_empty() {
-            return;
-        }
         let pressed = self.renderer.as_ref().is_some_and(|renderer| {
             cells::pool_pressed(renderer.geometry.extent_bytes(), renderer.geometry.live_bytes(), *cells::POOL_KEEP_FREE)
         });
+        self.evict_cold_palette(pressed);
+        if self.cell_streamer.cold.is_empty() {
+            self.retry_short_source();
+            return;
+        }
         if !pressed && self.cell_streamer.last_eviction.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
             return;
         }
@@ -849,14 +977,23 @@ impl<G: GameApp> Engine<G> {
             .into_iter()
             .filter_map(|source| self.imported_source_path(&source).ok()?.canonicalize().ok())
             .collect();
+        for source in &due {
+            self.cell_streamer.cold.remove(source);
+            self.cell_streamer.source_users.remove(source);
+        }
+        let (released, meshes, textures) =
+            self.release_sources(due.into_iter().filter(|source| !pinned.contains(source)).collect());
+        if released > 0 {
+            info!(sources = released, meshes, textures, pressed, "World cells: released cold meshes");
+        }
+    }
+
+    /// Give back the uploads of these canonical sources, waiting for the GPU once: how many sources had any, and the
+    /// meshes and textures released.
+    fn release_sources(&mut self, sources: Vec<PathBuf>) -> (usize, usize, usize) {
         let (mut meshes, mut materials) = (Vec::new(), Vec::new());
         let mut released = 0;
-        for source in due {
-            self.cell_streamer.cold.remove(&source);
-            self.cell_streamer.source_users.remove(&source);
-            if pinned.contains(&source) {
-                continue;
-            }
+        for source in sources {
             if let Some(nodes) = self.imported_uploads.remove(&source) {
                 released += 1;
                 meshes.extend(nodes.iter().filter(|n| n.index_count > 0).map(|n| n.vertex_offset));
@@ -864,10 +1001,10 @@ impl<G: GameApp> Engine<G> {
             }
         }
         if released == 0 {
-            return;
+            return (0, 0, 0);
         }
         let Some((renderer, ctx)) = self.renderer.as_mut().zip(self.render_ctx.as_ref()) else {
-            return;
+            return (0, 0, 0);
         };
         renderer.wait_gpu(ctx);
         meshes.sort_unstable();
@@ -875,7 +1012,7 @@ impl<G: GameApp> Engine<G> {
         materials.sort_unstable();
         materials.dedup();
         let (meshes, textures) = renderer.release_uploads(ctx, meshes, materials);
-        info!(sources = released, meshes, textures, pressed, "World cells: released cold meshes");
+        (released, meshes, textures)
     }
 
     fn reset_cell_streaming(&mut self) {

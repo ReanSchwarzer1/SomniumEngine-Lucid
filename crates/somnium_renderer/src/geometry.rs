@@ -252,6 +252,10 @@ pub struct GeometryPool {
     /// found the pool full ("Mesh skipped"), which hid whole interiors.
     static_meshes: std::collections::HashMap<u32, StaticSpan>,
 
+    /// Vertex and index bytes of every static mesh refused so far because the pool was full: a caller that uploads
+    /// a model sees by its change that some of it is missing, and how much room it wants.
+    pub refused_bytes: [u64; 2],
+
     /// Actual pool sizes after clamping to the device limit.
     vertex_bytes: u64,
     index_bytes: u64,
@@ -338,6 +342,7 @@ impl GeometryPool {
             free_vertex_spans: Vec::new(),
             free_index_spans: Vec::new(),
             static_meshes: std::collections::HashMap::new(),
+            refused_bytes: [0; 2],
             vertex_bytes,
             index_bytes,
         }
@@ -375,6 +380,8 @@ impl GeometryPool {
 
         let (v_count, i_count) = (vertices.len() as u32, indices.len() as u32);
         let Some((v_offset, i_offset)) = self.allocate_static(v_count, i_count) else {
+            self.refused_bytes[0] += u64::from(v_count) * std::mem::size_of::<Vertex>() as u64;
+            self.refused_bytes[1] += u64::from(i_count) * 4;
             tracing::error!(
                 "geometry pool full: mesh of {v_count} vertices / {i_count} indices does not fit \
                  the {:.0}/{:.0} MB pool even after released spans. Mesh skipped.",

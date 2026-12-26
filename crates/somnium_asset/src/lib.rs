@@ -1406,6 +1406,41 @@ fn open_edge_owners(corners: &[[f32; 3]], triangles: &[([u32; 3], u32)]) -> Vec<
     edges.chunk_by(|x, y| x.0 == y.0).filter(|run| run.len() == 1).map(|run| run[0].1).collect()
 }
 
+/// `SOMNIUM_WELD=1` (26 Dec 2026): corners a file holds twice, to the last bit of place, normal and UV, are held once
+/// (nothing drawn changes). Off by default. For streamed worlds: Sunscar's city fills its geometry pool, and one
+/// vertex in eighteen there is such a double. A skinned mesh keeps its own, which its joints run beside.
+pub fn weld_doubles(scene: &mut LoadedScene) {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_WELD").as_deref() == Ok("1"));
+    if *ON {
+        scene.meshes.iter_mut().filter(|mesh| mesh.skin.is_none()).for_each(weld_mesh);
+    }
+}
+
+fn weld_mesh(mesh: &mut LoadedMesh) {
+    let mut seen: HashMap<[u64; 4], u32, std::hash::BuildHasherDefault<WeldHasher>> =
+        HashMap::with_capacity_and_hasher(mesh.vertices.len(), Default::default());
+    let mut kept = Vec::with_capacity(mesh.vertices.len());
+    let to: Vec<u32> = mesh
+        .vertices
+        .iter()
+        .map(|vertex| {
+            let bits: [u32; 8] = bytemuck::cast(*vertex);
+            let key = std::array::from_fn(|i| u64::from(bits[2 * i]) | u64::from(bits[2 * i + 1]) << 32);
+            *seen.entry(key).or_insert_with(|| {
+                kept.push(*vertex);
+                kept.len() as u32 - 1
+            })
+        })
+        .collect();
+    // An index past the end is the upload's to report: such a mesh is left as it is.
+    if kept.len() < to.len() && mesh.indices.iter().all(|&i| (i as usize) < to.len()) {
+        mesh.indices.iter_mut().for_each(|i| *i = to[*i as usize]);
+        kept.shrink_to_fit();
+        mesh.vertices = kept;
+    }
+}
+
 /// FxHash's multiply and rotate, for the weld's integer keys: the default SipHash costs several times as much, and
 /// nothing here needs its resistance to chosen keys.
 #[derive(Default)]
@@ -2221,6 +2256,21 @@ pub fn generate_foliage_tuft(blades: u32, seed: u32) -> (Vec<Vertex>, Vec<u32>) 
 
 #[cfg(test)]
 mod foliage_tuft_tests {
+    #[test]
+    fn corners_held_twice_to_the_last_bit_are_held_once() {
+        let v = |x: f32, u: f32| super::Vertex { position: [x, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [u, 0.0] };
+        // The third corner is the first again; the fourth stands there too but on another UV, a seam.
+        let vertices = vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 0.0), v(0.0, 0.5)];
+        let mut mesh = super::LoadedMesh { vertices: vertices.clone(), indices: vec![2, 1, 3, 0, 1, 2], skin: None };
+        super::weld_mesh(&mut mesh);
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices, [0, 1, 2, 0, 1, 0]);
+        assert_eq!(mesh.vertices[2].uv, [0.5, 0.0]);
+        let mut broken = super::LoadedMesh { vertices, indices: vec![9], skin: None };
+        super::weld_mesh(&mut broken);
+        assert_eq!((broken.vertices.len(), &broken.indices[..]), (4, &[9][..]), "left for the upload to refuse");
+    }
+
     use super::*;
 
     #[test]
