@@ -67,10 +67,13 @@ fn snow_skin(xz: vec2<f32>, footprint: f32, drift: f32) -> vec2<f32> {
     g += pillow.yz / 0.62 * 0.045 * snow_fade(footprint, 0.62);
     let ripple = snow_noise_d(vec2<f32>(dot(xz, wind) / 0.34, dot(xz, side) / 1.9));
     g += (wind * (ripple.y / 0.34) + side * (ripple.z / 1.9)) * 0.014 * drift * snow_fade(footprint, 0.34);
-    let grain = snow_noise_d(xz / 0.021);
-    g += grain.yz / 0.021 * 0.0016 * snow_fade(footprint, 0.021);
-    let crumb = snow_noise_d(xz / 0.0063 + 7.1);
-    g += crumb.yz / 0.0063 * 0.0005 * snow_fade(footprint, 0.0063);
+    let fine = snow_fade(footprint, 0.021);
+    if fine > 0.0 {
+        let grain = snow_noise_d(xz / 0.021);
+        g += grain.yz / 0.021 * 0.0016 * fine;
+        let crumb = snow_noise_d(xz / 0.0063 + 7.1);
+        g += crumb.yz / 0.0063 * 0.0005 * snow_fade(footprint, 0.0063);
+    }
     return g;
 }
 
@@ -99,13 +102,19 @@ fn snow_ground_cover(world: vec3<f32>, geo_n: vec3<f32>, shading_n: vec3<f32>, f
     let wind = snow_params.p3.xy / max(length(snow_params.p3.xy), 1e-4);
     let on_slope = smoothstep(0.35, 0.65, steep);
     var h = geo_n.y + (shading_n.y - geo_n.y) * 0.45 + 0.07 * dot(fall, wind) * steep;
+    // Level ground is covered whatever the noises below say (together they take 0.35 at most): most of a snow town.
+    if on_slope <= 0.0 && h > 0.98 {
+        return 1.0;
+    }
     h += (snow_noise(q, 71.0) - 0.5) * 0.16 * snow_fade(footprint, 71.0);
     h += (snow_noise(q, 17.0) - 0.5) * 0.17 * snow_fade(footprint, 17.0);
     h += (snow_noise(q, 4.3) - 0.5) * 0.15 * snow_fade(footprint, 4.3);
     h += (snow_noise(q, 1.1) - 0.5) * 0.12 * snow_fade(footprint, 1.1);
     h += (snow_noise(q, 0.27) - 0.5) * 0.10 * snow_fade(footprint, 0.27);
-    h += (snow_streaks(world.xz, fall, 9.0, 60.0) - 0.5) * 0.30 * snow_fade(footprint, 9.0) * on_slope;
-    h += (snow_streaks(world.xz, fall, 47.0, 260.0) - 0.5) * 0.34 * snow_fade(footprint, 47.0) * on_slope;
+    if on_slope > 0.0 {
+        h += (snow_streaks(world.xz, fall, 9.0, 60.0) - 0.5) * 0.30 * snow_fade(footprint, 9.0) * on_slope;
+        h += (snow_streaks(world.xz, fall, 47.0, 260.0) - 0.5) * 0.34 * snow_fade(footprint, 47.0) * on_slope;
+    }
     let soft = mix(0.045, 0.10, smoothstep(0.2, 3.0, footprint));
     let lies = smoothstep(0.52 - soft, 0.52 + soft, h);
     // Blown snow in the cracks of a face: up to a third of it, none on what hangs over.
@@ -130,6 +139,70 @@ fn snow_way(slots: vec3<f32>, weights: vec3<f32>) -> f32 {
         way += worn * weights[i];
     }
     return saturate(way);
+}
+
+/// A trodden way in deep snow: packed, lumpy and dirty, and worn through to the ground in a tenth of it, its ruts first.
+/// `bare` 0..1 is the ground showing; `dirt` 0..1 the earth trodden into what lies; `slope` d height / dx, dz.
+struct SnowLane {
+    bare: f32,
+    dirt: f32,
+    /// How deep between the lumps, 0..1: under a cloudy sky the only thing that shows them.
+    hollow: f32,
+    slope: vec2<f32>,
+}
+
+/// Lumps `cell` metres wide pressed flat between steep little walls: slope for a height of 1, and how high (0..1).
+fn snow_pressed(xz: vec2<f32>, cell: f32) -> vec3<f32> {
+    let v = snow_noise_d(xz / cell);
+    let t = saturate((v.x - 0.2) / 0.6);
+    return vec3<f32>(v.yz * 6.0 * t * (1.0 - t) / (0.6 * cell), t * t * (3.0 - 2.0 * t));
+}
+
+/// Earth trodden into snow: an even brown grey, not the ground's own picture, whose pebbles would show through it like through mist.
+const SNOW_SLUSH = vec3<f32>(0.215, 0.185, 0.15);
+
+fn snow_lane(xz: vec2<f32>, way: f32, footprint: f32) -> SnowLane {
+    var lane: SnowLane;
+    let trod = smoothstep(0.12, 0.6, way);
+    let broad = snow_noise(xz, 2.7) - 0.5;
+    let tread = snow_noise(xz, 0.8) - 0.5;
+    let f1 = snow_fade(footprint, 0.21);
+    let f2 = snow_fade(footprint, 0.083);
+    let f3 = snow_fade(footprint, 0.031);
+    // Boots: two sizes of tread over each other, bent out of the lattice's squares, and their crumbs. `low` how deep in
+    // it, `grit` the finest of it, which tears the edges of the dirt.
+    var low = 0.0;
+    var grit = 0.0;
+    if f1 > 0.0 {
+        let bend = (vec2<f32>(snow_noise(xz, 0.33), snow_noise(xz.yx + 5.3, 0.29)) - 0.5) * 0.17;
+        let a = snow_pressed(xz + bend, 0.21);
+        lane.slope = a.xy * 0.021 * f1;
+        low = (0.5 - a.z) * f1 * 0.6;
+        if f2 > 0.0 {
+            let b = snow_pressed(xz.yx - bend, 0.083).yxz;
+            lane.slope += b.xy * 0.0085 * f2;
+            low += (0.5 - b.z) * f2 * 0.45;
+        }
+        if f3 > 0.0 {
+            // Each finer layer turned against the last, and bent: laid straight, their lattice shows as squares.
+            let turned = mat2x2<f32>(0.8, 0.6, -0.6, 0.8);
+            let p = turned * (xz + bend * 0.6);
+            let c = snow_noise_d(p / 0.034 + 2.9);
+            lane.slope += (c.yz * turned) / 0.034 * 0.0036 * f3;
+            grit = (0.5 - c.x) * f3 + (0.5 - snow_noise(turned * p + c.x * 0.006, 0.0135)) * 0.75 * snow_fade(footprint, 0.0135);
+        }
+    }
+    lane.slope *= trod;
+    // Close by, what is left of the snow ends in a lumpy edge as wide as a finger; far off the edge is a blend.
+    let worn = way + broad * 0.62 + tread * 0.42 + low * 0.55 + grit * 0.2;
+    let edge = mix(0.11, 0.035, f3);
+    lane.bare = mix(smoothstep(0.62, 1.0, way) * 0.16, smoothstep(1.17 - edge, 1.17 + edge, worn), snow_fade(footprint, 0.8));
+    // Dirt lies in the hollows and thickest round what is bare; the grit tears it, so it never lies like a mist.
+    let dirt = 0.36 + 0.45 * (way - 0.7) + broad * 0.5 + tread * 0.24 + low * 0.75;
+    let near = max(f3, f2 * 0.5);
+    lane.dirt = trod * mix(saturate(dirt), smoothstep(0.08, 0.95, dirt + grit * 0.95) * 0.9, near);
+    lane.hollow = trod * saturate(0.18 * f1 + low * 0.95 + grit * 0.6);
+    return lane;
 }
 
 /// Snow on a finished opaque surface. `way` is `snow_way`. `geo_n` the smooth normal, `face_n` the triangle's own; `ground` the terrain,
@@ -157,23 +230,24 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
             let crumbs = snow_noise(world.xz, 0.055) - 0.5;
             amount *= smoothstep(0.2, 0.7, open + (fine * 0.4 + crumbs * 0.3) * snow_fade(footprint, 0.19));
         }
-        // A way is kept open: trodden thin and grey, and through to the earth along its ruts.
-        let tread = snow_noise(world.xz, 0.8) - 0.5;
-        var worn = 0.0;
-        if way > 0.1 {
-            let clods = (snow_noise(world.xz, 0.055) - 0.5) * snow_fade(footprint, 0.055);
-            worn = smoothstep(0.46, 0.80, way + tread * 0.45 * snow_fade(footprint, 0.8)
-                + fine * 0.36 * snow_fade(footprint, 0.19) + clods * 0.30);
+        // A way is trodden: thin, packed and dirty, and through to the ground here and there.
+        var lane: SnowLane;
+        var wet = s.albedo;
+        if way > 0.1 && amount > 0.0 {
+            lane = snow_lane(world.xz, way, footprint);
             // What shows is wet from the snow beside it: dark, and it shines a little in the hollows.
-            s.albedo *= mix(1.0, 0.56, worn);
-            s.roughness = mix(s.roughness, 0.52 + 0.2 * tread, worn * 0.8);
+            s.albedo *= mix(1.0, 0.56, lane.bare);
+            wet = s.albedo;
+            s.roughness = mix(s.roughness, 0.52, lane.bare * 0.8);
+            amount *= 1.0 - 0.95 * lane.bare;
         }
-        amount *= 1.0 - 0.9 * worn;
         let thin = smoothstep(0.12, 0.5, way);
-        let skin = snow_skin(world.xz, footprint, 1.0) * smoothstep(0.55, 0.85, geo_n.y) * (1.0 - 0.6 * thin);
+        let skin = snow_skin(world.xz, footprint, 1.0) * smoothstep(0.55, 0.85, geo_n.y) * (1.0 - 0.6 * thin) + lane.slope;
         // What lies under still swells through it a little: a rut, a kerb, a stone.
-        let under = normalize(mix(geo_n, s.normal, 0.18 + 0.5 * thin));
-        s = snow_lay(s, amount, normalize(under - vec3<f32>(skin.x, 0.0, skin.y)), 0.55 * thin * (0.7 + tread));
+        let under = normalize(mix(geo_n, s.normal, 0.18 + 0.2 * thin));
+        s = snow_lay(s, amount, normalize(under - vec3<f32>(skin.x, 0.0, skin.y)), 0.0);
+        let packed = mix(vec3<f32>(0.66, 0.66, 0.655), SNOW_SLUSH, lane.dirt * 0.62) * (1.0 - 0.36 * lane.hollow);
+        s.albedo = mix(s.albedo, mix(wet, packed, amount), thin);
     } else {
         // A made thing, a rock, a trunk: what faces up holds it, what stands upright does not.
         let up = min(geo_n.y, face_n.y + 0.1);
