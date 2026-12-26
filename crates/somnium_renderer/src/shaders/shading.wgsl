@@ -1821,7 +1821,11 @@ var<private> screen_occlusion: f32 = 1.0;
 /// overhead and not against the leaf's own normal: a leaf that hangs face down over the ground shows the sky above
 /// it, by as much as it lets through.
 fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) -> vec3<f32> {
+//!if DEEP_SNOW
+    let sky = snow_sky(open_sky * night_fill);
+//!else
     let sky = open_sky * night_fill;
+//!endif
     let untraced = sky * surface.occlusion;
     if traced.trust <= 0.0 {
         return untraced;
@@ -2711,6 +2715,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // ray, so it stays lit after the ground's sunset.
         let wreck = light.sun_form.y > 0.5;
         var detail = sky_detail(ray_dir, sun_dir, select(sun_illuminance, 0.0, wreck), moon_dir, moon_strength, star_strength);
+//!if DEEP_SNOW
+        // A ring of crystals round the sun (sky_sun.wgsl), the sky and it together held under fp16's end.
+        detail = min(detail + crystal_ring(ray_dir, sun_dir, light.sun_above.rgb * view_extinction_rgb(sun_dir.y), snow_params.p5.w),
+            max(vec3<f32>(60000.0) - sky, detail));
+        // A red night's curtains (sky_sun.wgsl), cd/m2: past 2 the same number is theirs. Nothing by day.
+        detail += night_hem(ray_dir, sun_dir, view.time, (snow_params.p5.w - 2.0) * 0.22);
+//!endif
         // The debris ring orbits far nearer than the planet, so it lies in front of it; the stars and the sun behind.
         var ring = vec3<f32>(0.0);
         if wreck {
@@ -3799,6 +3810,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 //!if DEEP_SNOW
     // The winter country's snow (snow_deep.wgsl); the same as below wherever that is not.
     if snow_params.p0.x > 0.5 {
+        // Fires melt it (`snow_melted`), and what glows itself is too hot for it.
+        snow_pixel = in.clip_pos.xy;
+        snow_glows = select(0.0, 1.0, material.emissive_map < 0 && material.emissive_r > 0.5);
         if distance(hit_point.xz, view.camera_pos.xz) < snow_params.p5.z {
             // Nearer than winter's map: what the text without it does, and nothing more.
             if material.alpha_cutoff <= 0.0 && (snow_far_ground || (material.flags & 64u) == 0u) {
@@ -3808,14 +3822,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // What stands out of the snow is winter's straw, rimed.
             let rime = snow_deep(hit_point);
             let straw = dot(surface.albedo, vec3<f32>(0.3, 0.6, 0.1)) * vec3<f32>(1.25, 1.06, 0.78);
-            surface.albedo = mix(surface.albedo, mix(straw, vec3<f32>(0.72, 0.75, 0.78), 0.3), rime);
+            surface.albedo = mix(surface.albedo, mix(mix(straw, surface.albedo, snow_dye), snow_colour() * 0.9, 0.3), rime);
             card_snow = rime * 0.6;
         } else if material.alpha_cutoff > 0.0 {
-            card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir);
+            card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir,
+                                     dot(surface.albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
             // The leaves and twigs between are wet and dark.
-            surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), vec3<f32>(0.80, 0.835, 0.875), card_snow);
+            surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), snow_colour(), card_snow);
             surface.roughness = mix(surface.roughness, 0.75, card_snow);
         } else {
+            snow_water = (material.flags & 256u) != 0u;
             surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, material.terrain_index >= 0,
                                       (material.flags & 64u) != 0u,
                                       select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), material.terrain_index >= 0));
@@ -4238,6 +4254,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // something different at noon and at dusk.
         var direct_light = evaluate_brdf_area(surface, light_dir, light.sun_angular_radius)
             * light_color * shadow_factor + moonlight;
+
+//!if DEEP_SNOW
+        // Fallen glass, and snow a little, throws the sun back in sparks (snow_deep.wgsl), held well under fp16's end.
+        direct_light += min(light_color * shadow_factor * snow_glitter(hit_point, geo_normal, surface.view_dir, light_dir),
+            vec3<f32>(30000.0));
+//!endif
 
         // The light ramp (`PostProcessComponent::light_ramp`, the top byte of `shading_mode`; 0 skips it): the sun's
         // N.L times its shadow is replaced by a soft ramp of itself, so a lit face comes up fast and flat and the

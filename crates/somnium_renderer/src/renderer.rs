@@ -724,12 +724,15 @@ pub struct SomniumRenderer {
     /// is one it takes the moon's slot: its direction, its light, its disc's size.
     pub planet: crate::PlanetParams,
     /// The sun seen through the Lid's wreck (Sunscar): `Some((form, latitude, north_offset))` draws it in place of the
-    /// whole disc (0 the cut sun, 1 five shards, 2 the true-size sun with bars: `sky_sun.wgsl`) with the debris ring;
+    /// whole disc (0 the cut sun, 1 five shards, 2 the true-size sun with bars, 3 the broken disc: `sky_sun.wgsl`; 4 the star, `pass/star.rs`) with the debris ring;
     /// `None`, the default, draws the disc as always. The clock's latitude and north offset (degrees) place the
     /// celestial pole.
     pub sun_wreck: Option<(u32, f32, f32)>,
     /// The five shards' span on the sky, degrees (`TimeOfDay.sun_wreck_span_deg`; 2 the 12 Nov design).
     pub sun_wreck_span_deg: f32,
+    /// The broken star's shape (form 4), and its pass, made the first time a clock asks for that form.
+    pub sun_star: crate::pass::star::StarShape,
+    star_pass: Option<crate::pass::star::StarPass>,
     /// Phase CONTROL-O: deferred decals, binned through the same froxel grid
     /// as the local lights.
     pub decal_grid: crate::pass::decal::DecalGrid,
@@ -1173,6 +1176,14 @@ impl SomniumRenderer {
                 self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, 1, 1, &[0.0]);
                 self.snow_map_params = [0.0; 8];
             }
+        }
+    }
+
+    /// What the weather has laid on the land by itself (`snow_map::Fallen`), each frame it changes. It needs a snowline
+    /// map and SOMNIUM_DEEP_SNOW; without them it does nothing.
+    pub fn set_snow_fallen(&mut self, fallen: crate::snow_map::Fallen) {
+        if let Some(map) = &mut self.deep_snow {
+            map.fallen = fallen;
         }
     }
 
@@ -1953,6 +1964,8 @@ impl SomniumRenderer {
             planet: crate::PlanetParams::default(),
             sun_wreck: None,
             sun_wreck_span_deg: 2.0,
+            sun_star: crate::pass::star::StarShape::default(),
+            star_pass: None,
             decal_grid,
             decals: Vec::new(),
             hiz_pass,
@@ -2558,7 +2571,7 @@ impl SomniumRenderer {
                             crate::material::pool::MATERIAL_FLAG_FAR_GROUND
                         } else {
                             0
-                        },
+                        } | crate::material::pool::water_flag(&mat.name),
                         // Linear, not colour: listed with the data maps above.
                         height_map: resolve_tex(mat.height_map),
                         height_depth: mat.height_depth,
@@ -3093,12 +3106,15 @@ impl SomniumRenderer {
         queue.write_buffer(&self.global_pool.view_proj_buffer, 0, &view_data);
         // Snow lying on surfaces (snow.wgsl, shading group 1 binding 34): the direction toward the sun goes in its third
         // vector each frame.
-        let mut snow = [0.0f32; 24];
+        let mut snow = [0.0f32; 32];
         snow[..16].copy_from_slice(&self.snow);
-        snow[16..].copy_from_slice(&self.snow_map_params);
+        snow[16..24].copy_from_slice(&self.snow_map_params);
+        snow[24..].copy_from_slice(&self.deep_snow.as_ref().map_or([0.0; 8], |m| m.fallen.words()));
         snow[8..11].copy_from_slice(&self.snow_sun.unwrap_or(self.light_direction).normalize_or_zero().to_array());
         // Metres per pixel per metre of distance: the snow's finer patterns fade where a pixel cannot hold them.
         snow[11] = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1e-6) * self.render_height.max(1) as f32);
+        // Crystals in the air round the sun (sky_sun.wgsl).
+        snow[23] = self.deep_snow.as_ref().map_or(0.0, |m| m.fallen.ring);
         // Metres from the eye to the winter country's map: nearer than that shading.wgsl does none of its work.
         snow[22] = self.deep_snow.as_ref().map_or(f32::MAX, |m| m.away(self.camera_pos.x, self.camera_pos.z));
         // SOMNIUM_SNOW_AB=1 (measuring its cost): the layer is off for alternate 120-frame stretches, offset by 60, so a
@@ -5952,7 +5968,7 @@ impl SomniumRenderer {
             ],
             sun_above: self.sun_above_air.extend(self.sun_wreck.map_or(0.0, |(_, latitude, _)| latitude)).to_array(),
             sun_form: [
-                self.sun_wreck.map_or(0.0, |(form, ..)| form.min(3) as f32),
+                self.sun_wreck.map_or(0.0, |(form, ..)| form.min(4) as f32),
                 f32::from(u8::from(self.sun_wreck.is_some())),
                 self.sun_wreck.map_or(0.0, |(_, _, north)| north.to_radians()),
                 self.sun_wreck_span_deg,
@@ -7131,7 +7147,7 @@ impl SomniumRenderer {
                 // the id buffer this reads its primary normals from.
                 self.restir_gi_pass.snow = self.deep_snow.as_ref().filter(|_| self.snow[0] > 0.5).map_or(0.0, |m| {
                     let p = self.camera_pos;
-                    m.deep(p.x, p.y, p.z)
+                    m.bright(p.x, p.y, p.z)
                 });
                 self.profiler.begin(&mut encoder, "ReSTIR GI");
                 self.restir_gi_pass.record(
@@ -7922,6 +7938,32 @@ impl SomniumRenderer {
         // clouds are. Before TAA too: the clouds land in the buffer TAA already
         // resolves, so they inherit 24F's jittered-matrix reprojection instead
         // of growing a second, naive history.
+        // The broken star (form 4) on the sky shading drew, under the clouds.
+        if matches!(self.sun_wreck, Some((4, ..))) {
+            self.profiler.begin(&mut encoder, "Broken star");
+            let pass = self
+                .star_pass
+                .get_or_insert_with(|| crate::pass::star::StarPass::new(&ctx.device, &self.shaders, HDR_FORMAT));
+            pass.record(
+                &ctx.device,
+                &ctx.queue,
+                &mut encoder,
+                &self.postprocess_pass.hdr_view,
+                self.sun_star,
+                &crate::pass::star::StarFrame {
+                    view_proj: self.view_proj_rel,
+                    camera_pos: self.camera_pos,
+                    time: self.time,
+                    sun_dir: self.light_direction,
+                    light: self.light_color,
+                    exposure: (self.exposure, self.auto_exposure, self.auto_exposure_pass.exposure_buffer()),
+                    depth: &self.vis_pass.depth_view,
+                    env: (&self.ibl_pass.cube_view, &self.ibl_pass.sampler),
+                    fog: (&self.volumetric_pass.view, &self.volumetric_pass.sampler, self.shading_pass.volumetric_range_buffer()),
+                },
+            );
+            self.profiler.end(&mut encoder);
+        }
         self.profiler.begin(&mut encoder, "Cloud composite");
         self.cloud_pass
             .composite(&mut encoder, &self.postprocess_pass.hdr_view);

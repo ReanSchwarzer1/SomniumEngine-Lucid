@@ -64,6 +64,9 @@ pub struct PrecipitationSettings {
     pub splash: f32,
     /// 1 when the eye is under a roof: what the picture cannot show above a drop or a splash is taken as covered.
     pub sheltered: f32,
+    /// Flakes only, 0..1: thin glass that turns as it falls and throws the sun and the lamps back in sparks; -1: torn,
+    /// burnt scraps, matt, that turn over as they sink.
+    pub glass: f32,
 }
 
 impl Default for PrecipitationSettings {
@@ -83,6 +86,7 @@ impl Default for PrecipitationSettings {
             far_fold: 64.0,
             splash: 0.0,
             sheltered: 0.0,
+            glass: 0.0,
         }
     }
 }
@@ -116,6 +120,8 @@ struct Params {
     extra: [f32; 4],
     flash_pos: [[f32; 4]; 4],
     flash_color: [[f32; 4]; 4],
+    /// How far the mean drop has fallen since the count began, metres; `glass`.
+    fallen: [f32; 4],
 }
 
 pub struct PrecipitationPass {
@@ -139,6 +145,9 @@ pub struct PrecipitationPass {
     last_time: f32,
     /// The clock the drops fall by, kept under an hour so their places stay exact.
     clock: f32,
+    /// The mean drop's way so far: its velocity summed frame by frame, so a change of wind bends the fall and moves no
+    /// drop, and a velocity of zero stops them where they are. Kept under 27 km (an hour's fall) so it stays exact.
+    fallen: Vec3,
 }
 
 impl PrecipitationPass {
@@ -289,6 +298,7 @@ impl PrecipitationPass {
             last_camera: None,
             last_time: 0.0,
             clock: 0.0,
+            fallen: Vec3::ZERO,
         }
     }
 
@@ -383,6 +393,7 @@ impl PrecipitationPass {
         self.last_time = time;
         // The clock runs whether or not anything falls, so rain that starts again is not where it stopped.
         self.clock = (self.clock + dt).rem_euclid(3600.0);
+        self.fallen = fallen_on(self.fallen, self.settings.velocity, dt);
         let camera_velocity = match self.last_camera {
             // A cut is not a velocity.
             // Capped at a run: a slide down a scree slope or a carried camera drew every streak as a fan toward where it went
@@ -451,6 +462,7 @@ impl PrecipitationPass {
                 },
                 flash_pos,
                 flash_color,
+                fallen: [self.fallen.x, self.fallen.y, self.fallen.z, s.glass.clamp(-1.0, 1.0)],
             }),
         );
         if matches!(s.falling, Falling::Rain) && s.splash > 0.0 {
@@ -587,9 +599,25 @@ fn box_folds(s: &PrecipitationSettings, count: u32) -> ([f32; 3], [f32; 3]) {
     }
 }
 
+/// The mean drop's way `dt` seconds on, begun again past 27 km.
+fn fallen_on(fallen: Vec3, velocity: Vec3, dt: f32) -> Vec3 {
+    let on = fallen + velocity * dt;
+    if on.length_squared() > 27_000.0 * 27_000.0 { Vec3::ZERO } else { on }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A steady fall comes to velocity times time, as it did by the clock; a drop whose velocity is 0 stays where it is.
+    #[test]
+    fn drops_fall_by_their_summed_velocity_and_stop_with_it() {
+        let (v, dt) = (Vec3::new(1.5, -7.0, 0.5), 1.0 / 64.0);
+        let after = (0..640).fold(Vec3::ZERO, |at, _| fallen_on(at, v, dt));
+        assert!((after - v * 10.0).length() < 0.01, "{after}");
+        assert_eq!(fallen_on(after, Vec3::ZERO, dt), after);
+        assert_eq!(fallen_on(Vec3::new(0.0, -26_999.99, 0.0), v, 1.0), Vec3::ZERO);
+    }
 
     #[test]
     fn a_far_drawn_drop_stands_for_at_most_far_fold() {
@@ -622,7 +650,7 @@ mod tests {
     #[test]
     fn the_uniform_matches_the_shaders_layout() {
         // Two mat4, eight vec3 + f32 rows, three vec4, two arrays of four vec4.
-        assert_eq!(std::mem::size_of::<Params>(), 2 * 64 + 8 * 16 + 3 * 16 + 2 * 64);
+        assert_eq!(std::mem::size_of::<Params>(), 2 * 64 + 8 * 16 + 3 * 16 + 2 * 64 + 16);
     }
 
     #[test]

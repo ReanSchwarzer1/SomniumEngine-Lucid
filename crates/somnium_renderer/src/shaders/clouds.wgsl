@@ -96,6 +96,8 @@ struct CloudParams {
     planet_light: vec4<f32>,
     /// Metres the noise has risen through the layer (`CloudPass::advance_wind`): the field's slow churn.
     churn: f32,
+    /// How far a heap is cut where the field's cover is thin, 0..1 (`slab_density`): 1 in a thin sky, 0 in a full one.
+    thin: f32,
     /// The air and the height fog past the froxel volume, as `shading.wgsl`'s `VolumetricRange` holds them for the
     /// ground (`CloudPass::haze`): x the fog's density, y its falloff, z its base, w the aerosols' factor; then x the
     /// fog's flat top (at or under the base: none), y the metres it fades over.
@@ -180,7 +182,9 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
 
     let weather = sample_weather(world_pos.xz);
     // A storm's holes take coverage, so their rims dissolve as a cloud's edge does.
-    let coverage = weather.r * storm_slab(world_pos.xz);
+    // In a thin sky the last of the field stood as single scraps in clear air (over the Seter, the lead, 26 Dec 2026):
+    // the cover falls away faster there. A full sky (`thin` 0) and an unheaped deck keep all of theirs.
+    let coverage = weather.r * mix(1.0, smoothstep(0.30, 0.50, weather.r), cp.thin) * storm_slab(world_pos.xz);
     if coverage <= 0.001 {
         return 0.0;
     }

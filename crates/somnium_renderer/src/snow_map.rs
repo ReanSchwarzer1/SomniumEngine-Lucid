@@ -14,6 +14,42 @@ pub struct SnowMap {
     pub z0: f32,
     pub cell: f32,
     pub metres: Vec<f32>,
+    /// What the weather laid down itself, on any land.
+    pub fallen: Fallen,
+}
+
+/// A cover the weather lays and takes away again (sky, 26 Dec 2026): a hill town's light snow, soot in the desert.
+/// snow_deep.wgsl's `snow_fallen` lays it by the rules of deep winter's snow; none by default, and then nothing asks.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Fallen {
+    /// Its colour (albedo), and how much of it lies at 60 m above the sea, 0..1.
+    pub colour: [f32; 3],
+    pub lies: f32,
+    /// The share more of it that lies per metre of height.
+    pub rise: f32,
+    /// Metres from the eye it reaches (it thins out over the outer half).
+    pub reach: f32,
+    /// How far the sun and the warm ground eat it, 0..1: 1 a thin snow in patches, 0 what does not melt.
+    pub melt: f32,
+    /// How thickly everything that faces up glitters in the sun, 0..1 (fallen glass), whether or not it is covered.
+    pub glitter: f32,
+    /// Crystals in the air: a ring round the sun on the open sky. Above 0 ice, 22 degrees with its two false suns; below 0
+    /// glass, 37 degrees; the size says how thick.
+    pub ring: f32,
+}
+
+impl Fallen {
+    /// How much lies at a height, beside the eye.
+    fn at(&self, y: f32) -> f32 {
+        if self.lies <= 0.0 { 0.0 } else { (self.lies * (1.0 + ((y - 60.0) * self.rise).clamp(-0.4, 1.2))).clamp(0.0, 1.0) }
+    }
+
+    /// snow.wgsl's p6 and p7.
+    #[must_use]
+    pub fn words(&self) -> [f32; 8] {
+        let [r, g, b] = self.colour;
+        [r, g, b, self.lies, self.rise, self.reach, self.melt, self.glitter]
+    }
 }
 
 /// `SOMNIUM_DEEP_SNOW=1`: the winter country's snow (snow_deep.wgsl, define DEEP_SNOW) wherever a snowline map puts its
@@ -25,9 +61,20 @@ pub fn deep_on() -> bool {
 }
 
 impl SnowMap {
-    /// How deep in winter the ground at `(x, y, z)` stands, 0..1: snow_deep.wgsl's `snow_deep`, from the nearest cell.
+    /// How deep in snow (or the weather's own cover) the ground at `(x, y, z)` stands, 0..1: snow_deep.wgsl's
+    /// `snow_deep`, from the nearest cell.
     #[must_use]
     pub fn deep(&self, x: f32, y: f32, z: f32) -> f32 {
+        self.winter(x, y, z).max(self.fallen.at(y))
+    }
+
+    /// The same as light finds it: a dark cover sends little on.
+    #[must_use]
+    pub fn bright(&self, x: f32, y: f32, z: f32) -> f32 {
+        self.winter(x, y, z).max(self.fallen.at(y) * (self.fallen.colour[1] / 0.8).min(1.0))
+    }
+
+    fn winter(&self, x: f32, y: f32, z: f32) -> f32 {
         let (i, j) = (((x - self.x0) / self.cell).floor(), ((z - self.z0) / self.cell).floor());
         if i < 0.0 || j < 0.0 || i >= self.width as f32 || j >= self.height as f32 {
             return 0.0;
@@ -37,9 +84,13 @@ impl SnowMap {
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// Metres from `(x, z)` to the map, 0 on it: nearer to the eye than that no ground is winter's.
+    /// Metres from `(x, z)` to the map, 0 on it: nearer to the eye than that no ground is winter's. 0 everywhere while
+    /// the weather's own cover lies.
     #[must_use]
     pub fn away(&self, x: f32, z: f32) -> f32 {
+        if self.fallen.lies > 0.0 || self.fallen.glitter > 0.0 {
+            return 0.0;
+        }
         let off = |at: f32, from: f32, cells: u32| (from - at).max(at - from - cells as f32 * self.cell).max(0.0);
         off(x, self.x0, self.width).hypot(off(z, self.z0, self.height))
     }
@@ -67,7 +118,7 @@ pub fn parse(bytes: &[u8]) -> Result<SnowMap, String> {
         return Err(format!("{} bytes of data for {width} x {height}", bytes.len() - HEADER));
     }
     let metres = bytes[HEADER..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    Ok(SnowMap { width, height, x0, z0, cell, metres })
+    Ok(SnowMap { width, height, x0, z0, cell, metres, fallen: Fallen::default() })
 }
 
 #[cfg(test)]
@@ -110,6 +161,21 @@ mod tests {
         assert_eq!((map.away(-90.0, 260.0), map.away(-100.0, 298.0), map.away(-68.0, 250.0)), (0.0, 0.0, 0.0));
         assert_eq!((map.away(-110.0, 260.0), map.away(-58.0, 260.0), map.away(-90.0, 308.0)), (10.0, 10.0, 10.0));
         assert_eq!(map.away(-103.0, 246.0), 5.0);
+    }
+
+    #[test]
+    fn what_the_weather_lays_lies_anywhere_and_costs_nothing_when_it_is_gone() {
+        let mut map = parse(&file(2, 1, 16.0, &[-650.0, 1000.0])).unwrap();
+        let (off, winter) = ((5000.0, 60.0, 5000.0), (-90.0, 300.0, 255.0));
+        assert_eq!((map.deep(off.0, off.1, off.2), map.away(5000.0, 5000.0) > 4000.0), (0.0, true));
+        map.fallen = Fallen { colour: [0.05, 0.05, 0.05], lies: 0.5, rise: 0.0025, reach: 4000.0, ..Fallen::default() };
+        assert_eq!((map.deep(off.0, off.1, off.2), map.away(5000.0, 5000.0)), (0.5, 0.0));
+        assert!(map.deep(0.0, 260.0, 9000.0) > 0.7, "more on high ground");
+        assert_eq!(map.deep(winter.0, winter.1, winter.2), 1.0, "deep winter keeps its own");
+        assert!(map.bright(off.0, off.1, off.2) < 0.04, "soot sends no snow's light on");
+        assert_eq!(map.fallen.words(), [0.05, 0.05, 0.05, 0.5, 0.0025, 4000.0, 0.0, 0.0]);
+        map.fallen = Fallen { glitter: 0.7, ..Fallen::default() };
+        assert_eq!((map.deep(off.0, off.1, off.2), map.away(5000.0, 5000.0), map.fallen.words()[7]), (0.0, 0.0, 0.7), "glass glitters and covers nothing");
     }
 
     #[test]

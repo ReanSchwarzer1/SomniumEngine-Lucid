@@ -91,6 +91,8 @@ fn every_composed_root_validates() {
         "clouds.wgsl",
         // 11 Nov 2026: lightning's channels (Sunscar weather).
         "lightning.wgsl",
+        // 25 Dec 2026: the broken star (Sunscar).
+        "star.wgsl",
         "precipitation.wgsl",
         "atmosphere_lut.wgsl",
         "ibl_gen.wgsl",
