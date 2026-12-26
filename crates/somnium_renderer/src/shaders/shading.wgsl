@@ -3811,13 +3811,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // The winter country's snow (snow_deep.wgsl); the same as below wherever that is not.
     if snow_params.p0.x > 0.5 {
         // Fires melt it (`snow_melted`), and what glows itself is too hot for it.
-        if cluster_params.num_local_lights > 0u {
-            let snow_tile = vec2<u32>(in.clip_pos.xy) / vec2(cluster_params.tile_size);
-            let snow_slice = compute_depth_slice(-(view.view * vec4<f32>(hit_point, 1.0)).z);
-            let snow_cell = cluster_offsets[snow_tile.x
-                + (snow_tile.y + snow_slice * cluster_params.grid_height) * cluster_params.grid_width];
-            snow_lights = vec2<u32>(snow_cell.offset, snow_cell.count);
-        }
+        snow_pixel = in.clip_pos.xy;
         snow_glows = select(0.0, 1.0, material.emissive_map < 0 && material.emissive_r > 0.5);
         if distance(hit_point.xz, view.camera_pos.xz) < snow_params.p5.z {
             // Nearer than winter's map: what the text without it does, and nothing more.

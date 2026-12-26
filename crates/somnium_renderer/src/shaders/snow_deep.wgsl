@@ -21,9 +21,9 @@ var<private> snow_spark: f32 = 0.0;
 /// and lies on it; the weather's own thin cover sinks in it.
 var<private> snow_water: bool = false;
 
-/// Set by the caller: this pixel's lights (`cluster_offsets`: where in `light_index_list`, how many), and 1 where the surface
-/// itself glows (coals): nothing lies on that.
-var<private> snow_lights: vec2<u32> = vec2<u32>(0u);
+/// Set by the caller: where on the screen this pixel is (for its lights), and 1 where the surface itself glows (coals):
+/// nothing lies on that.
+var<private> snow_pixel: vec2<f32> = vec2<f32>(0.0);
 var<private> snow_glows: f32 = 0.0;
 /// How far a fire has melted this pixel bare, 0..1: `snow_deep` sets it.
 var<private> snow_heat: f32 = 0.0;
@@ -35,8 +35,14 @@ var<private> snow_heat: f32 = 0.0;
 // on the light when another game has a winter. Over 40 m it is a storm's own light and no fire.
 fn snow_melted(world: vec3<f32>) -> f32 {
     var heat = snow_glows;
-    for (var i = 0u; i < snow_lights.y; i++) {
-        let ll = local_lights[light_index_list[snow_lights.x + i]];
+    if cluster_params.num_local_lights == 0u {
+        return heat;
+    }
+    let tile = vec2<u32>(snow_pixel) / vec2(cluster_params.tile_size);
+    let slice = compute_depth_slice(-(view.view * vec4<f32>(world, 1.0)).z);
+    let lights = cluster_offsets[tile.x + (tile.y + slice * cluster_params.grid_height) * cluster_params.grid_width];
+    for (var i = 0u; i < lights.count; i++) {
+        let ll = local_lights[light_index_list[lights.offset + i]];
         if ll.light_type == 0u && ll.range > 9.0 && ll.range < 40.0 {
             let away = distance(ll.position_ws, world) / min((ll.range - 9.0) * 0.4, 2.6);
             if away < 1.3 {
@@ -321,21 +327,21 @@ fn snow_lane(xz: vec2<f32>, way: f32, footprint: f32) -> SnowLane {
 }
 
 /// The ground a thin cover leaves bare, as a height of 0.08 .. 0.92 that the cover's depth must pass: ragged patches, not a
-/// veil. Eight layers, each turned against the last so that no lattice shows, down to a finger's breadth; the layers a
+/// veil. Nine layers, each turned against the last so that no lattice shows, down to a crumb; the layers a
 /// pixel cannot hold widen the edge instead. `broad` is the weight of the two widest: 1 on the land, less on a made
 /// thing, so that every roof keeps some. x the height, y half the edge's width, zw d height / dx, dz.
 // (26 Dec: three layers down to 1.9 m, all along the axes, stood on a far hillside as smooth smears; six, down to 0.37 m,
 // ended on a kerb in an airbrush's edge.)
 fn snow_patch_field(world: vec3<f32>, footprint: f32, broad: f32) -> vec4<f32> {
-    var cells = array<f32, 8>(61.0, 23.0, 8.7, 3.1, 1.1, 0.37, 0.13, 0.043);
-    var parts = array<f32, 8>(0.20, 0.20, 0.19, 0.17, 0.14, 0.10, 0.06, 0.035);
-    var turns = array<vec2<f32>, 8>(vec2<f32>(0.94, 0.34), vec2<f32>(0.57, 0.82), vec2<f32>(0.05, 0.9987),
-        vec2<f32>(-0.49, 0.87), vec2<f32>(-0.88, 0.47), vec2<f32>(-0.9975, -0.07), vec2<f32>(-0.77, -0.64), vec2<f32>(-0.26, -0.966));
+    var cells = array<f32, 9>(61.0, 23.0, 8.7, 3.1, 1.1, 0.37, 0.13, 0.043, 0.014);
+    var parts = array<f32, 9>(0.20, 0.20, 0.19, 0.17, 0.14, 0.10, 0.06, 0.035, 0.022);
+    var turns = array<vec2<f32>, 9>(vec2<f32>(0.94, 0.34), vec2<f32>(0.57, 0.82), vec2<f32>(0.05, 0.9987),
+        vec2<f32>(-0.49, 0.87), vec2<f32>(-0.88, 0.47), vec2<f32>(-0.9975, -0.07), vec2<f32>(-0.77, -0.64), vec2<f32>(-0.26, -0.966), vec2<f32>(0.42, -0.907));
     let q = world.xz + world.y * vec2<f32>(0.61, -0.43);
     var r = 0.0;
     var g = vec2<f32>(0.0);
     var lost = 0.0;
-    for (var i = 0; i < 8; i++) {
+    for (var i = 0; i < 9; i++) {
         let t = turns[i];
         let part = parts[i] * select(1.0, broad, i < 2);
         let held = snow_fade(footprint, cells[i]);
@@ -343,12 +349,13 @@ fn snow_patch_field(world: vec3<f32>, footprint: f32, broad: f32) -> vec4<f32> {
             let p = vec2<f32>(dot(q, t), dot(q, vec2<f32>(-t.y, t.x))) / cells[i] + 3.7;
             let v = snow_noise_d(p);
             r += (v.x - 0.5) * part * held;
-            g += (t * v.y + vec2<f32>(-t.y, t.x) * v.z) * part * held / cells[i];
+            // (The crumbs tear the edge only: in the slope they made worms of the whole cover.)
+            g += (t * v.y + vec2<f32>(-t.y, t.x) * v.z) * select(part, 0.0, i > 7) * held / cells[i];
         }
         lost += part * part * (1.0 - held) * (1.0 - held);
     }
     let inside = select(0.0, 1.0, abs(r) * 2.6 < 0.5);
-    return vec4<f32>(0.08 + 0.84 * saturate(r * 2.6 + 0.5), 0.02 + 0.55 * sqrt(lost), g * 2.184 * inside);
+    return vec4<f32>(0.08 + 0.84 * saturate(r * 2.6 + 0.5), 0.009 + 0.55 * sqrt(lost), g * 2.184 * inside);
 }
 
 /// Where a cover `deep` 0..1 lies over that field, 0..1.
@@ -400,9 +407,20 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     if snow_water && snow_dye > 0.0 {
         return surface_in;
     }
+    if deep <= 0.0 && snow_heat <= 0.0 {
+        // The mild lands: nothing of this is asked there.
+        if far_ground && !snow_far_ground {
+            return surface_in;
+        }
+        return apply_snow(surface_in, world, geo_n);
+    }
     let dist = distance(world, view.camera_pos);
     let footprint = dist * snow_params.p2.w;
     let made = !(ground || far_ground);
+    // A wall holds none (the steepest that could, with all the noises below at their most): most of what a town shows.
+    if made && deep < 1.0 && geo_n.y < mix(0.25, -0.03, smoothstep(0.025, 0.06, footprint)) {
+        return apply_snow(surface_in, world, geo_n);
+    }
     let melts = snow_dye > 0.0 && snow_params.p7.z > 0.0;
     // How far this point leans out of its own smooth surface: the joints between stones, the sides of clods.
     // Their flanks lean and their bottoms are dark: `gap` 0..1 across one.
