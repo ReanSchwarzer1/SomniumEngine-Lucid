@@ -318,11 +318,27 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     if snow_water && snow_dye > 0.0 {
         return surface_in;
     }
-    if snow_dye > 0.0 && snow_params.p7.z > 0.0 {
-        // A thin snow that melts: roofs and walls are colder than the ground and hold it, trodden ways lose it first,
-        // slopes turned to the sun before those in shade.
+    let dist = distance(world, view.camera_pos);
+    let footprint = dist * snow_params.p2.w;
+    let made = !(ground || far_ground);
+    let melts = snow_dye > 0.0 && snow_params.p7.z > 0.0;
+    // How far this point leans out of its own smooth surface: the joints between stones, the sides of clods.
+    let joint = max(geo_n.y - surface_in.normal.y, 0.0);
+    if melts {
+        // A thin snow that melts: roofs are colder than the ground and hold it, trodden ways lose it first, slopes turned
+        // to the sun before those in shade. What lies flat and low (a kerb, a step, a rim) keeps half of what a roof does.
         let sun = snow_params.p2.xz / max(length(snow_params.p2.xz), 1e-4);
-        let eaten = select(-0.16, 0.08 + 0.32 * way, ground || far_ground) + 0.5 * dot(geo_n.xz, sun);
+        var eaten = select(0.08 + 0.32 * way, mix(-0.16, -0.02, smoothstep(0.97, 0.995, geo_n.y)), made) + 0.5 * dot(geo_n.xz, sun);
+        if dist < 70.0 && geo_n.y > 0.9 {
+            // On level ground it lasts where the noon sun does not come: at the foot of a wall, along its shady side; one
+            // ray to where that sun stands, its edge wandering. And in the joints of the stones.
+            // ponytail: Sunscar's noon (bearing 114, 35 degrees up); a scene's own when another game has a light snow.
+            let wander = vec2<f32>(snow_noise(world.xz, 0.43), snow_noise(world.zx + 7.7, 0.61)) - 0.5;
+            let noon = normalize(vec3<f32>(0.748 + wander.x * 0.3, 0.574, -0.333 + wander.y * 0.3));
+            let shade = select(0.0, 1.0, snow_trace(0x5u, world + vec3<f32>(0.0, 0.03, 0.0), noon, 0.05, 40.0).x >= 0.0);
+            eaten -= shade * mix(0.12, 0.34, select(1.0, 0.0, made)) * (1.0 - smoothstep(45.0, 70.0, dist));
+            eaten -= 0.30 * smoothstep(0.02, 0.14, joint) * saturate(way * 2.5) * snow_fade(footprint, 0.1);
+        }
         deep = saturate(deep - snow_params.p7.z * eaten * smoothstep(0.0, 0.2, deep));
     }
     if deep <= 0.0 {
@@ -331,8 +347,6 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         }
         return apply_snow(surface_in, world, geo_n);
     }
-    let dist = distance(world, view.camera_pos);
-    let footprint = dist * snow_params.p2.w;
     let fine = snow_noise(world.xz + world.y * 0.37, 0.19) - 0.5;
     let mid = snow_noise(world.xz - world.y * 0.21, 1.7) - 0.5;
     var s = surface_in;
@@ -348,7 +362,9 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         // The weather's thin cover does not bury the ground's own relief: it whitens the clods and leaves their sides bare
         // (Mount St. Helens' ash at Connell, 1980; USGS).
         if snow_dye > 0.0 {
-            amount *= 1.0 - 0.88 * smoothstep(0.06, 0.26, geo_n.y - s.normal.y + fine * 0.10) * snow_fade(footprint, 0.19);
+            // Between trodden stones it is the other way about: feet clear their tops and the joints keep it.
+            let paved = select(0.0, saturate(way * 2.5), melts);
+            amount *= 1.0 - 0.88 * (1.0 - paved) * smoothstep(0.06, 0.26, geo_n.y - s.normal.y + fine * 0.10) * snow_fade(footprint, 0.19);
         }
         // Soot is dry: where it is trodden the ground is no darker, and no slush lies in it.
         let damp = select(1.0, 0.0, snow_dye > 0.0 && snow_params.p7.z <= 0.0);
@@ -399,7 +415,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         return s;
     }
     // The border country: this snow in ragged patches, not a veil, over what lay there before.
-    let whole = snow_patches(world, footprint, deep, select(0.35, 1.0, ground || far_ground)) * (1.0 - 0.45 * snow_glass());
+    let whole = snow_patches(world, footprint, deep, select(1.0, 0.35, made)) * (1.0 - 0.45 * snow_glass());
     var old = surface_in;
     if !far_ground || snow_far_ground {
         old = apply_snow(surface_in, world, geo_n);
