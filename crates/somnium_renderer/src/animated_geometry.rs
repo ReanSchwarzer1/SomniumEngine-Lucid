@@ -25,7 +25,7 @@ use crate::{
     pass::skin::SkinPass,
     skinning::{SkinBudget, SkinError, SkinnedHandle, SkinningPalettes},
 };
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use somnium_anim::{Skeleton, Skin};
 use std::collections::BTreeMap;
 
@@ -39,6 +39,9 @@ struct Entry {
     posed: MeshAllocation,
     bounds: ([f32; 3], [f32; 3]),
     matrices: Vec<Mat4>,
+    /// The joints' places at bind, and the palette the sun's shadow map was last drawn with (none yet: empty).
+    joints: Vec<Vec3>,
+    cast: Vec<Mat4>,
     handle: Option<SkinnedHandle>,
     /// Where its last pose lives in the previous-pose buffer, and whether that copy
     /// is still to be made (new or moved: it takes this frame's pose, so no motion).
@@ -70,6 +73,17 @@ pub struct AnimatedGeometry {
     dead_vertices: u32,
     /// Where the next registration's last pose goes in the previous-pose buffer.
     prev_end: u32,
+}
+
+/// Whether some joint, or what hangs within [`REACH`] of it, went further than `slack` metres between two palettes.
+fn moved_beyond(before: &[Mat4], now: &[Mat4], joints: &[Vec3], slack: f32) -> bool {
+    /// How far from its joint the skin of a figure lies, about: what a turn on the spot carries along.
+    const REACH: f32 = 0.2;
+    before.len() != now.len()
+        || before.iter().zip(now).zip(joints).any(|((a, b), joint)| {
+            let turned = [a.x_axis - b.x_axis, a.y_axis - b.y_axis, a.z_axis - b.z_axis].map(|d| d.length()).into_iter().fold(0.0, f32::max);
+            a.transform_point3(*joint).distance(b.transform_point3(*joint)) + REACH * turned > slack
+        })
 }
 
 const VERTEX_BYTES: u64 = std::mem::size_of::<somnium_asset::Vertex>() as u64;
@@ -161,6 +175,8 @@ impl AnimatedGeometry {
                 posed,
                 bounds,
                 matrices: vec![Mat4::IDENTITY; skeleton.len()],
+                joints: skeleton.inverse_bind().iter().map(|m| m.inverse().w_axis.truncate()).collect(),
+                cast: Vec::new(),
                 handle,
                 prev_base,
                 fresh: true,
@@ -199,6 +215,18 @@ impl AnimatedGeometry {
             entry.changed = true;
         }
         true
+    }
+
+    /// Whether the sun's shadow map must be drawn anew for a pose: some figure moved by more than `slack` metres since
+    /// it last was (a new figure always has). Then every figure's present pose counts as drawn. 0: every frame, as ever.
+    pub(crate) fn moved_for_shadows(&mut self, slack: f32) -> bool {
+        let moved = slack <= 0.0 || self.entries.values().any(|e| moved_beyond(&e.cast, &e.matrices, &e.joints, slack));
+        if moved && slack > 0.0 {
+            for entry in self.entries.values_mut() {
+                entry.cast.clone_from(&entry.matrices);
+            }
+        }
+        moved
     }
 
     /// Registrations the last frame skinned; the rest kept their pose.
@@ -345,6 +373,26 @@ impl AnimatedGeometry {
             }
             entry.changed = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod slack_tests {
+    use super::*;
+
+    #[test]
+    fn a_breath_keeps_the_shadow_and_a_step_or_a_turned_head_does_not() {
+        let joints = [Vec3::ZERO, Vec3::new(0.0, 1.6, 0.0)];
+        let stands = [Mat4::IDENTITY; 2];
+        let head = |turn: f32, up: f32| {
+            let at = Mat4::from_translation(joints[1]);
+            [Mat4::IDENTITY, Mat4::from_translation(Vec3::Y * up) * at * Mat4::from_rotation_y(turn) * at.inverse()]
+        };
+        assert!(moved_beyond(&[], &stands, &joints, 0.02), "a new figure has never cast");
+        assert!(!moved_beyond(&stands, &stands, &joints, 0.02));
+        assert!(!moved_beyond(&stands, &head(0.02, 0.008), &joints, 0.02), "breathing");
+        assert!(moved_beyond(&stands, &head(0.0, 0.03), &joints, 0.02), "a crouch begins");
+        assert!(moved_beyond(&stands, &head(0.2, 0.0), &joints, 0.02), "the head turns on the spot");
     }
 }
 

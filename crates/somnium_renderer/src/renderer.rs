@@ -9002,7 +9002,12 @@ impl SomniumRenderer {
             crate::shadow::NUM_CASCADES];
         let frame_layout =
             frame_instance_layout(self.draw_queue.len(), self.shadow_only_queue.len());
-        self.shadow_pose_frame = self.shadow_pose_frame.wrapping_add(1);
+        // `SOMNIUM_SHADOW_POSE_SLACK=0.02`: a figure that only breathes does not have the sun's map drawn anew; one that
+        // moved by more than these metres since it was drawn does. Unset or 0: every frame (Sunscar, 27 Dec 2026).
+        static POSE_SLACK: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+            std::env::var("SOMNIUM_SHADOW_POSE_SLACK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
+        });
+        self.shadow_pose_frame = self.shadow_pose_frame.wrapping_add(u64::from(self.animated_geometry.moved_for_shadows(*POSE_SLACK)));
         let posed: std::collections::HashSet<u32> = self.animated_geometry.posed_offsets().collect();
         // How far a shadow runs per metre of caster height, from the sun's elevation (a low sun throws long ones).
         let flat = glam::Vec2::new(self.light_direction.x, self.light_direction.z).length();
