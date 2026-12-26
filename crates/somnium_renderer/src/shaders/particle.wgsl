@@ -3,6 +3,7 @@ enable wgpu_binding_array;
 //!if LOCAL_SHADOWS
 enable wgpu_ray_query;
 //!endif
+//!include "plume.wgsl"
 struct ParticleView {
     view_proj: mat4x4<f32>,
     camera_right: vec3<f32>, _pad0: f32,
@@ -48,6 +49,7 @@ struct GpuParticle {
 @group(2) @binding(4) var cloud_shadow_tex: texture_2d<f32>;
 @group(2) @binding(5) var<uniform> cloud_shadow_params: vec4<f32>;
 @group(2) @binding(6) var<uniform> sky_on: vec4<f32>;
+@group(2) @binding(8) var scene_depth: texture_depth_2d;
 //!if LOCAL_SHADOWS
 // `SOMNIUM_SMOKE_ROOFED=1` (lane engine, 26 Dec 2026): smoke asks the scene itself for its sun and sky. Under the traced
 // sun the cascades hold no opaque casters, and the sky's cube knows no roof: a hearth's smoke stood in a dark hall as a
@@ -60,7 +62,51 @@ fn way_open(origin: vec3<f32>, dir: vec3<f32>, reach: f32) -> f32 {
     rayQueryProceed(&rq);
     return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
 }
+// How far over a fire something stops its smoke, m.
+fn roof_over(origin: vec3<f32>) -> f32 {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, smoke_accel, RayDesc(0x1u, 0x1u, 0.02, 30.0, origin, vec3<f32>(0.0, 1.0, 0.0)));
+    rayQueryProceed(&rq);
+    let hit = rayQueryGetCommittedIntersection(&rq);
+    return select(1.0e6, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE);
+}
 //!endif
+// `SOMNIUM_SMOKE_PLUME` (light_switches.rs; lane engine, 26 Dec 2026): a smoke drawn as one body (bit 10; plume.wgsl).
+// Its record: `position` its origin, `size` half its width at birth, `colour` its albedo and optical depth, `tip_tint` its
+// fire's candela, `aspect` 1 under a possible roof, `uv_rect` wind xz, rise, life; `rotation` its seed, `flutter` its
+// clock, `texture_index` the segment.
+const PLUME: u32 = 1024u;
+const PLUME_SEGMENTS: f32 = 24.;
+fn plume_of(p: GpuParticle, ceiling: f32) -> Plume {
+    return Plume(p.position, p.size, p.uv_rect.xy, p.uv_rect.z, p.uv_rect.w, p.flutter, p.rotation, ceiling);
+}
+fn plume_vertex(p: GpuParticle, iid: u32, uv: vec2<f32>) -> Out {
+    var ceiling = 1.0e6;
+    //!if LOCAL_SHADOWS
+    if p.aspect > .5 { ceiling = roof_over(p.position); }
+    //!endif
+    let plume = plume_of(p, ceiling);
+    // Short lengths near the fire, where it bends most and is seen closest.
+    let f = (f32(p.texture_index) + 1. - uv.y) / PLUME_SEGMENTS;
+    let age = plume.life * f * (.35 + .65 * f);
+    let side = uv.x * 2. - 1.;
+    let here = plume_point(plume, age);
+    let corner = plume_corner(plume, here, side, pview.camera_pos);
+    var out: Out;
+    out.world = corner.xyz;
+    out.position = pview.view_proj * vec4(corner.xyz, 1.);
+    out.view_dir = corner.xyz - pview.camera_pos;
+    out.open = vec2(1.);
+    //!if LOCAL_SHADOWS
+    let lean = (corner.xyz - here.at) / max(here.wide * PLUME_REACH, .01);
+    out.open.y = way_open(here.at, normalize(vec3(0., 1.2, 0.) + lean), 60.);
+    if dot(sun.color, vec3(1.)) > 0. { out.open.x = way_open(here.at, normalize(sun.direction), 2000.); }
+    //!endif
+    out.colour = p.color; out.tip = p.tip_tint; out.flags = p.flags; out.texture_index = -1;
+    out.plume = vec4(side * here.wide * PLUME_REACH, here.wide, age, corner.w);
+    out.whose = vec2(f32(iid), ceiling);
+    return out;
+}
 // What a room lets in of the sky, through its windows and doors.
 const ROOM_SKY: f32 = 0.03;
 // How much of the sun reaches a point: one tap of its cascade (smoke is soft; a 3x3 filter buys nothing here).
@@ -102,6 +148,9 @@ struct Out {
     @location(9) world: vec3<f32>,
     // How open the way is to the sun and to the sky, 0 to 1.
     @location(10) open: vec2<f32>,
+    // A smoke of one body: metres across, half width, age, the eye's way through it; which one, and its ceiling.
+    @location(11) plume: vec4<f32>,
+    @location(12) @interpolate(flat) whose: vec2<f32>,
 }
 // A flame tongue's turbulence (bit 4).
 fn flame_hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -111,6 +160,7 @@ fn flame_noise(p: vec2<f32>) -> f32 {
 }
 @vertex fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> Out {
     let p = particles[iid]; let uv = UV[vid];
+    if (p.flags & PLUME) != 0u { return plume_vertex(p, iid, uv); }
     let xy = vec2((uv.x - .5) * p.size, (.5 - uv.y) * p.size * p.aspect);
     let c = cos(p.rotation); let s = sin(p.rotation);
     let offset = vec2(c*xy.x-s*xy.y,s*xy.x+c*xy.y);
@@ -152,7 +202,19 @@ struct Fragment {
     // Lit and a flame at once (bits 3 and 4): the smoke of a fire, a torn puff whose `uv_rect` holds the light its own
     // fire throws on it (somnium_core particle.rs), in cd/m2 for a white puff.
     let by_fire = (in.flags & 24u) == 24u;
-    if in.texture_index >= 0 {
+    // One body of smoke: its coverage, what it scatters of the sun, how much of the sky it shows.
+    let is_plume = (in.flags & PLUME) != 0u;
+    var body = vec3(1.);
+    if is_plume {
+        let p = particles[u32(in.whose.x)];
+        let plume = plume_of(p, in.whose.y);
+        body = plume_light(plume, plume_way(plume, in.plume.z), in.plume.x / in.plume.y, in.plume.z, in.world, in.plume.w,
+            in.colour.a, pview.camera_pos, normalize(sun.direction));
+        // Soft where it meets a wall or the ground, and where the eye stands in it (reversed Z).
+        let far = length(in.view_dir);
+        let wall = far * in.position.z / max(textureLoad(scene_depth, vec2<i32>(in.position.xy), 0), 1e-9);
+        sprite.a = body.x * saturate((wall - far) / (in.plume.y * .7)) * saturate(far / (in.plume.y + .3) - .3);
+    } else if in.texture_index >= 0 {
         // Bend the textured silhouette, with zero displacement at the wick.
         // Sampling is clamped to this atlas cell, never its neighbour.
         let height = 1. - in.local_uv.y;
@@ -195,8 +257,8 @@ struct Fragment {
     } else {
         sprite.a = 1. - smoothstep(.2,.5,distance(in.local_uv,vec2(.5)));
     }
-    let alpha = clamp(in.colour.a * sprite.a,0.,1.);
-    let tint = select(mix(vec3(1.),in.tip,smoothstep(.12,.72,1.-in.local_uv.y)), vec3(1.), by_fire);
+    let alpha = clamp(select(in.colour.a, 1., is_plume) * sprite.a,0.,1.);
+    let tint = select(mix(vec3(1.),in.tip,smoothstep(.12,.72,1.-in.local_uv.y)), vec3(1.), by_fire || is_plume);
     var rgb = max(in.colour.rgb * tint * sprite.rgb,vec3(0.)) * alpha;
     if DAY_FLAMES > 0.0 && (in.flags & 9u) == 1u && sky_on.x > 0.5 {
         let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
@@ -212,8 +274,14 @@ struct Fragment {
     if (in.flags & 8u) != 0u {
         let v = normalize(in.view_dir);
         let l = normalize(sun.direction);
-        let phase = puff_phase(dot(v, l));
-        let own_fire = select(vec3<f32>(0.0), in.uv_rect.rgb, by_fire);
+        let phase = select(puff_phase(dot(v, l)), body.y, is_plume);
+        var own_fire = select(vec3<f32>(0.0), in.uv_rect.rgb, by_fire);
+        if is_plume {
+            // Its fire below it, as a fire has a size.
+            let p = particles[u32(in.whose.x)];
+            let off = in.world - p.position;
+            own_fire = in.tip / (12.566371 * (dot(off, off) + 12. * p.size * p.size));
+        }
         if sky_on.x > 0.5 {
             // The sun where the cascades and the clouds let it through; the sky and the land all round as the fill
             // (a scattering puff sees the whole sphere; the cube scaled as the surfaces' IBL is). So spray at a low
@@ -241,7 +309,7 @@ struct Fragment {
             let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
             let down = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, -1.0, 0.0), 6.0).rgb;
             let sky_open = mix(ROOM_SKY, 1.0, in.open.y);
-            rgb *= sun.color * (phase * seen) + (0.5 * (up + down) * sun.ibl_intensity + by_night) * sky_open + own_fire;
+            rgb *= sun.color * (phase * seen) + (0.5 * (up + down) * sun.ibl_intensity + by_night) * sky_open * body.z + own_fire;
         } else {
             rgb *= sun.color * phase + sun.color * (0.08 * sun.ibl_intensity) + own_fire;
         }

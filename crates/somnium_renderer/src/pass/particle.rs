@@ -12,7 +12,8 @@ pub struct GpuParticle {
     pub rotation: f32,
     pub texture_index: i32,
     /// Bit 0 additive; bit 1 world-up billboard; bit 2 mirrored sprite UV; bit 3 lit by the sun and sky
-    /// (`colour` is then an albedo); bit 4 an untextured sprite drawn as a flame's tongue.
+    /// (`colour` is then an albedo); bit 4 an untextured sprite drawn as a flame's tongue; bit 10 one length of a
+    /// smoke drawn as one body (particle.wgsl `PLUME` gives what each field then holds).
     pub flags: u32,
     /// Tip displacement in sprite-width units; its base stays pinned.
     pub flutter: f32,
@@ -77,7 +78,7 @@ impl ParticlePass {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -229,6 +230,8 @@ impl ParticlePass {
         env_sampler: &wgpu::Sampler,
         cloud_shadow: &wgpu::TextureView,
         cloud_shadow_params: &wgpu::Buffer,
+        // The scene's depth, for smoke that fades where it meets a wall.
+        depth: &wgpu::TextureView,
     ) {
         let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(shadow_atlas) },
@@ -238,6 +241,7 @@ impl ParticlePass {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(cloud_shadow) },
                 wgpu::BindGroupEntry { binding: 5, resource: cloud_shadow_params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: self.sky_on.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(depth) },
         ];
         entries.extend(self.tlas.as_ref().map(rays));
         self.sky_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -375,6 +379,7 @@ fn sky_layout(device: &wgpu::Device, traced: bool) -> wgpu::BindGroupLayout {
             texture(4, float, wgpu::TextureViewDimension::D2),
             uniform(5),
             uniform(6),
+            texture(8, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2),
     ];
     if traced {
         entries.push(wgpu::BindGroupLayoutEntry {
@@ -435,6 +440,7 @@ fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, tlas: Opt
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&flat) },
             wgpu::BindGroupEntry { binding: 5, resource: zeros.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: zeros.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&depth) },
     ];
     entries.extend(tlas.map(rays));
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {

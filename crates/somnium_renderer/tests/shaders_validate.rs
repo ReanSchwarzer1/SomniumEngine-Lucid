@@ -725,7 +725,7 @@ fn specular_aa_runs_after_every_normal_and_roughness_writer() {
 fn the_particle_module_validates() {
     check(
         "particle.wgsl",
-        include_str!("../src/shaders/particle.wgsl"),
+        &composed("particle.wgsl"),
     );
 }
 

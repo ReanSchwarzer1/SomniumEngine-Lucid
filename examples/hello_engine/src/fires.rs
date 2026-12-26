@@ -39,6 +39,15 @@ fn smoke_size(radius: f32, speed: f32) -> (f32, f32, f32, f32) {
     // A torch's is hardly seen: at 0.12 its narrow puffs stood over it as a string of dark beads (26 Dec 2026).
     (0.17 * share, born, (radius * 8.0).clamp(0.5, 2.4).max(born * 2.2), 3.0 + 3.5 * share)
 }
+/// `SOMNIUM_SMOKE_PLUME=1` (lane engine, 26 Dec 2026): the smoke is one torn body (somnium_core `particle.rs` `plume`), and
+/// these are its measures: (optical depth, width at birth, speed at birth, life) of a fire `radius` metres wide.
+fn smoke_plume() -> bool {
+    somnium_renderer::light_switches::get().smoke_plume
+}
+fn plume_size(radius: f32) -> (f32, f32, f32, f32) {
+    let share = (radius / 0.3).clamp(0.0, 1.0);
+    (0.35 + 0.75 * share, 0.04 + radius * 0.9, 0.9 + 0.7 * share, 5.0 + 6.0 * share)
+}
 /// Puffs a second.
 const SMOKE_RATE: f32 = 7.0;
 /// How much of its fire's light a puff shows, over an even scattering: smoke throws light on, and the flame under it
@@ -239,13 +248,14 @@ impl Fires {
             }
             // A torch's narrow column is a string of beads against a bright sky, until it is drawn better: only by night.
             if smoke_by_fire()
+                && !smoke_plume()
                 && fire.radius < 0.15
                 && let Some(smoke) = fire.smoke
                 && let Some(emitter) = world.get_mut::<ParticleEmitter>(smoke)
             {
                 emitter.enabled = lit && night > 0.5;
             }
-            if fire.roofed {
+            if fire.roofed && !smoke_plume() {
                 // Under a roof the draught takes it straight up the hood and the flue; set once, at its making.
                 continue;
             }
@@ -261,15 +271,20 @@ impl Fires {
                 && let Some(emitter) = world.get_mut::<ParticleEmitter>(smoke)
             {
                 let drift = glam::Vec2::new(wind[0], wind[1]) / 3.0;
-                let drift = if drift.length() < 0.25 { drift.try_normalize().unwrap_or(glam::Vec2::X) * 0.25 } else { drift };
+                let drift = if fire.roofed {
+                    glam::Vec2::X * 0.03
+                } else if drift.length() < 0.25 { drift.try_normalize().unwrap_or(glam::Vec2::X) * 0.25 } else { drift };
                 emitter.velocity_bias = [drift.x, 0.0, drift.y];
-                if smoke_by_fire() {
+                if smoke_plume() {
+                    emitter.tip_tint = glare * SMOKE_GLARE;
+                } else if smoke_by_fire() {
                     emitter.tip_tint = glare * SMOKE_GLARE;
                     emitter.velocity_bias = (Vec3::from(emitter.velocity_bias) + smoke_sway(time + fire.seed * 60.0)).to_array();
                     (_, emitter.size_start, emitter.size_end, _) = smoke_size(fire.radius, drift.length().hypot(0.57));
                 }
             }
-            if let Some(embers) = fire.embers
+            if !fire.roofed
+                && let Some(embers) = fire.embers
                 && let Some(emitter) = world.get_mut::<ParticleEmitter>(embers)
             {
                 emitter.velocity_bias = [wind[0] * 0.25, 0.0, wind[1] * 0.25];
@@ -458,7 +473,20 @@ fn burn(
         };
         // Under a roof: soot, not lit by a sky it cannot see, thinner and narrower, rising straight into the hood and
         // gone within its flue (the Rocca hall's white smear, 4 Dec).
-        let smoke = if roofed {
+        let smoke = if smoke_plume() {
+            let (depth, born, rise, life) = plume_size(radius);
+            ParticleEmitter {
+                flame: true,
+                size_start: born,
+                size_end: born * 8.0,
+                initial_speed: rise,
+                lifetime: life,
+                velocity_bias: [0.0; 3],
+                // Wood smoke scatters most of what it meets, a little less of the blue.
+                color_over_life: ramp(&[(0.0, [0.5, 0.49, 0.47, depth * 0.5]), (1.0, [0.5, 0.49, 0.47, depth * 0.5])]),
+                ..smoke
+            }
+        } else if roofed {
             ParticleEmitter {
                 lit: false,
                 flame: false,
@@ -484,7 +512,7 @@ fn burn(
         if smoked {
             None
         } else {
-            let smoke = child(world, "fire: smoke", lick * 1.7 + 0.3, Some(smoke), None);
+            let smoke = child(world, "fire: smoke", if smoke_plume() { lick * 1.2 } else { lick * 1.7 + 0.3 }, Some(smoke), None);
             emitters.push(smoke);
             Some(smoke)
         }

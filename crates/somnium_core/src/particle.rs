@@ -1,5 +1,6 @@
 //! Shared particle simulation and designer-authored sprite appearance.
 use crate::{Transform, WorldTransform};
+use glam::Vec3Swizzles;
 
 /// A manual editor step advances particles once while the transport stays paused.
 pub(crate) fn simulation_delta(
@@ -425,6 +426,61 @@ pub fn simulate_particles(
 
 /// Advance once, then mirror opted-in instances without a second simulation.
 /// The caller selects the visible staged mirror using the current camera.
+/// `SOMNIUM_SMOKE_PLUME=1` (Sunscar, lane engine, 26 Dec 2026): a fire's smoke (`flame` and `lit`), and a chimney's (a lit
+/// column without a texture that rises and widens), drawn as one body in lengths along its way (plume.wgsl) and not as
+/// puffs, which stood as beads, combs and solid bars. `None`: this emitter is no smoke.
+fn plume(emitter: &ParticleEmitter, origin: glam::Vec3, wind: glam::Vec2, clock: f32) -> Option<somnium_renderer::pass::particle::GpuParticle> {
+    if !emitter.lit || emitter.additive || emitter.texture != somnium_asset::database::AssetId::NONE {
+        return None;
+    }
+    let bias = glam::Vec3::from(emitter.velocity_bias);
+    let chimney = !emitter.flame && emitter.lifetime >= 8.0 && bias.y > 0.2 && emitter.size_end > emitter.size_start * 4.0;
+    if !emitter.flame && !chimney {
+        return None;
+    }
+    let [r, g, b, a] = emitter.color_over_life.evaluate(0.4);
+    // The fires set their own size, speed and wind (fires.rs). The chimneys' are the scenes', made for puffs a metre
+    // wide: from a flue it is a hand's length each side, and as dense as the puffs were meant to look.
+    let (born, rise, drift, strength, life) = if chimney {
+        let along = bias.xz();
+        let blown = wind / 3.0;
+        (emitter.size_start * 0.2, emitter.initial_speed + bias.y, if blown.length() > along.length() { blown } else { along }, 1.5 + 20.0 * a, 16.0)
+    } else {
+        (emitter.size_start * 0.5, emitter.initial_speed, bias.xz(), 2.0 * a, emitter.lifetime)
+    };
+    Some(somnium_renderer::pass::particle::GpuParticle {
+        position: origin.to_array(),
+        size: born.max(0.01),
+        color: [r, g, b, strength],
+        tip_tint: if emitter.flame { emitter.tip_tint.to_array() } else { [0.0; 3] },
+        aspect: f32::from(u8::from(emitter.flame)),
+        uv_rect: [drift.x, drift.y, rise.max(0.1), life.max(1.0)],
+        // Its own seed, from its place: no two alike, and the same one every time.
+        rotation: (origin.x * 0.737 + origin.z * 0.319).rem_euclid(1.0),
+        texture_index: 0,
+        flags: PLUME_FLAG | 8,
+        flutter: clock,
+    })
+}
+/// particle.wgsl `PLUME` and `PLUME_SEGMENTS`.
+const PLUME_FLAG: u32 = 1 << 10;
+const PLUME_SEGMENTS: i32 = 24;
+
+#[cfg(test)]
+mod plume_tests {
+    use super::*;
+    #[test]
+    fn a_chimney_and_a_fire_are_one_body_and_spray_is_not() {
+        let chimney = ParticleEmitter { lit: true, lifetime: 12.0, initial_speed: 0.55, size_start: 0.9, size_end: 6.5, velocity_bias: [0.3, 0.45, 0.3], ..Default::default() };
+        let made = plume(&chimney, glam::Vec3::X, glam::Vec2::new(9.0, 0.0), 1.0).expect("a chimney smokes");
+        assert!((made.uv_rect[0] - 3.0).abs() < 1e-5 && made.uv_rect[1].abs() < 1e-5, "it goes with a strong wind");
+        assert!(plume(&ParticleEmitter { flame: true, ..chimney.clone() }, glam::Vec3::X, glam::Vec2::ZERO, 1.0).is_some());
+        // Falls' spray: lit and untextured too, but it drops.
+        assert!(plume(&ParticleEmitter { velocity_bias: [0.0; 3], ..chimney.clone() }, glam::Vec3::X, glam::Vec2::ZERO, 1.0).is_none());
+        assert!(plume(&ParticleEmitter { lit: false, ..chimney }, glam::Vec3::X, glam::Vec2::ZERO, 1.0).is_none());
+    }
+}
+
 pub(crate) fn simulate_particles_reflected(
     world: &mut somnium_ecs::World,
     dt: f32,
@@ -445,6 +501,17 @@ pub(crate) fn simulate_particles_reflected(
         .filter(|e| world.get::<ParticleEmitter>(*e).is_some())
         .collect();
 
+    let plumes = somnium_renderer::light_switches::get().smoke_plume;
+    let wind = if plumes {
+        world
+            .entities_with::<crate::weather::WeatherComponent>()
+            .next()
+            .and_then(|e| world.get::<crate::weather::WeatherComponent>(e))
+            .map_or(glam::Vec2::ZERO, |w| glam::Vec2::from(w.wind_vector()))
+    } else {
+        glam::Vec2::ZERO
+    };
+
     for entity in emitter_entities {
         // Borrow world piecemeal to satisfy the borrow checker.
         let origin = world
@@ -456,6 +523,21 @@ pub(crate) fn simulate_particles_reflected(
         let Some(emitter) = world.get_mut::<ParticleEmitter>(entity) else {
             continue;
         };
+
+        if plumes
+            && let Some(mut body) = plume(emitter, origin, wind, emitter.spawn_accum)
+        {
+            // Its clock; an hour, for the noise reads it in single precision.
+            emitter.spawn_accum = (emitter.spawn_accum + dt) % 3600.0;
+            emitter.particles.clear();
+            if emitter.enabled {
+                gpu_particles.extend((0..PLUME_SEGMENTS).map(|k| {
+                    body.texture_index = k;
+                    body
+                }));
+            }
+            continue;
+        }
 
         // ── 1. Advance existing particles ─────────────────────────────────────
         let gravity = emitter.gravity;

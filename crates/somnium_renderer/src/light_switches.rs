@@ -28,6 +28,7 @@
 //! | `SOMNIUM_WET_SHORE` | 0 | 0 to 1: a dark, shining band where ground, quay or hull meets water (`water.wgsl` `fs_shore`). |
 //! | `SOMNIUM_CLIFF_TRUE` | off | Steep ground projects its scan by the triangle drawn, so none smears (`terrain_material.wgsl`). |
 //! | `SOMNIUM_SMOKE_BY_FIRE` | 0 | 1: smoke takes the planet's or the moon's light, and its own fire's (`particle.wgsl`). |
+//! | `SOMNIUM_SMOKE_PLUME` | 0 | 1: the smoke of fires and chimneys is one torn body following the wind, not puffs (`plume.wgsl`). |
 //! | `SOMNIUM_SMOKE_ROOFED` | 0 | 1: smoke asks the traced scene for its sun and sky, so in a room it takes the room's light; a shader define (`particle.wgsl` `way_open`). |
 //! | `SOMNIUM_HIZ_WHOLE` | 0 | 1: the occlusion tests read every texel under a box, so nothing seen through a doorway is culled (`hiz_read.wgsl`). |
 //! | `SOMNIUM_GI_GROUND_ROOF` | 0 | 1: a traced bounce off a mesh under the terrain sees no sky, so a cellar does not glow with noon (`gi_under_ground`). |
@@ -101,6 +102,9 @@ pub struct LightSwitches {
     /// `SOMNIUM_SMOKE_ROOFED=1` (lane engine, 26 Dec 2026): smoke is lit by the sun and sky that reach it, by traced
     /// rays; a shader define, not a line (`pass/particle.rs`).
     pub smoke_roofed: bool,
+    /// `SOMNIUM_SMOKE_PLUME=1` (lane engine, 26 Dec 2026): a fire's and a chimney's smoke is one torn body, not puffs
+    /// (`plume.wgsl`; made in somnium_core `particle.rs`).
+    pub smoke_plume: bool,
     /// `SOMNIUM_HIZ_WHOLE=1` (lane engine, 26 Dec 2026); see hiz_read.wgsl `HIZ_WHOLE`.
     pub hiz_whole: bool,
     /// `SOMNIUM_GI_GROUND_ROOF=1` (lane engine, 26 Dec 2026); see restir_gi.wgsl `GI_GROUND_ROOF`.
@@ -121,7 +125,7 @@ impl Default for LightSwitches {
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
             impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false,
             cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0,
-            smoke_by_night: false, smoke_roofed: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false }
+            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false }
     }
 }
 
@@ -221,6 +225,7 @@ impl LightSwitches {
             day_flames: float("SOMNIUM_DAY_FLAMES", d.day_flames, |v| (0.0..=1.0).contains(&v)),
             smoke_by_night: on("SOMNIUM_SMOKE_BY_FIRE"),
             smoke_roofed: on("SOMNIUM_SMOKE_ROOFED"),
+            smoke_plume: on("SOMNIUM_SMOKE_PLUME"),
             hiz_whole: on("SOMNIUM_HIZ_WHOLE"),
             gi_ground_roof: on("SOMNIUM_GI_GROUND_ROOF"),
             night_fill: float("SOMNIUM_NIGHT_FILL", d.night_fill, |v| (0.0..=16.0).contains(&v)),
@@ -248,7 +253,7 @@ impl LightSwitches {
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -282,7 +287,8 @@ impl LightSwitches {
             self.night_fill,
             self.smoke_roofed,
             self.hiz_whole,
-            self.gi_ground_roof
+            self.gi_ground_roof,
+            self.smoke_plume
         )
     }
 
