@@ -2,8 +2,7 @@
 // `apply_snow_deep` in place of `apply_snow`. Where the snowline map puts the line far under the ground (500 m and
 // more: the winter country, data/weather/winter.snowline) snow lies as it does after weeks of it:
 //   - on everything that faces the sky and sees it: one ray up, so none under a roof, in a gallery or in a room;
-//   - never on a face that looks sideways or down, but for a rounded lip over the top edge of a sill, a step, a rail or
-//     a wall top; and never on the ledges between a wall's stones;
+//   - never on a face that looks sideways or down;
 //   - soft: broad swells, drifts and grain, and the ground's own small relief under it;
 //   - in patches on needles, leaves and bushes, more of it seen from above; and on the far ground.
 // Everywhere else `snow_deep` is 0 and the answer is `apply_snow`'s, unchanged.
@@ -133,52 +132,6 @@ fn snow_way(slots: vec3<f32>, weights: vec3<f32>) -> f32 {
     return saturate(way);
 }
 
-/// How well a face holds snow by its own size, 0..1. Along three lines through `world` it measures how far the face runs
-/// before something rises beside it or it breaks off. A shelf at the foot of something needs a hand's width and more (a
-/// dry wall's joints, a batten and a moulding stay bare); a free top holds a cap however narrow it is while it is level
-/// (a rail), and less and less as it tilts, so a steep handrail and the chamfer of a stone hold none. A roof is wide.
-fn snow_hold(world: vec3<f32>, face_n: vec3<f32>, wander: f32) -> f32 {
-    let reach = 0.3;
-    let side = normalize(cross(face_n, vec3<f32>(0.0, 0.31, 0.95)));
-    let fore = cross(side, face_n);
-    // Most of what faces up is wide: where three rays down to a ring round the point all find it going on, it holds.
-    let eye_at = world + face_n * 0.22;
-    var whole = 0;
-    for (var i = 0u; i < 3u; i = i + 1u) {
-        let turn = f32(i) * 2.0943951 + 0.4;
-        let to = (side * cos(turn) + fore * sin(turn)) * reach - face_n * 0.22;
-        let len = length(to);
-        let t = snow_trace(0x5u, eye_at, to / len, 0.0, len * 1.16).x;
-        whole += select(0, 1, t > len * 0.86);
-    }
-    if whole == 3 {
-        return 1.0;
-    }
-    let steep = 1.0 - smoothstep(0.70, 0.94, face_n.y);
-    var hold = 1.0;
-    for (var i = 0u; i < 3u; i = i + 1u) {
-        let turn = f32(i) * 1.0471976 + 0.4;
-        let line = side * cos(turn) + fore * sin(turn);
-        var span = 0.0;
-        var shelf = false;
-        for (var k = 0u; k < 2u; k = k + 1u) {
-            let out_d = select(line, -line, k == 1u);
-            let wall = snow_trace(0x5u, world + face_n * 0.045, out_d, 0.0, reach).x;
-            if wall >= 0.0 {
-                span += wall;
-                shelf = true;
-                continue;
-            }
-            // Where it breaks off: from out there back toward the point, just under the face.
-            let brink = snow_trace(0x1u, world + out_d * reach - face_n * 0.02, -out_d, 0.0, reach);
-            span += select(reach, reach - brink.x, brink.x >= 0.0 && brink.y > 0.5);
-        }
-        let need = select(mix(0.035, 0.28, steep), 0.15, shelf) * (1.0 + 0.5 * wander);
-        hold = min(hold, smoothstep(need * 0.8, need * 1.2, span));
-    }
-    return hold;
-}
-
 /// Snow on a finished opaque surface. `way` is `snow_way`. `geo_n` the smooth normal, `face_n` the triangle's own; `ground` the terrain,
 /// `far_ground` the stand-ins and backdrop past it.
 fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face_n: vec3<f32>, ground: bool,
@@ -230,44 +183,9 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         if amount > 0.0 {
             let open = snow_open(world + face_n * 0.02, 0.004, dist);
             amount *= smoothstep(0.25, 0.6, open + fine * 0.35);
-            if amount > 0.0 && dist < 90.0 {
-                amount *= max(snow_hold(world, face_n, fine), smoothstep(60.0, 90.0, dist));
-            }
             let skin = snow_skin(world.xz, footprint, 0.35);
             let lying = normalize(mix(mix(geo_n, s.normal, 0.12), vec3<f32>(0.0, 1.0, 0.0), 0.3));
             s = snow_lay(s, amount, normalize(lying - vec3<f32>(skin.x, 0.0, skin.y)), 0.0);
-        }
-        // What stands upright (or leans out, as a shingle's lower edge does) carries it only at its top.
-        let level = vec3<f32>(face_n.xz / max(length(face_n.xz), 1e-4), 0.0).xzy;
-        if amount < 0.99 && face_n.y > -0.4 && dist < 90.0 {
-            let near = 1.0 - smoothstep(55.0, 90.0, dist);
-            let crumb = (snow_noise(world.xz + world.y * vec2<f32>(0.7, 1.3), 0.045) - 0.5) * snow_fade(footprint, 0.045);
-            // The lip: a top edge within `thick` above this point carries snow, and it hangs over the edge.
-            // In a joint of a wall the stone above stops it (`snow_open`).
-            let thick = (0.055 + 0.06 * snow_noise(world.xz + world.y, 0.9) + 0.04 * fine) * near;
-            var top = vec2<f32>(-1.0, 0.0);
-            if thick > 0.012 {
-                top = snow_trace(0x1u, world - level * 0.03 + vec3<f32>(0.0, thick, 0.0), vec3<f32>(0.0, -1.0, 0.0),
-                                 0.0, thick);
-            }
-            if top.x >= 0.0 && top.y > 0.5 {
-                let rise = thick - top.x;
-                // From behind the edge: on a ledge no deeper than this (a wall's joint, a batten) nothing lies.
-                let crest = world - level * 0.07 + vec3<f32>(0.0, rise + 0.075, 0.0);
-                let down = rise / thick;   // 0 at the edge, 1 at the lip's underside
-                // Nor where the top behind the edge holds none (a joint, a moulding), nor in the gap between two stones.
-                let shut = snow_trace(0x5u, world + level * 0.004, level, 0.0, 0.12).x >= 0.0;
-                // There must be a top behind the edge (a thin rail or a splinter of stone has none there), and one that
-                // does not run downhill along the edge as steeply as a handrail does.
-                let floor_at = snow_trace(0x1u, crest, vec3<f32>(0.0, -1.0, 0.0), 0.0, 0.115);
-                let beside = snow_trace(0x1u, crest + vec3<f32>(-level.z, 0.0, level.x) * 0.06, vec3<f32>(0.0, -1.0, 0.0), 0.0, 0.14);
-                let flat_top = floor_at.x >= 0.035 && floor_at.y > 0.5 && beside.x >= 0.0 && abs(beside.x - floor_at.x) < 0.045;
-                if !shut && flat_top && snow_open(crest, 0.004, dist) > 0.5 {
-                    let held = snow_hold(crest - vec3<f32>(0.0, floor_at.x, 0.0), vec3<f32>(0.0, 1.0, 0.0), fine);
-                    let round = normalize(level * (0.35 + down) + vec3<f32>(0.0, 1.0 - 1.35 * down * down, 0.0));
-                    s = snow_lay(s, held * (1.0 - smoothstep(0.80, 0.96, down + fine * 0.2 + crumb * 0.25)), round, 0.0);
-                }
-            }
         }
     }
     if deep >= 1.0 {
