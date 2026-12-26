@@ -1429,8 +1429,7 @@ fn whole_tile_maps_are_read_inside_their_own_tile() {
     assert!(!flat.contains("default_sampler, splat_uv"), "a whole-tile map is read across its rim");
     assert_eq!(flat.matches("default_sampler, terrain_tile_uv(").count(), 6);
     let shading = include_str!("../src/shaders/shading.wgsl");
-    assert!(shading.contains("let origin = terrain_materials[u32(material.terrain_index)].terrain_origin;"));
     for d in ["dpdx", "dpdy"] {
-        assert!(shading.contains(&format!("{d}(ground_xz) + {d}(origin)")));
+        assert!(shading.contains(&format!("{d}(terrain_xz) + {d}(terrain_materials[tm_idx].terrain_origin)")));
     }
 }

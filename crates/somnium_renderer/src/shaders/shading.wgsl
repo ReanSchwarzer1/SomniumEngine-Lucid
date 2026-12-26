@@ -2998,7 +2998,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let hit_point = p0 * bary.x + p1 * bary.y + p2 * bary.z;
-    // The same point in the mesh's own space: a terrain's coordinates come from it (`ground_xz`, below).
+    // The same point in the mesh's own space: a terrain's coordinates come from it (`terrain_xz`, below).
     let local_hit = vec3<f32>(v0.pos_x, v0.pos_y, v0.pos_z) * bary.x
         + vec3<f32>(v1.pos_x, v1.pos_y, v1.pos_z) * bary.y
         + vec3<f32>(v2.pos_x, v2.pos_y, v2.pos_z) * bary.z;
@@ -3461,69 +3461,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // shared too, which is what finally gives terrain GTAO, contact shadows,
     // traced sun visibility, IBL and correct cascade blending, and what stops
     // the next lighting change having to be written twice.
-    // The ground this pixel reads: a terrain's own, or under GROUND_BLEND the ground a mesh's foot blends into. One call
-    // serves both (ground_blend.wgsl).
-    var ground_idx = material.terrain_index;
-    var ground_pos = hit_point;
-    var ground_xz = vec2<f32>(0.0);
-    var ground_n = geo_normal;
-    var ground_uv = uv;
-    var ground_ddx = vec2<f32>(0.0);
-    var ground_ddy = vec2<f32>(0.0);
     if material.terrain_index >= 0 {
         // Derivatives of world position, which the hex-tiled layer sampling
         // needs explicitly. Taken here rather than inside the material because
         // that is where the terrain UVs are derived from.
-        let origin = terrain_materials[u32(material.terrain_index)].terrain_origin;
+        let tm_idx = u32(material.terrain_index);
         // Terrain coordinates from the vertices' own tile-local positions, turned and scaled by the model but not
         // moved by it (its translation is the terrain's origin): a world position 13-17 km from the origin holds
         // only 1-2 mm in f32, a texel or two of a ground layer, and subtracting the origin afterwards can't give
         // those digits back (Sunscar, 31 Oct 2026: blocky texels at the feet on every layer).
-        ground_xz = (instance.model * vec4<f32>(local_hit, 0.0)).xz + (instance.model[3].xz - origin);
-        // Plus the step of the origin: `ground_xz` starts again at every tile, so a 2x2 quad across a border read a
+        let terrain_xz = (instance.model * vec4<f32>(local_hit, 0.0)).xz
+            + (instance.model[3].xz - terrain_materials[tm_idx].terrain_origin);
+        // Plus the step of the origin: `terrain_xz` starts again at every tile, so a 2x2 quad across a border read a
         // footprint a kilometre wide and drew the tile's mean colour, a pale line along every border. Inside a tile
         // the origin's step is exactly zero and costs no digit.
-        ground_ddx = dpdx(ground_xz) + dpdx(origin);
-        ground_ddy = dpdy(ground_xz) + dpdy(origin);
+        let world_ddx = dpdx(terrain_xz) + dpdx(terrain_materials[tm_idx].terrain_origin);
+        let world_ddy = dpdy(terrain_xz) + dpdy(terrain_materials[tm_idx].terrain_origin);
         let face_ddx_y = dpdx(hit_point.y);
         let face_ddy_y = dpdy(hit_point.y);
-        if CLIFF_TRUE && dot(face_cross, face_cross) > 1.0e-16 {
-            terrain_face = vec4<f32>(normalize(face_cross) * select(-1.0, 1.0, face_cross.y >= 0.0), 1.0);
-            terrain_face_dy = vec2<f32>(face_ddx_y, face_ddy_y);
-        }
-    }
-//!if GROUND_BLEND
-    // Meshes blending into the ground under them (ground_blend.wgsl; sunscar-photoreal, 11 Nov 2026): found here, mixed in
-    // after paint and decals, before f0, wetness and snow. Off unless the material or the scene gives a blend height;
-    // never for cut-outs, foliage, hair, far ground (flags 2, 4, 16, 32, 64) or skin. The scene's height skips whatever
-    // sways: a plant's
-    // trunk carries its wind bend (`somnium_wind_bend`), and its root flare is geometry (the lead, 11 Nov); it takes
-    // SOMNIUM_GROUND_BLEND_TREES instead, 0 unless set. A material's own height still applies. ponytail: instances carry no moving/static flag, so the scene's default suits a world
-    // of static meshes; anything that moves near the ground (first-person arms, a carried lamp) sets
-    // somnium_ground_blend -1.
-    ground_band.terrain = -1;
-    if material.terrain_index < 0 && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
-        && (material.flags & 118u) == 0u && material.subsurface <= 0.0 {
-        let scene_m = select(ground_blend.params.y, ground_blend.terrains[0].grid.y, material.wind_bend > 0.0);
-        let blend_m = select(scene_m, material.ground_blend, material.ground_blend != 0.0)
-            * length(instance.model[0].xyz) * ground_blend.params.z;
-        if blend_m > 0.0 {
-            surface = ground_blend_prepare(surface, hit_point, geo_normal, blend_m);
-            if ground_band.terrain >= 0 {
-                ground_idx = ground_band.terrain;
-                ground_pos = ground_band.pos;
-                ground_xz = ground_band.xz;
-                ground_n = ground_band.n;
-                ground_uv = ground_band.uv;
-                ground_ddx = ground_band.ddx;
-                ground_ddy = ground_band.ddy;
-            }
-        }
-    }
-//!endif
-    var terrain: TerrainSurface;
-    if ground_idx >= 0 {
-        let tm_idx = u32(ground_idx);
+        var terrain: TerrainSurface;
         // `enable_live_terrain` is checked first and is a pipeline override, so
         // when the clipmap owns every queued terrain the live branch is
         // statically dead and `evaluate_terrain_material` is dropped from the
@@ -3532,17 +3488,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // it cannot delete either body, and occupancy is the union of both.
         if !enable_live_terrain {
             terrain = evaluate_clipmap_material(
-                terrain_materials[tm_idx], tm_idx, ground_pos, ground_n, ground_uv, ground_ddx, ground_ddy);
+                terrain_materials[tm_idx], tm_idx, hit_point, geo_normal, uv, world_ddx, world_ddy);
         } else if enable_clipmap && terrain_materials[tm_idx].clipmap_enabled != 0u {
             terrain = evaluate_clipmap_material(
-                terrain_materials[tm_idx], tm_idx, ground_pos, ground_n, ground_uv, ground_ddx, ground_ddy);
+                terrain_materials[tm_idx], tm_idx, hit_point, geo_normal, uv, world_ddx, world_ddy);
         } else {
+            if CLIFF_TRUE && dot(face_cross, face_cross) > 1.0e-16 {
+                terrain_face = vec4<f32>(normalize(face_cross) * select(-1.0, 1.0, face_cross.y >= 0.0), 1.0);
+                terrain_face_dy = vec2<f32>(face_ddx_y, face_ddy_y);
+            }
             terrain = evaluate_terrain_material(
-                tm_idx, ground_pos, ground_xz, ground_n, ground_uv, ground_ddx, ground_ddy);
+                tm_idx, hit_point, terrain_xz, geo_normal, uv, world_ddx, world_ddy);
         }
-    }
-    if material.terrain_index >= 0 {
-        let tm_idx = u32(material.terrain_index);
         surface.albedo = terrain.albedo;
         surface.roughness = terrain.roughness;
         surface.metallic = 0.0;
@@ -3578,8 +3535,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 let w = smoothstep(tm_e.relief_takeover * 0.5, tm_e.relief_takeover, d);
                 // Read only where it shows: near ground has no use for it.
                 if w > 0.0 {
-                    let splat_ddx = ground_ddx * tm_e.inv_world_size;
-                    let splat_ddy = ground_ddy * tm_e.inv_world_size;
+                    let splat_ddx = world_ddx * tm_e.inv_world_size;
+                    let splat_ddy = world_ddy * tm_e.inv_world_size;
                     let relief = terrain_relief_normal(tm_e, uv, splat_ddx, splat_ddy);
                     // Blend the *shading* normal only. `resolve_surfgrad` has
                     // already resolved the layer normal maps against
@@ -3695,7 +3652,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         surface.albedo = surface.albedo * mix(vec3(1.0), vec3(0.88, 0.97, 0.78), sheltered);
 //!if GROUND_BLEND
         ground_blend_debug = vec3<f32>(sheltered,
-            log2(max(max(length(ground_ddx), length(ground_ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
+            log2(max(max(length(world_ddx), length(world_ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
 //!endif
 
         surface.occlusion = surface.occlusion * sky_vis;
@@ -3780,8 +3737,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
 //!if GROUND_BLEND
-    if ground_band.terrain >= 0 {
-        surface = ground_blend_mix(surface, terrain);
+    // Meshes blending into the ground under them (ground_blend.wgsl; sunscar-photoreal, 11 Nov 2026): after paint and
+    // decals, before f0, wetness and snow. Off unless the material or the scene gives a blend height; never for cut-outs,
+    // foliage, hair, far ground (flags 2, 4, 16, 32, 64) or skin. The scene's height skips whatever sways: a plant's
+    // trunk carries its wind bend (`somnium_wind_bend`), and its root flare is geometry (the lead, 11 Nov); a material's
+    // own height still applies. ponytail: instances carry no moving/static flag, so the scene's default suits a world
+    // of static meshes; anything that moves near the ground (first-person arms, a carried lamp) sets
+    // somnium_ground_blend -1.
+    if material.terrain_index < 0 && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
+        && (material.flags & 118u) == 0u && material.subsurface <= 0.0 {
+        let scene_m = select(ground_blend.params.y, 0.0, material.wind_bend > 0.0);
+        let blend_m = select(scene_m, material.ground_blend, material.ground_blend != 0.0)
+            * length(instance.model[0].xyz) * ground_blend.params.z;
+        if blend_m > 0.0 {
+            surface = apply_ground_blend(surface, hit_point, geo_normal, blend_m);
+        }
     }
 //!endif
     surface.f0       = mix(vec3<f32>(0.04), surface.albedo, surface.metallic);
