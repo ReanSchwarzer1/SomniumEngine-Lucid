@@ -153,7 +153,11 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // Rain that stands still in the air is beads, no streaks: many of a millimetre and a few of a centimetre, and what
     // is too small to see far off stays unseen (drawn for its neighbours too, it was a field of white dots: snow).
     let still = select(0.0, 1.0 - smoothstep(0.3, 2.0, length(pp.velocity)), pp.kind < 0.5);
-    let diameter = pp.size * mix(mix(0.5, 2.2, big), mix(0.45, 2.4, k.x * k.x * k.x), still);
+    // Rain that climbs hangs together: one in nine is a thread drawn up out of the water, as thick as a straw at most, a
+    // man's height long or three (a still of single drops could be any rain).
+    let climbs = select(0.0, smoothstep(0.5, 2.0, pp.velocity.y), pp.kind < 0.5);
+    let thread = climbs > 0.0 && k.y < 0.11;
+    let diameter = select(pp.size * mix(mix(0.5, 2.2, big), mix(0.45, 2.4, k.x * k.x * k.x), still), mix(0.0022, 0.0065, big), thread);
     fold = mix(fold, min(fold, 2.0), still);
     let fall = pp.velocity * mix(0.75, 1.3, big);
     // Its wander: a velocity for its streak, and that velocity's own integral for where it is, which stays within a
@@ -211,7 +215,10 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         // Grains are seen as short dashes along the wind, not threads.
         shutter = pp.exposure * 0.35;
     }
-    let travel = (velocity - pp.camera_velocity) * shutter;
+    var travel = (velocity - pp.camera_velocity) * shutter;
+    if thread {
+        travel = normalize(fall + vec3<f32>(0.0, 2.0, 0.0)) * mix(0.7, 4.0, k.z * k.z) * select(1.0, 1.8, layer > 0u);
+    }
     let tail = head - travel;
     let here = mix(head, tail, end);
     let distance = max(length(here), 0.05);
@@ -235,6 +242,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // that point, thinned again where it is drawn wider than it is.
     var cover = min(clamp(diameter / (length_m + diameter), 0.0, 1.0) * (diameter / width) * fold, 1.0) * fade;
     cover = mix(cover, min(diameter * diameter / (width * width) * fold, 1.0) * fade, still);
+    if thread {
+        cover = min(diameter / width * min(fold, 3.0), 1.0) * fade * climbs;
+    }
 
     // Its light. The sky and land all round it (a drop is a lens; a flake is lit by them), the sun where the clouds
     // let it through, and lightning.
@@ -385,6 +395,10 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     out.still = vec2<f32>(select(select(still, 2.0, scrap), -glass, glass > 0.0), pixels);
     out.toward = toward;
     out.aside = select(select(aside, k * 6.2832, scrap), thrown, glass > 0.0);
+    if thread {
+        out.still.x = 3.0;
+        out.aside = vec3<f32>(length_m, diameter, k.x * 5.0 + k.z);
+    }
     out.sprite = vec2<f32>(pp.extra.z + min(floor(pick.x * pp.extra.w), max(pp.extra.w - 1.0, 0.0)), select(1.0, -1.0, pick.y < 0.5));
     return out;
 }
@@ -495,6 +509,42 @@ fn fs_main(in: VOut) -> FOut {
         if inside <= 0.0 {
             discard;
         }
+        return out;
+    }
+    if in.still.x > 2.5 {
+        // A thread of water: thick at its foot, waisted, and from about its middle up a string of beads, as any thin jet
+        // breaks (Plateau). Clear in its middle; the sky stands bright along one side of it and thin along the other.
+        let foot = in.along * 0.5 + 0.5;
+        let metres = foot * in.aside.x;
+        let seed = fract(in.aside.z);
+        let breaks = 0.25 + 0.5 * seed;
+        let step_m = in.aside.y * 6.5;
+        // (No two gaps alike: evenly set they were a dotted line. One in five is missing, and a few hang aside.)
+        let at = metres / step_m + in.aside.z * 40.0;
+        let own = hash3(u32(floor(at)) + 7919u * u32(in.aside.z * 40.0));
+        let fat = select(mix(0.35, 1.15, own.x), 0.0, own.y < 0.2);
+        let from_bead = (fract(at) - mix(0.3, 0.7, own.z)) * step_m / max(1.15 * in.aside.y * fat, 1e-5);
+        let whole = mix(0.42, 0.8, foot) * (0.84 + 0.16 * sin(metres / step_m * 6.2832 + in.aside.z)) + 0.2 * smoothstep(0.9, 1.0, foot);
+        let bead = sqrt(max(1.0 - from_bead * from_bead, 0.0)) * min(fat, 1.0);
+        let half_wide = mix(bead, whole, smoothstep(breaks - 0.12, breaks + 0.12, foot)) * smoothstep(0.0, 0.02, foot);
+        let across = in.across + (own.y - 0.5) * 0.7 * (1.0 - smoothstep(breaks - 0.12, breaks + 0.12, foot)) * (1.0 - min(fat, 1.0));
+        let x = across / max(half_wide, 1e-3);
+        let soft = clamp(2.0 / max(in.still.y, 1.0), 0.05, 1.0);
+        let there = in.cover * smoothstep(0.0, soft, half_wide - abs(across) + 0.5 * soft * half_wide);
+        if there <= 0.002 {
+            discard;
+        }
+        let edge = smoothstep(0.25, 0.95, abs(x));
+        let sideways = normalize(cross(vec3<f32>(0.0, -1.0, 0.0), in.toward) + vec3<f32>(1e-5, 0.0, 0.0));
+        let n = sideways * clamp(x, -1.0, 1.0) - in.toward * sqrt(max(1.0 - x * x, 0.0));
+        let toward_sun = normalize(normalize(pp.sun_direction) - in.toward);
+        // (Its skin ripples, so the sun's image is drawn out along it and breaks up.)
+        let near = max(dot(normalize(n.xz + vec2<f32>(1e-5, 0.0)), normalize(toward_sun.xz + vec2<f32>(1e-5, 0.0))), 0.0);
+        let sparks = pow(near, 60.0) * (0.35 + 0.65 * sin(metres * 71.0 + in.aside.z * 9.0) * sin(metres * 23.0));
+        let light = in.radiance * mix(0.55, 1.35, smoothstep(-0.6, 0.9, x)) + pp.sun_light * sun_through() * max(sparks, 0.0) * 0.6;
+        let hides = there * max(mix(0.22, 0.9, edge), min(1.6 / max(in.still.y, 1.0), 0.9));
+        out.colour = vec4<f32>(light * hides, hides);
+        out.reactive = vec4<f32>(clamp(hides * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
         return out;
     }
     if in.still.x > 1.5 {
