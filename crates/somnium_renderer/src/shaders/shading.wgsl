@@ -2719,6 +2719,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // A ring of crystals round the sun (sky_sun.wgsl), the sky and it together held under fp16's end.
         detail = min(detail + crystal_ring(ray_dir, sun_dir, light.sun_above.rgb * view_extinction_rgb(sun_dir.y), snow_params.p5.w),
             max(vec3<f32>(60000.0) - sky, detail));
+        // A red night's curtains (sky_sun.wgsl), cd/m2: past 2 the same number is theirs. Nothing by day.
+        detail += night_hem(ray_dir, sun_dir, view.time, (snow_params.p5.w - 2.0) * 0.22);
 //!endif
         // The debris ring orbits far nearer than the planet, so it lies in front of it; the stars and the sun behind.
         var ring = vec3<f32>(0.0);

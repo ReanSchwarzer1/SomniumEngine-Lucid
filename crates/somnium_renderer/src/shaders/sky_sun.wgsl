@@ -38,7 +38,7 @@ fn sun_hg(cos_theta: f32, g: f32) -> f32 {
 /// a ring, sharp and red inside, fading outward. Ice plates float level, so ice brightens it into two false suns at the
 /// sun's own height, further out the higher it stands. `amount`: above 0 ice, below 0 glass.
 fn crystal_ring(ray: vec3<f32>, sun: vec3<f32>, beside: vec3<f32>, amount: f32) -> vec3<f32> {
-    if amount == 0.0 || sun.y < -0.02 || ray.y < -0.02 {
+    if amount == 0.0 || amount > 1.5 || sun.y < -0.02 || ray.y < -0.02 {
         return vec3<f32>(0.0);
     }
     let ice = amount > 0.0;
@@ -64,6 +64,69 @@ fn crystal_ring(ray: vec3<f32>, sun: vec3<f32>, beside: vec3<f32>, amount: f32) 
         light += 0.22 * exp(-rise * rise / 0.12) * smoothstep(1.0, 8.0, turn);
     }
     return beside * light * abs(amount) * 0.06 * smoothstep(-0.02, 0.05, ray.y);
+}
+
+fn hem_noise(at: vec2<f32>) -> f32 {
+    let cell = floor(at);
+    let f = at - cell;
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(sun_hash2(cell), sun_hash2(cell + vec2<f32>(1.0, 0.0)), u.x),
+        mix(sun_hash2(cell + vec2<f32>(0.0, 1.0)), sun_hash2(cell + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}
+
+/// Where curtain `k` hangs `along` km to one side: km out.
+fn hem_fold(along: f32, k: f32, seconds: f32) -> f32 {
+    let wide = hem_noise(vec2<f32>(along / 330.0 + seconds * 0.013, k * 7.3 + seconds * 0.017));
+    let near = hem_noise(vec2<f32>(along / 115.0 - seconds * 0.035, k * 3.1 + 40.0 + seconds * 0.03));
+    let fine = hem_noise(vec2<f32>(along / 40.0 + seconds * 0.06, k * 5.7 + 90.0));
+    return 430.0 + 250.0 * k + 340.0 * (wide - 0.5) + 120.0 * (near - 0.5) + 16.0 * (fine - 0.5);
+}
+
+/// The red night (sky, 26 Dec 2026): the broken conduits' charge lights the air a hundred kilometres up, in curtains
+/// that hang low on the side away from the sun, where ibl_gen.wgsl lays the same light softly for the land. Each is a
+/// thin upright sheet, so the ray meets it at points, not in a volume: every crossing is found along a short way and
+/// lit by its height there: violet at the foot, oxygen's green over it, its red high above, brightest where the sheet
+/// is seen along itself.
+fn night_hem(ray: vec3<f32>, sun: vec3<f32>, seconds: f32, amount: f32) -> vec3<f32> {
+    let sunward = normalize(sun.xz + vec2<f32>(1e-4, 0.0));
+    let out = -dot(ray.xz, sunward);
+    let side = smoothstep(0.12, 0.6, out / max(length(ray.xz), 1e-3));
+    if amount <= 0.0 || ray.y < 0.0 || ray.y > 0.66 || side <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let across = dot(ray.xz, vec2<f32>(-sunward.y, sunward.x));
+    var light = vec3<f32>(0.0);
+    for (var k = 0.0; k < 4.0; k += 1.0) {
+        // The sheet wanders within 240 km of its own distance: along that much of the ray.
+        let first = (190.0 + 250.0 * k) / out;
+        let pace = 40.0 / out;
+        var last = first * out - hem_fold(first * across, k, seconds);
+        for (var i = 1.0; i <= 12.0; i += 1.0) {
+            let far = first + pace * i;
+            let gap = far * out - hem_fold(far * across, k, seconds);
+            if gap * last < 0.0 {
+                let d = far - pace * gap / (gap - last);
+                let up = d * ray.y + d * d / 12742.0;
+                let along = d * across;
+                // How squarely the ray goes through it.
+                let square = clamp(abs(gap - last) / pace, 0.24, 1.0);
+                let rays = hem_noise(vec2<f32>(along / (7.0 + 4.0 * k) + seconds * 0.25, k * 9.0)) * 0.6 + hem_noise(vec2<f32>(along / (19.0 + 6.0 * k) - seconds * 0.17, k * 9.0 + 3.0)) * 0.7;
+                let lively = 0.25 + 1.5 * smoothstep(0.35, 0.8, hem_noise(vec2<f32>(along / 160.0 + seconds * 0.06, k * 4.0 + seconds * 0.05)));
+                let tall = 0.6 + 0.9 * rays;
+                let foot = smoothstep(94.0, 104.0, up);
+                let green = foot * exp(-max(up - 104.0, 0.0) / (17.0 * tall));
+                let red = smoothstep(108.0, 165.0, up) * exp(-max(up - 165.0, 0.0) / (44.0 * tall));
+                let violet = smoothstep(88.0, 97.0, up) * (1.0 - smoothstep(97.0, 108.0, up)) * lively;
+                light += (vec3<f32>(0.13, 1.0, 0.36) * green * 0.9 + vec3<f32>(1.0, 0.055, 0.085) * red * 0.95 + vec3<f32>(0.55, 0.22, 1.0) * violet * 0.35)
+                    * (rays * rays * 1.5 + 0.12) * lively / square;
+            }
+            last = gap;
+        }
+    }
+    // A red veil stands over them, and the thick air low down takes the green first.
+    let veil = vec3<f32>(1.0, 0.06, 0.09) * 0.16 * exp(-pow((ray.y - 0.27) / 0.14, 2.0));
+    let air = exp(-vec3<f32>(0.03, 0.055, 0.10) / (ray.y + 0.03));
+    return (light + veil) * side * air * amount * (1.0 - smoothstep(0.30, 0.66, ray.y));
 }
 
 /// One lane of the wreck: (cover 0..1, dust 0..1) at `p` (degrees from the sun). `angle` its direction, `offset` its
