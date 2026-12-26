@@ -63,6 +63,14 @@ fn crystal_ring(ray: vec3<f32>, sun: vec3<f32>, beside: vec3<f32>, amount: f32) 
         // And the plates' faces mirror it all round the sky at its height, faintly.
         light += 0.22 * exp(-rise * rise / 0.12) * smoothstep(1.0, 8.0, turn);
     }
+    if !ice {
+        // Splinters that fall lying flat throw the sun up and down, not aside: a faint band of light stands through it.
+        let flat_ray = normalize(ray.xz + vec2<f32>(1e-5, 0.0));
+        let flat_sun = normalize(sun.xz + vec2<f32>(1e-5, 0.0));
+        let turn = degrees(acos(clamp(dot(flat_ray, flat_sun), -1.0, 1.0))) * sqrt(max(1.0 - sun.y * sun.y, 0.01));
+        let rise = degrees(asin(clamp(ray.y, -1.0, 1.0)) - asin(clamp(sun.y, -1.0, 1.0)));
+        light += 0.9 * exp(-turn * turn / 7.0) * exp(-abs(rise) / 14.0) * (1.0 - smoothstep(0.75, 0.95, sun.y));
+    }
     return beside * light * abs(amount) * 0.06 * smoothstep(-0.02, 0.05, ray.y);
 }
 

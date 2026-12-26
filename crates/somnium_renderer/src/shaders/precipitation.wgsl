@@ -117,6 +117,11 @@ struct VOut {
     @location(5) @interpolate(flat) flake: f32,
     /// Its sprite layer, and 1 or -1: a flake's shape is mirrored on half the flakes.
     @location(6) @interpolate(flat) sprite: vec2<f32>,
+    /// A drop held in the air, or a splinter of glass: 0..1 how far it is one (below 0: glass), and pixels across it.
+    @location(7) @interpolate(flat) still: vec2<f32>,
+    /// The way to it from the eye, and across it to the right (a splinter: the light it throws back this moment).
+    @location(8) @interpolate(flat) toward: vec3<f32>,
+    @location(9) @interpolate(flat) aside: vec3<f32>,
 }
 
 @vertex
@@ -143,7 +148,12 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     }
     // Most drops are small and a few are large (Marshall and Palmer); a larger drop falls faster.
     let big = k.x * k.x;
-    let diameter = pp.size * mix(0.5, 2.2, big);
+    let glass = select(0.0, pp.fallen.w, pp.kind > 0.5 && pp.kind < 1.5);
+    // Rain that stands still in the air is beads, no streaks: many of a millimetre and a few of a centimetre, and what
+    // is too small to see far off stays unseen (drawn for its neighbours too, it was a field of white dots: snow).
+    let still = select(0.0, 1.0 - smoothstep(0.3, 2.0, length(pp.velocity)), pp.kind < 0.5);
+    let diameter = pp.size * mix(mix(0.5, 2.2, big), mix(0.3, 4.5, pow(k.x, 5.0)), still);
+    fold = mix(fold, min(fold, 2.0), still);
     let fall = pp.velocity * mix(0.75, 1.3, big);
     // Its wander: a velocity for its streak, and that velocity's own integral for where it is, which stays within a
     // metre of its fall. (The two were once one sum multiplied by the clock: snow drifted faster every second.)
@@ -217,22 +227,19 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     } else {
         aside = vec3<f32>(1.0, 0.0, 0.0);
     }
-    // Capped by half its width at each end, so a slow flake is a dot, not a hairline.
-    let at = here + aside * (side * width * 0.5) + along * ((0.5 - end) * width);
+    // Capped by half its width at each end, so a slow flake is a dot, not a hairline. A held drop hangs a little long.
+    var at = here + aside * (side * width * 0.5) + along * ((0.5 - end) * width * (1.0 + 0.35 * k.y * still));
 
     // How much of the picture behind a point on the streak the drop covers: the share of the exposure it is over
     // that point, thinned again where it is drawn wider than it is.
-    let cover = min(clamp(diameter / (length_m + diameter), 0.0, 1.0) * (diameter / width) * fold, 1.0) * fade;
+    var cover = min(clamp(diameter / (length_m + diameter), 0.0, 1.0) * (diameter / width) * fold, 1.0) * fade;
+    cover = mix(cover, min(diameter * diameter / (width * width) * fold, 1.0) * fade, still);
 
     // Its light. The sky and land all round it (a drop is a lens; a flake is lit by them), the sun where the clouds
     // let it through, and lightning.
     let sky = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
     let land = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, -1.0, 0.0), 6.0).rgb;
-    var sun = pp.sun_light;
-    if cloud_shadow_params.w > 0.0 {
-        let uv = (pp.camera_pos.xz - cloud_shadow_params.xy) / max(cloud_shadow_params.z, 1.0) * 0.5 + 0.5;
-        sun *= textureSampleLevel(cloud_shadow_tex, env_sampler, uv, 0.0).r;
-    }
+    let sun = pp.sun_light * sun_through();
     let toward = here / distance;
     var radiance = vec3<f32>(0.0);
     if pp.kind < 0.5 {
@@ -265,30 +272,49 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         }
     }
 
-    let glass = select(0.0, pp.fallen.w, pp.kind > 0.5 && pp.kind < 1.5);
+    var thrown = vec3<f32>(0.0);
+    var pixels = width / (pp.pixel_angle * distance);
     if glass > 0.0 {
-        // A thin pane that turns as it sinks: what stands behind it, a tenth of what it mirrors, and for the moment it
-        // faces halfway between the eye and a light, that light itself (a lobe of some six degrees: broken glass is
-        // not optically flat). Its edges split the spark a little.
-        let spin = pp.time * mix(1.2, 4.0, k.x) + k.y * 6.2832;
-        let axis = normalize(k * 2.0 - 1.0 + vec3<f32>(0.001, 0.0, 0.0));
-        let first = normalize(cross(axis, vec3<f32>(0.31, 0.91, 0.27)));
-        let facing = first * cos(spin) + cross(axis, first) * sin(spin);
+        // A splinter, long and flat, that falls lying (a flat thing sinks broadside on) and rolls slowly about its length:
+        // what stands behind it, and what it mirrors, all but a tenth of it seen only at a grazing look. For the moment
+        // it faces halfway between the eye and a light it throws that light itself (a lobe of some seven degrees: broken
+        // glass is not optically flat), split a little by its edges. Half of them only rock about lying flat, so more of
+        // them flash under and over the sun than beside it.
+        let long_m = pp.size * mix(0.9, 9.0, pow(k.x, 4.0));
+        let turn = k.y * 6.2832 + pp.time * 0.5 * (k.z - 0.5);
+        let dip = 0.9 * (h.x - 0.5) + 0.2 * sin(pp.time * 0.7 + k.z * 40.0);
+        let spine = vec3<f32>(cos(turn) * cos(dip), sin(dip), sin(turn) * cos(dip));
+        let first = normalize(cross(spine, vec3<f32>(0.0, 1.0, 0.0)));
+        let spin = pp.time * mix(0.5, 1.6, k.x) * select(1.0, -1.0, h.y < 0.5) + k.z * 6.2832;
+        let roll = select(spin, 1.5708 + 0.6 * sin(spin), fract(h.y * 7.0) < 0.5);
+        let facing = first * cos(roll) + cross(spine, first) * sin(roll);
         let mirrored = textureSampleLevel(env_cube, env_sampler, reflect(toward, facing), 2.0).rgb;
         let fresnel = 0.08 + 0.92 * pow(1.0 - abs(dot(toward, facing)), 5.0);
-        var spark = sun * pow(abs(dot(facing, normalize(normalize(pp.sun_direction) - toward))), 200.0);
+        // (p + 2) / 8 pi for p = 200.
+        thrown = 8.0 * sun * pow(abs(dot(facing, normalize(normalize(pp.sun_direction) - toward))), 200.0);
         for (var i = 0; i < 4; i = i + 1) {
             if pp.flash_pos[i].w > 0.5 {
                 let to_light = pp.flash_pos[i].xyz - (here + pp.camera_pos);
-                spark += pp.flash_color[i].rgb / (dot(to_light, to_light) + 1.0)
+                thrown += 8.0 * pp.flash_color[i].rgb / (dot(to_light, to_light) + 1.0)
                     * pow(abs(dot(facing, normalize(normalize(to_light) - toward))), 200.0);
             }
         }
-        // (p + 2) / 8 pi for p = 200, by the glass's tenth.
         let split = mix(vec3<f32>(1.0), 1.5 * vec3<f32>(k.z, 1.0 - abs(2.0 * k.z - 1.0), 1.0 - k.z) + 0.25, 0.35);
-        radiance = mix(radiance, 0.6 * (0.5 * sky + 0.5 * land) + mirrored * fresnel
-            + min(spark * split * 1.8, vec3<f32>(50000.0)), glass);
+        radiance = mix(radiance, mirrored, glass);
         glint = mix(glint, 1.0, glass);
+        // The quad lies along the splinter and as wide as the eye sees it, never under a pixel and a quarter.
+        aside = normalize(cross(spine, toward) + vec3<f32>(1e-4, 0.0, 0.0));
+        let wide_m = long_m * mix(0.14, 0.4, h.z);
+        let seen_m = wide_m * abs(dot(cross(facing, spine), aside));
+        let pixel_m = pp.pixel_angle * distance;
+        let drawn = max(vec2<f32>(seen_m, long_m), vec2<f32>(1.25, 1.6) * pixel_m);
+        at = here + aside * (side * drawn.x * 0.5) + spine * ((0.5 - end) * drawn.y);
+        pixels = drawn.x / pixel_m;
+        // What it is over what is drawn. A flash is four times what that lobe gives (the flattest of a splinter's face is
+        // far brighter than its mean), and no brighter than bloom bears.
+        let share = min((seen_m + 0.1 * wide_m) * long_m / (drawn.x * drawn.y) * min(fold, 3.0), 1.0) * fade;
+        thrown = min(thrown * fresnel * split * share * 4.0, vec3<f32>(120000.0));
+        cover = mix(cover, share * mix(0.10, 1.0, fresnel), glass);
     }
 
     var out: VOut;
@@ -325,12 +351,14 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     }
     out.across = side;
     out.radiance = lit;
-    // Glass lets most of what is behind it through.
-    out.cover = cover * mix(1.0, 0.45, glass);
+    out.cover = cover;
     out.along = end * 2.0 - 1.0;
     out.middle = length_m / (length_m + width);
     out.flake = select(0.0, 1.0, (pp.kind > 0.5 && pp.kind < 1.5) || pp.kind > 2.5);
     let pick = hash3(drop * 7u + 3u);
+    out.still = vec2<f32>(select(still, -glass, glass > 0.0), pixels);
+    out.toward = toward;
+    out.aside = select(aside, thrown, glass > 0.0);
     out.sprite = vec2<f32>(pp.extra.z + min(floor(pick.x * pp.extra.w), max(pp.extra.w - 1.0, 0.0)), select(1.0, -1.0, pick.y < 0.5));
     return out;
 }
@@ -339,6 +367,61 @@ struct FOut {
     @location(0) colour: vec4<f32>,
     /// FSR's reactive mask, as the sprites write it.
     @location(1) reactive: vec4<f32>,
+}
+
+/// What a drop of water standing in the air shows at `p` of its round face (right, up; 1 at the rim), `pixels` wide: it
+/// is a lens. A ray through its middle goes straight on; one `r` out is bent across it by twice the difference of its
+/// angles in and out, up to 82 degrees: so the land stands above and the sky below, the whole of both within the rim.
+/// Beside that what its face mirrors, the rim most of all, and each light twice over: small and hot where the drop
+/// gathers it, on the far side from it. (Snell's and Schlick's laws for a ball of 1.333; a light's whole share by
+/// Henyey and Greenstein's 0.75, which a ball of water comes near.) rgb what it sends, a how much it hides.
+fn held_drop(p: vec2<f32>, toward: vec3<f32>, aside: vec3<f32>, pixels: f32) -> vec4<f32> {
+    let r = min(length(p), 0.999);
+    let up = cross(toward, aside);
+    let out_way = (aside * p.x + up * p.y) / max(r, 1e-4);
+    let bend = 2.0 * (asin(r) - asin(r / 1.333));
+    let level = sqrt(1.0 - r * r);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - level, 5.0);
+    let through = textureSampleLevel(env_cube, env_sampler, toward * cos(bend) - out_way * sin(bend), 2.0).rgb;
+    let mirrored = textureSampleLevel(env_cube, env_sampler, reflect(toward, out_way * r - toward * level), 2.0).rgb;
+    var light = through * (1.0 - fresnel) * (1.0 - fresnel) + mirrored * fresnel;
+    // The spot a light makes, no smaller than a pixel or so.
+    let spot = clamp(1.6 / max(pixels, 1.0), 0.17, 1.0);
+    for (var i = -1; i < 4; i = i + 1) {
+        var way = pp.sun_direction;
+        var lux = vec3<f32>(0.0);
+        if i < 0 {
+            lux = pp.sun_light * sun_through();
+        } else if pp.flash_pos[i].w > 0.5 {
+            // (The drop is a few metres off at most where it is more than a dot, and a lamp's distance is met in its lux.)
+            way = pp.flash_pos[i].xyz - pp.camera_pos - toward * 2.5;
+            lux = pp.flash_color[i].rgb / (dot(way, way) + 0.5);
+        }
+        if max(lux.r, max(lux.g, lux.b)) <= 0.0 {
+            continue;
+        }
+        way = normalize(way);
+        let cos_away = clamp(dot(way, toward), -1.0, 1.0);
+        // Where its image stands: through the drop while the drop can bend it so far, else in its face like a mirror.
+        let bent = 1.0 - pow(max(1.0 - acos(cos_away) / 1.44, 0.0), 3.2);
+        let faced = normalize(way - toward);
+        let sideways = vec2<f32>(dot(way, aside), dot(way, up));
+        let across = sideways / max(length(sideways), 1e-4);
+        let at = select(across * length(faced - toward * dot(faced, toward)), -across * bent, cos_away > 0.13);
+        let off = p - at * (1.0 - 0.5 * spot);
+        light += lux * hg(cos_away, 0.75) * exp(-dot(off, off) / (spot * spot)) / (spot * spot);
+    }
+    // Its middle shows what stands behind it all but unbent: let the picture itself through there.
+    return vec4<f32>(light, mix(0.15, 1.0, smoothstep(0.2, 0.85, r)));
+}
+
+/// The share of the sun the clouds let through where the eye is.
+fn sun_through() -> f32 {
+    if cloud_shadow_params.w <= 0.0 {
+        return 1.0;
+    }
+    let uv = (pp.camera_pos.xz - cloud_shadow_params.xy) / max(cloud_shadow_params.z, 1.0) * 0.5 + 0.5;
+    return textureSampleLevel(cloud_shadow_tex, env_sampler, uv, 0.0).r;
 }
 
 @fragment
@@ -355,18 +438,40 @@ fn fs_main(in: VOut) -> FOut {
     // beads and thinning, a flake's lobes). Sampled before any branch on the drop, as derivatives need.
     let uv = vec2<f32>(in.across * in.sprite.y * 0.5 + 0.5, 0.5 - in.along * 0.5);
     let shape = textureSample(sprites, sprite_sampler, uv, i32(in.sprite.x)).a;
-    // A drop that hangs in the air is no streak but a bead, a lens: the sky stands upside down in it, bright at its foot,
-    // the land dark at its top, and its rim is dark.
-    let bead = select(0.0, 1.0 - smoothstep(0.1, 0.5, in.middle), pp.kind < 0.5);
-    body = mix(select(body, shape, pp.extra.y > 0.5), smoothstep(0.0, 0.35, 1.0 - r2), bead);
-    let lens = mix(1.0, (0.2 + 1.9 * smoothstep(-0.35, 0.75, in.along)) * (0.35 + 0.65 * smoothstep(0.0, 0.5, 1.0 - r2)), bead);
+    body = select(body, shape, pp.extra.y > 0.5);
+    var out: FOut;
+    if in.still.x < 0.0 {
+        // A splinter: a long four-cornered shard, clear in its face and pale along its broken edge.
+        let peak = 0.2 + 0.6 * fract(in.toward.x * 91.7);
+        let t = in.along * 0.5 + 0.5;
+        let half_wide = max(select((1.0 - t) / (1.0 - peak), t / peak, t < peak), 0.0);
+        let soft = clamp(2.0 / max(in.still.y, 1.0), 0.05, 1.0);
+        let inside = smoothstep(0.0, soft, half_wide - abs(in.across) + 0.5 * soft);
+        let edge = inside * (1.0 - smoothstep(0.0, max(0.16, soft), half_wide - abs(in.across)));
+        let hides = min(in.cover * inside + 0.30 * edge * min(in.cover * 4.0, 1.0), 1.0);
+        // `aside` carries the flash: light it throws, over whatever shows through it.
+        out.colour = vec4<f32>(in.radiance * hides + in.aside * inside, hides);
+        out.reactive = vec4<f32>(clamp(hides * 4.0 + dot(in.aside, vec3<f32>(0.001)), 0.0, 1.0), 0.0, 0.0, 1.0);
+        if inside <= 0.0 {
+            discard;
+        }
+        return out;
+    }
+    var radiance = in.radiance;
     // The shape after the clamp: a far drop that stands for many covers fully, and its edge must still fall away.
-    let cover = min(in.cover * 1.5, 1.0) * body;
+    var cover = min(in.cover * 1.5, 1.0) * body;
+    if in.still.x > 0.0 {
+        // Narrower at its head, as a drop about to fall is.
+        let p = vec2<f32>(in.across * (1.0 + 0.16 * max(-in.along, 0.0)), -in.along);
+        let lens = held_drop(p, in.toward, in.aside, in.still.y);
+        let rim = 1.0 - smoothstep(max(1.0 - 2.5 / max(in.still.y, 1.0), 0.0), 1.0, length(p));
+        radiance = mix(radiance, lens.rgb * pp.tint, in.still.x);
+        cover = mix(cover, in.cover * lens.a * rim, in.still.x);
+    }
     if cover <= 0.0 {
         discard;
     }
-    var out: FOut;
-    out.colour = vec4<f32>(in.radiance * lens * cover, cover);
+    out.colour = vec4<f32>(radiance * cover, cover);
     out.reactive = vec4<f32>(clamp(cover * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
     return out;
 }
