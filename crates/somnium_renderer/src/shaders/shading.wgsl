@@ -3738,35 +3738,31 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // notes/dev_20261111/02_leaf_cards.png). Bark and branches keep it; leaves and grass tips stand out of a snowfall.
     // Far ground keeps its own baked snow (snow.wgsl's `snow_far_ground`).
 //!if DEEP_SNOW
-    // The winter country's snow (snow_deep.wgsl). Where winter does not hold, one look into the map and then what stands
-    // below, as it always was.
-    var deep_here = 0.0;
+    // The winter country's snow (snow_deep.wgsl); the same as below wherever that is not.
     if snow_params.p0.x > 0.5 {
-        deep_here = snow_deep(hit_point);
-    }
-    if deep_here > 0.0 {
         if is_grass {
             // What stands out of the snow is winter's straw, rimed.
+            let rime = snow_deep(hit_point);
             let straw = dot(surface.albedo, vec3<f32>(0.3, 0.6, 0.1)) * vec3<f32>(1.25, 1.06, 0.78);
-            surface.albedo = mix(surface.albedo, mix(straw, vec3<f32>(0.72, 0.75, 0.78), 0.3), deep_here);
-            card_snow = deep_here * 0.6;
+            surface.albedo = mix(surface.albedo, mix(straw, vec3<f32>(0.72, 0.75, 0.78), 0.3), rime);
+            card_snow = rime * 0.6;
         } else if material.alpha_cutoff > 0.0 {
-            card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir, deep_here);
+            card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir);
             // The leaves and twigs between are wet and dark.
-            surface.albedo = mix(surface.albedo * mix(1.0, 0.62, deep_here), vec3<f32>(0.80, 0.835, 0.875), card_snow);
+            surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), vec3<f32>(0.80, 0.835, 0.875), card_snow);
             surface.roughness = mix(surface.roughness, 0.75, card_snow);
         } else {
             surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, material.terrain_index >= 0,
                                       (material.flags & 64u) != 0u,
-                                      select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), material.terrain_index >= 0),
-                                      deep_here);
+                                      select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), material.terrain_index >= 0));
         }
-    } else
-//!endif
+    }
+//!else
     if snow_params.p0.x > 0.5 && material.alpha_cutoff <= 0.0
         && (snow_far_ground || (material.flags & 64u) == 0u) {
         surface = apply_snow(surface, hit_point, geo_normal);
     }
+//!endif
     // ── Geometric specular antialiasing (TSUSHIMA-E) ─────────────────────────
     //
     // Tokuyoshi & Kaplanyan, I3D 2019. The filter kernel comes from the

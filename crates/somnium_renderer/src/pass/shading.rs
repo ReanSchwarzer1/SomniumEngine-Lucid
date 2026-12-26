@@ -1873,11 +1873,6 @@ impl ShadingPass {
         queue.write_buffer(&self.ground_blend, 0, bytemuck::cast_slice(list));
     }
 
-    /// The snowline map's cells, and behind them the picture from above.
-    pub fn snow_map(&self) -> &wgpu::Buffer {
-        &self.snow_map
-    }
-
     fn make_snow_map(device: &wgpu::Device, cells: u64) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Snowline Map"),
@@ -1887,13 +1882,10 @@ impl ShadingPass {
         })
     }
 
-    /// Put a snowline map (metres, row by row along +Z) where snow.wgsl reads it, with `spare` cells behind it for the
-    /// picture from above (`pass::snow_top`), and rebind.
-    pub fn set_snow_map(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, metres: &[f32], spare: u64,
-    ) {
+    /// Put a snowline map (metres, row by row along +Z) where snow.wgsl reads it, and rebind.
+    pub fn set_snow_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, metres: &[f32]) {
         debug_assert_eq!(metres.len(), width as usize * height as usize);
-        let buffer = Self::make_snow_map(device, metres.len() as u64 + spare);
+        let buffer = Self::make_snow_map(device, metres.len() as u64);
         queue.write_buffer(&buffer, 0, bytemuck::cast_slice(metres));
         self.snow_map = buffer;
         self.rebind(device);

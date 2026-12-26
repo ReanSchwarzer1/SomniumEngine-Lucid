@@ -108,7 +108,6 @@ fn every_composed_root_validates() {
         // other vertex in the pool, because they are in the same pool.
         "skinning.wgsl",
         // D2: the small forward capture (a pocket mirror's picture).
-        "snow_top.wgsl",
         "scene_capture.wgsl",
         // The editor's preview studio (a material's turning sphere, an asset's thumbnail).
         "preview_studio.wgsl",

@@ -167,7 +167,6 @@ impl Shaders {
             "snow.wgsl",
             // 25 Dec 2026: the winter country's snow (SOMNIUM_DEEP_SNOW; Sunscar).
             "snow_deep.wgsl",
-            "snow_top.wgsl",
             "standing_water.wgsl",
             "ground_blend.wgsl",
             "game_highlight.wgsl",
