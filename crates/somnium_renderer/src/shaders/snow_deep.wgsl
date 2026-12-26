@@ -21,6 +21,33 @@ var<private> snow_spark: f32 = 0.0;
 /// and lies on it; the weather's own thin cover sinks in it.
 var<private> snow_water: bool = false;
 
+/// Set by the caller: this pixel's lights (`cluster_offsets`: where in `light_index_list`, how many), and 1 where the surface
+/// itself glows (coals): nothing lies on that.
+var<private> snow_lights: vec2<u32> = vec2<u32>(0u);
+var<private> snow_glows: f32 = 0.0;
+/// How far a fire has melted this pixel bare, 0..1: `snow_deep` sets it.
+var<private> snow_heat: f32 = 0.0;
+
+/// 1 in a burning fire, 0 from 2.6 metres of a great one: a brazier's bowl and logs, the ground round a camp fire (lane
+/// engine, 26 Dec: snow lay on live coals). A fire is a point light that reaches past 9 metres; a street lamp's does not. Its
+/// reach is steady where its strength wavers with the flame, so the edge of the snow stands still.
+// ponytail: the 9 m is Sunscar's (394 scenes, 26 Dec: fires mostly 10 to 22, lamps 9 and under but for some great ones); a flag
+// on the light when another game has a winter. Over 40 m it is a storm's own light and no fire.
+fn snow_melted(world: vec3<f32>) -> f32 {
+    var heat = snow_glows;
+    for (var i = 0u; i < snow_lights.y; i++) {
+        let ll = local_lights[light_index_list[snow_lights.x + i]];
+        if ll.light_type == 0u && ll.range > 9.0 && ll.range < 40.0 {
+            let away = distance(ll.position_ws, world) / min((ll.range - 9.0) * 0.4, 2.6);
+            if away < 1.3 {
+                let ragged = (snow_noise(world.xz + world.y, 0.19) - 0.5) * 0.35 + (snow_noise(world.zx - world.y, 0.047) - 0.5) * 0.15;
+                heat = max(heat, (1.0 - smoothstep(0.65, 1.0, away + ragged)) * saturate(max(ll.color.x, ll.color.y) * 0.1));
+            }
+        }
+    }
+    return heat;
+}
+
 /// How much of what lies is fallen glass, 0..1: a thin pale grit that glitters thickly and hides little of what is under it.
 fn snow_glass() -> f32 {
     return snow_dye * smoothstep(0.3, 0.5, snow_params.p7.w);
@@ -73,7 +100,12 @@ fn snow_deep(world: vec3<f32>) -> f32 {
     let fallen = snow_fallen(world);
     snow_spark = snow_params.p7.w;
     snow_dye = select(0.0, 1.0, fallen > winter);
-    return max(winter, fallen);
+    snow_heat = 0.0;
+    let deep = max(winter, fallen);
+    if deep > 0.0 {
+        snow_heat = snow_melted(world);
+    }
+    return deep * (1.0 - snow_heat);
 }
 
 /// The colour of what lies, after `snow_deep`.
@@ -419,9 +451,13 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
             wet_rim *= snow_open(world + geo_n * 0.03, 0.05, dist);
         }
     }
-    if deep <= 0.0 || (snow_dye > 0.0 && deep < 1.0 && deep - field.x <= -field.y) {
+    // Round a fire too, and dry right beside it.
+    if snow_heat > 0.0 && geo_n.y > 0.5 {
+        wet_rim = max(wet_rim, smoothstep(0.0, 0.3, snow_heat) * (1.0 - smoothstep(0.7, 1.0, snow_heat)));
+    }
+    if deep <= 0.0 || ((snow_dye > 0.0 || snow_heat > 0.0) && deep < 1.0 && deep - field.x <= -field.y) {
         var bare = surface_in;
-        if !far_ground || snow_far_ground {
+        if snow_heat <= 0.0 && (!far_ground || snow_far_ground) {
             bare = apply_snow(surface_in, world, geo_n);
         }
         bare.albedo *= 1.0 - 0.4 * wet_rim;
@@ -509,7 +545,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     // (Fallen glass is a dust that is seen by its sparks; only the joints are full of it.)
     let whole = snow_patches(field, deep) * mix(1.0, 0.10 + 0.45 * gap, snow_glass());
     var old = surface_in;
-    if !far_ground || snow_far_ground {
+    if snow_heat <= 0.0 && (!far_ground || snow_far_ground) {
         old = apply_snow(surface_in, world, geo_n);
     }
     old.albedo *= 1.0 - 0.4 * wet_rim;
