@@ -46,7 +46,7 @@ fn plume_way(p: Plume, a: f32) -> PlumePoint {
     let speed = max(length(vec2(climb, length(p.wind) * (1. - exp(-a / 1.2)))), .12);
     let path = sqrt(up * up + dot(p.wind, p.wind) * ride * ride);
     var out: PlumePoint;
-    out.wide = (p.born + .19 * path) * thin;
+    out.wide = (p.born + .28 * path) * thin;
     out.along = normalize(vec3(p.wind.x * (1. - exp(-a / 1.2)), max(climb, .02), p.wind.y * (1. - exp(-a / 1.2))));
     out.at = p.origin + vec3(ridden.x, up, ridden.y);
     out.speed = speed;
@@ -79,41 +79,44 @@ fn plume_corner(p: Plume, here: PlumePoint, side: f32, eye: vec3<f32>) -> vec4<f
 const PLUME_REACH: f32 = 1.7;
 
 // The eddies at (`t` across in half widths, `s` along in widths travelled), two sets, each carried with the smoke for a
-// moment and changed for the other while it cannot be seen, so nothing slides, stretches or repeats.
-fn plume_eddies(t: f32, s: f32, turn: f32, clock: f32, seed: f32, fine: f32) -> vec2<f32> {
-    var sum = vec2(0.); var power = 0.;
+// moment and changed for the other while it cannot be seen, so nothing slides, stretches or repeats. Wood smoke off a
+// chimney boils in soft heaps, each made of smaller ones, with dark folds between (photographs in design/refs/fire/smoke);
+// threads and sheets are a still room's, from a wick.
+fn plume_eddies(t: f32, s: f32, turn: f32, clock: f32, seed: f32, fine: f32) -> f32 {
+    var sum = 0.; var power = 0.;
     for (var k = 0; k < 2; k++) {
-        let phase = clock / 1.3 + f32(k) * .5 + seed;
+        let phase = clock / 1.6 + f32(k) * .5 + seed;
         let f = fract(phase);
         let weight = 1. - abs(2. * f - 1.);
         let salt = vec2(floor(phase) * 7.31 + f32(k) * 3.7, seed * 61. + floor(phase) * 3.17);
-        var q = vec2(t, s - (f - .5) * 1.3 * turn) * vec2(.95, .8) + salt;
-        // Eddies roll the smoke up: the finer sizes are read where the larger ones have carried it.
-        let roll = vec2(plume_noise(q * 1.15 + 5.2), plume_noise(q * 1.15 + 11.7)) - .5;
-        q += roll * 1.5;
-        let curl = vec2(plume_noise(q * 2.6 + 2.1), plume_noise(q * 2.6 + 8.3)) - .5;
-        q += curl * .55;
-        let n = .5 * plume_noise(q * 1.7) + .28 * plume_noise(q * 3.9 + 4.) + fine * (.14 * plume_noise(q * 8.7 + 9.) + .08 * plume_noise(q * 19. + 2.))
-            + (1. - fine) * .11;
-        // Thin sheets seen edge on: the light threads of real smoke.
-        let ridge = 2. * plume_noise(q * 3.1 + 17.) - 1.;
-        let sheet = 1. - 1.6 * ridge * ridge;
-        sum += (vec2(n, sheet) - vec2(.5, .7)) * weight; power += weight * weight;
+        var q = vec2(t, s - (f - .5) * 1.6 * turn) * vec2(.8, .8) + salt;
+        q += (vec2(plume_noise(q * 1.3 + 5.2), plume_noise(q * 1.3 + 11.7)) - .5) * .45;
+        // Heaps: noise folded at its middle, round above and creased below. Each size turned against the last, so the
+        // lattice of none is seen.
+        var n = 0.; var gain = .5; var size = 1.25;
+        for (var o = 0; o < 5; o++) {
+            let v = plume_noise(q * size + f32(o) * 9.7);
+            let heap = 1. - sqrt((2. * v - 1.) * (2. * v - 1.) + .012) * 1.35;
+            let keep = select(1., fine, o >= 3);
+            n += gain * mix(.52, mix(v, 1. - heap, .55), keep);
+            gain *= .56; size *= 2.03;
+            q = vec2(q.x * .8 - q.y * .6, q.x * .6 + q.y * .8);
+        }
+        sum += (n / 1.07 - .5) * weight; power += weight * weight;
     }
-    return sum / sqrt(max(power, 1.0e-4)) + vec2(.5, .7);
+    return sum / sqrt(max(power, 1.0e-4)) + .5;
 }
 
 // How dense it is, 0 to about 1.3, against its middle's mean. `t` across in half widths, `s` along in widths, `old` its
 // age over its life, `turn` how many widths a second it travels.
-fn plume_body(t_in: f32, s: f32, old: f32, turn: f32, clock: f32, seed: f32, fine: f32) -> f32 {
-    // It leaves the fire smooth and breaks up within a few widths.
-    let torn = smoothstep(.3, 3.5, s);
-    let n = plume_eddies(t_in, s, turn, clock, seed, fine);
-    let t = t_in + (n.x - .5) * 1.1 * torn;
-    let round = exp(-1.9 * t * t);
-    let eaten = mix(.12, .52, torn) + .16 * old;
-    let body = smoothstep(eaten - .42, eaten + .36, n.x * .75 + round * .55 - .08);
-    return round * mix(1., body * (.55 + .75 * n.y * n.y), torn) * (1. - smoothstep(1.25, PLUME_REACH, abs(t_in)));
+fn plume_body(t: f32, s: f32, old: f32, turn: f32, clock: f32, seed: f32, fine: f32) -> f32 {
+    // It leaves the flue whole and boils within a width or two.
+    let torn = smoothstep(.1, 2.4, s);
+    let n = plume_eddies(t, s, turn, clock, seed, fine);
+    let round = exp(-1.15 * t * t);
+    // The heaps stand out of its edge and the air bites in between them; older, it is all bites.
+    let body = saturate((round * 1.2 + (n - .5) * mix(1.3, 1.9, saturate(s * .2)) - .1 - .2 * old) / 1.15);
+    return mix(round, body * body * (.35 + 2.2 * n * n), torn) * (1. - smoothstep(1.2, PLUME_REACH, abs(t)));
 }
 
 // The optical depth through its middle at age `a`, for `strength` at birth: the same smoke in a wider, slower or faster
@@ -128,7 +131,7 @@ fn plume_depth(p: Plume, here: PlumePoint, a: f32, strength: f32) -> f32 {
 fn plume_light(p: Plume, here: PlumePoint, t: f32, a: f32, world: vec3<f32>, slant: f32, strength: f32, eye: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
     let turn = here.speed / here.wide;
     // Widths travelled: a step along the path counts for less as the smoke is wider.
-    let s = log(1. + .19 * here.path / p.born) / .19;
+    let s = log(1. + .28 * here.path / p.born) / .28;
     let look = world - eye;
     // The finest eddies go before they are smaller than a pixel.
     let fine = clamp(here.wide / max(length(look) * .012, 1.0e-4), 0., 1.);
