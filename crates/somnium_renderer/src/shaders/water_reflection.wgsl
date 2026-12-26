@@ -177,7 +177,9 @@ fn shade_hit(hit: RtHit, wo: vec3<f32>) -> vec3<f32> {
 
 struct TemporalResult {
     color: vec4<f32>,
-    // luminance mean, luminance squared mean, sample count, hit distance
+    // luminance mean, root of the mean squared luminance, sample count, hit distance. The root, not the square: the
+    // target is 16 bits, a square overflows from a luminance of 256 (daylight), and the clamp below then never opens
+    // again: after a jump from day to night the water went on mirroring the day.
     moments: vec4<f32>,
 }
 
@@ -187,7 +189,7 @@ fn reflect_luma(color: vec3<f32>) -> f32 {
 
 fn temporal_seed(current: vec4<f32>, hit_distance: f32) -> TemporalResult {
     let luma = reflect_luma(current.rgb);
-    return TemporalResult(current, vec4<f32>(luma, luma * luma, 1.0, hit_distance));
+    return TemporalResult(current, vec4<f32>(luma, luma, 1.0, hit_distance));
 }
 
 fn accumulate(
@@ -238,7 +240,8 @@ fn accumulate(
     // Winsorize a new stochastic sample against the established history. The
     // previous version clipped history around the noisy one-ray current value,
     // which faithfully turned every rare dark hit into a dancing black pixel.
-    let variance = max(prev_moments.y - prev_moments.x * prev_moments.x, 0.0);
+    let prev_mean2 = prev_moments.y * prev_moments.y;
+    let variance = max(prev_mean2 - prev_moments.x * prev_moments.x, 0.0);
     let sigma = sqrt(variance);
     let current_luma = reflect_luma(current.rgb);
     let history_luma = max(reflect_luma(prev.rgb), 1e-5);
@@ -260,8 +263,8 @@ fn accumulate(
     let history_weight = min(1.0 - current_weight, max_history);
     let color = mix(stable_current, max(prev, vec4<f32>(0.0)), history_weight);
     let mean = mix(prev_moments.x, clipped_current_luma, current_weight);
-    let mean2 = mix(prev_moments.y, clipped_current_luma * clipped_current_luma, current_weight);
-    return TemporalResult(color, vec4<f32>(mean, mean2, new_count, hit_distance));
+    let mean2 = mix(prev_mean2, clipped_current_luma * clipped_current_luma, current_weight);
+    return TemporalResult(color, vec4<f32>(mean, sqrt(mean2), new_count, hit_distance));
 }
 
 @compute @workgroup_size(8, 8, 1)
