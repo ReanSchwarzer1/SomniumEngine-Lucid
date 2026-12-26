@@ -392,10 +392,7 @@ impl PrecipitationPass {
         self.last_time = time;
         // The clock runs whether or not anything falls, so rain that starts again is not where it stopped.
         self.clock = (self.clock + dt).rem_euclid(3600.0);
-        self.fallen += self.settings.velocity * dt;
-        if self.fallen.length_squared() > 27_000.0 * 27_000.0 {
-            self.fallen = Vec3::ZERO;
-        }
+        self.fallen = fallen_on(self.fallen, self.settings.velocity, dt);
         let camera_velocity = match self.last_camera {
             // A cut is not a velocity.
             // Capped at a run: a slide down a scree slope or a carried camera drew every streak as a fan toward where it went
@@ -601,9 +598,25 @@ fn box_folds(s: &PrecipitationSettings, count: u32) -> ([f32; 3], [f32; 3]) {
     }
 }
 
+/// The mean drop's way `dt` seconds on, begun again past 27 km.
+fn fallen_on(fallen: Vec3, velocity: Vec3, dt: f32) -> Vec3 {
+    let on = fallen + velocity * dt;
+    if on.length_squared() > 27_000.0 * 27_000.0 { Vec3::ZERO } else { on }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A steady fall comes to velocity times time, as it did by the clock; a drop whose velocity is 0 stays where it is.
+    #[test]
+    fn drops_fall_by_their_summed_velocity_and_stop_with_it() {
+        let (v, dt) = (Vec3::new(1.5, -7.0, 0.5), 1.0 / 64.0);
+        let after = (0..640).fold(Vec3::ZERO, |at, _| fallen_on(at, v, dt));
+        assert!((after - v * 10.0).length() < 0.01, "{after}");
+        assert_eq!(fallen_on(after, Vec3::ZERO, dt), after);
+        assert_eq!(fallen_on(Vec3::new(0.0, -26_999.99, 0.0), v, 1.0), Vec3::ZERO);
+    }
 
     #[test]
     fn a_far_drawn_drop_stands_for_at_most_far_fold() {
