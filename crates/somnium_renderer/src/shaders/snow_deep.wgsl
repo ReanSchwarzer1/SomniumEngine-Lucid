@@ -332,9 +332,19 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         s.albedo = mix(s.albedo, mix(wet, packed, amount), thin);
     } else {
         // A made thing, a rock, a trunk: what faces up holds it, what stands upright does not.
-        let up = min(geo_n.y, face_n.y + 0.1);
+        // Close by each face holds its own; from some 60 m a rock's triangles would show as straight knife edges in the snow
+        // (world-land, 26 Dec), so there the smooth slope holds it, broken by the ground's own noises. Flat things (a roof)
+        // have one slope either way, and what lies nearly level is not broken.
+        let far_mesh = smoothstep(0.025, 0.06, footprint);
+        let up = mix(min(geo_n.y, face_n.y + 0.1), geo_n.y, far_mesh);
         let wind = snow_params.p3.xy / max(length(snow_params.p3.xy), 1e-4);
-        let ragged = (fine * 0.22 * snow_fade(footprint, 0.19) + mid * 0.1 * snow_fade(footprint, 1.7));
+        var ragged = (fine * 0.22 * snow_fade(footprint, 0.19) + mid * 0.1 * snow_fade(footprint, 1.7));
+        if far_mesh > 0.0 {
+            let q = world.xz + world.y * vec2<f32>(0.61, -0.43);
+            let broken = (snow_noise(q, 17.0) - 0.5) * 0.17 + (snow_noise(q, 4.3) - 0.5) * 0.22 * snow_fade(footprint, 4.3)
+                + (snow_noise(q, 1.1) - 0.5) * 0.16 * snow_fade(footprint, 1.1);
+            ragged += broken * far_mesh * (1.0 - smoothstep(0.62, 0.80, geo_n.y));
+        }
         var amount = smoothstep(0.42, 0.6, up + ragged - 0.1 * saturate(-dot(geo_n.xz, wind)));
         if amount > 0.0 {
             let open = snow_open(world + face_n * 0.02, 0.004, dist);
