@@ -16,6 +16,9 @@ pub const FLAME_MATERIAL: &str = "kp_flame";
 
 /// Tongues at least this tall are a fire's (`brazier_fire`: 0.12 to 0.3 m); a lantern's is 5 cm, a candle's 2.5.
 const OPEN_HEIGHT: f32 = 0.09;
+/// A tongue that stands alone is a fire's from here: the kept clay lamps burn one wick 0.12 to 0.18 m tall, and each
+/// smoked like a brazier, a dark smear across the night sky (26 Dec 2026); a torch seen from afar is one of 0.3 m.
+const LONE_OPEN_HEIGHT: f32 = 0.2;
 /// A fire's tongues stand within this of the first, metres (a brazier's pan is up to 0.4 m across).
 const FIRE_SPREAD: f32 = 0.45;
 
@@ -36,7 +39,7 @@ impl Flame {
     /// A fire (a brazier, a torch, a tar basket) rather than a lamp's or a candle's flame: it smokes and sparks.
     #[must_use]
     pub fn open(&self) -> bool {
-        self.tongues > 1 || self.height >= OPEN_HEIGHT
+        self.tongues > 1 || self.height >= LONE_OPEN_HEIGHT
     }
 }
 
@@ -203,6 +206,13 @@ mod tests {
         assert_eq!(fire.tongues, 5);
         assert!((fire.base.y - 0.9).abs() < 1e-3 && (fire.height - 0.28).abs() < 1e-3, "{fire:?}");
         assert!(fire.base.distance(glam::Vec3::new(10.0, 0.9, 4.0)) < 0.05 && fire.radius < 0.15, "{fire:?}");
+        // A clay lamp's one tall wick is a lamp's, a far torch's one tongue a fire's.
+        for (h, r, open) in [(0.12, 0.019, false), (0.18, 0.028, false), (0.3, 0.049, true)] {
+            let mut one = (Vec::new(), Vec::new());
+            teardrop(glam::Vec3::ZERO, h, r, &mut one);
+            let flames = flames_of(&one.0, &one.1);
+            assert_eq!((flames.len(), flames[0].open()), (1, open), "{h}");
+        }
         // No mesh, no flames.
         assert!(flames_of(&[], &[]).is_empty());
     }

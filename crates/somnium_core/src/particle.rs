@@ -132,6 +132,13 @@ pub struct ParticleEmitter {
     pub spawn_accum: f32,
 }
 
+/// SplitMix64's last step: every bit of the seed reaches every bit of the draw.
+fn mixed(seed: u64) -> u64 {
+    let z = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +185,13 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn puffs_a_few_frames_apart_are_nothing_alike() {
+        let draw = |frame: u64| (super::mixed(frame * 1_000_003) >> 17) & 0xFFFF;
+        let steps: Vec<u64> = (600..700).step_by(8).map(|f| draw(f).abs_diff(draw(f + 8))).collect();
+        assert!(steps.iter().sum::<u64>() / steps.len() as u64 > 10_000, "{steps:?}");
+    }
+
     #[test]
     fn a_fires_smoke_is_lit_by_its_fire_and_less_the_higher_it_is() {
         let mut world = World::new();
@@ -483,6 +497,10 @@ pub(crate) fn simulate_particles_reflected(
                 // Each emitter its own draw: with the frame and the particle alone, every emitter spawned the same
                 // directions on the same frame, and a street of lanterns flickered in step (Sunscar, 13 Nov 2026).
                 .wrapping_add(u64::from(entity.index()).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            // A few frames apart that draw is all but the same: a fire's puffs, seven a second, all left one way, turned
+            // and torn alike, and stood as a string of beads (26 Dec 2026). Everything else keeps the draw it was
+            // authored with.
+            let seed = if emitter.flame && emitter.lit { mixed(seed) } else { seed };
             let r1 = ((seed >> 33) & 0xFFFF) as f32 / 65535.0; // 0..1
             let r2 = ((seed >> 17) & 0xFFFF) as f32 / 65535.0 * 2.0 * std::f32::consts::PI;
             let theta = r1 * spread;

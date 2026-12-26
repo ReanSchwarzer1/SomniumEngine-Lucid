@@ -53,6 +53,43 @@ pub fn level_for(group: &LodGroupComponent, distance: f32, levels: usize) -> Opt
     Some(passed.min(levels - 1))
 }
 
+/// `SOMNIUM_LEVELS_NEAR=<m>` (26 Dec 2026): a streamed level's meshes are in the geometry pool only while the eye is
+/// within this many metres of the distances the level shows at (100 m more before they leave), and a group draws the
+/// nearest level that is in until its own is. 0, the default: every level lies in the pool as long as its cell.
+/// Sunscar's city held 1,638 MB of models where 818 could be drawn, and lost what did not fit.
+pub(crate) static LEVELS_NEAR: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+    std::env::var("SOMNIUM_LEVELS_NEAR").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|m| m.is_finite()).unwrap_or(0.0).max(0.0)
+});
+
+/// The distances level `index` of `levels` shows at, from and to: [`level_for`] the other way round. A level never
+/// shown starts at infinity.
+#[must_use]
+pub(crate) fn span_of(distances: Vec3, index: usize, levels: usize) -> (f32, f32) {
+    let (near, far) = (distances.x.min(distances.y), distances.x.max(distances.y));
+    let last = index + 1 >= levels;
+    let (from, to) = match index {
+        0 => (0.0, if last { f32::INFINITY } else { near }),
+        1 => (near, if last { f32::INFINITY } else { far }),
+        2 => (far, f32::INFINITY),
+        _ => (f32::INFINITY, f32::INFINITY),
+    };
+    (from, if distances.z > 0.0 { to.min(distances.z) } else { to })
+}
+
+/// Whether every imported part of a level has its mesh (or is a flame, which has none).
+fn is_in(world: &World, level: &[Entity]) -> bool {
+    level.iter().all(|&e| {
+        world.get::<crate::ImportedMesh>(e).is_none()
+            || world.get::<crate::MeshComponent>(e).is_some()
+            || world.get::<crate::fire::FlameSource>(e).is_some()
+    })
+}
+
+/// The level drawn while `wanted` is: itself once it is in, else the next coarser that is, else the next finer.
+fn drawn_for(wanted: usize, levels: usize, is_in: impl Fn(usize) -> bool) -> usize {
+    std::iter::once(wanted).chain(wanted + 1..levels).chain((0..wanted).rev()).find(|&i| is_in(i)).unwrap_or(wanted)
+}
+
 /// The level of a `LodGroup` that `entity` sits in, as (the group's root, the level): the nearest group above it.
 /// `None` for an entity in no group and for a group's root.
 // ponytail: a group inside a group is asked about its inner group only; nothing nests them today.
@@ -175,6 +212,13 @@ impl Lods {
                 level_for(settings, at.distance(camera), group.levels.len())
             } else {
                 Some(usize::MAX)
+            };
+            // While its own level is not in, a group is asked again every frame: `active` is then another level.
+            let choice = match choice {
+                Some(wanted) if *LEVELS_NEAR > 0.0 && wanted < group.levels.len() && group.active != Some(choice) => {
+                    Some(drawn_for(wanted, group.levels.len(), |i| is_in(world, &group.levels[i])))
+                }
+                choice => choice,
             };
             if group.active != Some(choice) {
                 group.active = Some(choice);
@@ -305,6 +349,31 @@ mod tests {
             map.entry(parent.entity).or_default().push(entity);
         }
         map
+    }
+
+    #[test]
+    fn a_level_s_span_is_where_it_is_drawn_and_a_missing_one_is_stood_in_for() {
+        for (distances, levels) in [
+            (Vec3::new(70.0, 100_000.0, 0.0), 2),
+            (Vec3::new(25.0, 100_000.0, 90.0), 2),
+            (Vec3::new(22.0, 42.0, 300.0), 3),
+            (Vec3::new(100_000.0, 100_000.0, 20.0), 1),
+            (Vec3::new(80.0, 200.0, 0.0), 4),
+        ] {
+            let group = LodGroupComponent { enabled: true, distances };
+            for metres in 0..400 {
+                let distance = metres as f32 + 0.5;
+                let shown = level_for(&group, distance, levels);
+                for index in 0..levels {
+                    let (from, to) = span_of(distances, index, levels);
+                    assert_eq!(shown == Some(index), from < distance && distance <= to, "{distances} {index} at {distance}");
+                }
+            }
+        }
+        assert_eq!(drawn_for(0, 3, |_| true), 0);
+        assert_eq!(drawn_for(0, 3, |i| i == 2), 2, "the coarser one stays until the finer is in");
+        assert_eq!(drawn_for(1, 3, |i| i == 0), 0);
+        assert_eq!(drawn_for(1, 3, |_| false), 1);
     }
 
     /// A yard with a bench in each level: the click's answer agrees with the draw loop's at every distance, and the

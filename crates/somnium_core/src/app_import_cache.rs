@@ -261,6 +261,10 @@ impl ImportedUploadCache {
         released
     }
 
+    pub(super) fn contains(&self, source: &std::path::Path) -> bool {
+        self.sources.contains_key(source)
+    }
+
     /// Forget one canonical source, returning its uploads for the caller to release (streamed meshes no cell uses).
     pub(super) fn remove(&mut self, source: &std::path::Path) -> Option<Vec<UploadedNode>> {
         self.sources.remove(source).map(|entry| entry.nodes)

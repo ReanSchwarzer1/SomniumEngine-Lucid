@@ -3199,10 +3199,13 @@ impl<G: GameApp> Engine<G> {
                     if crate::fire::rule_on() {
                         self.flame_nodes.insert(key.clone(), crate::fire::scene_flames(&scene));
                     }
+                    let refused = renderer.geometry.refused_bytes;
                     let nodes = renderer.upload_scene_for(ctx, &scene, Some(&parts));
+                    let refused = [0, 1].map(|i| renderer.geometry.refused_bytes[i] - refused[i]);
                     if let Some(stamp) = stamp {
                         self.imported_uploads.insert(stamp, &nodes, Some(parts));
                     }
+                    self.note_short(&key, refused);
                     nodes
                 };
                 for (entity, ordinal) in entities {
@@ -15632,6 +15635,8 @@ mod story_host;
 
 #[path = "app_cell_streaming.rs"]
 mod cell_streaming_host;
+#[path = "app_level_streaming.rs"]
+mod level_streaming_host;
 #[path = "app_prop_sets.rs"]
 mod prop_sets_host;
 #[path = "app_editing.rs"]
