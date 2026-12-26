@@ -7102,6 +7102,7 @@ impl<G: GameApp> Engine<G> {
         };
         if changed {
             let root = self.config.content_root.clone();
+            let player_mode = self.config.player_mode;
             match self
                 .jobs
                 .submit("Asset inventory", JobPriority::Background, move |ctx| {
@@ -7116,8 +7117,14 @@ impl<G: GameApp> Engine<G> {
                     }
                     ctx.set_progress(0.8);
                     // On the job, not on the frame: this opens every scene,
-                    // prefab, material and document in the project.
-                    let index = somnium_asset::depend::DependencyIndex::build(&snapshot);
+                    // prefab, material and document in the project. Only the editor reads it, and the snapshot
+                    // waits for it: a game's decals and sounds stood without their files until 57,000 JSON
+                    // documents were parsed (Sunscar, 26 Dec 2026: black blocks where the stains should be).
+                    let index = if player_mode {
+                        somnium_asset::depend::DependencyIndex::default()
+                    } else {
+                        somnium_asset::depend::DependencyIndex::build(&snapshot)
+                    };
                     ctx.set_progress(1.0);
                     Ok((snapshot, index))
                 }) {
@@ -8988,11 +8995,12 @@ impl<G: GameApp> Engine<G> {
                     return None;
                 }
                 let transform = entity_world_matrix(&self.world, entity)?;
-                let material = self
-                    .world
-                    .get::<MaterialComponent>(entity)
-                    .map(|m| m.runtime_id);
-                Some((transform, *decal, material))
+                let material = self.world.get::<MaterialComponent>(entity);
+                // Not drawn before its own material is in: until then its id is 0, which is some other material's.
+                if material.is_some_and(|m| decal_waits(m.asset, &self.material_runtime)) {
+                    return None;
+                }
+                Some((transform, *decal, material.map(|m| m.runtime_id)))
             })
             .collect();
 
@@ -14020,6 +14028,30 @@ fn content_root_stamp(root: &std::path::Path) -> (u64, u64) {
     let (mut count, mut newest) = (0_u64, 0_u64);
     fold(root, 2, &mut count, &mut newest);
     (count, newest)
+}
+
+/// Whether a decal's authored material has no renderer slot yet. (Slot 0 is no sign of it: a scene's first real
+/// material may be 0.)
+fn decal_waits(
+    asset: somnium_asset::database::AssetId,
+    runtime: &std::collections::HashMap<somnium_asset::database::AssetId, u32>,
+) -> bool {
+    asset != somnium_asset::database::AssetId::NONE && !runtime.contains_key(&asset)
+}
+
+#[cfg(test)]
+mod decal_material_tests {
+    use somnium_asset::database::AssetId;
+
+    #[test]
+    fn a_decal_waits_for_its_own_material_and_slot_0_is_a_real_one() {
+        let damp = AssetId::from_relative_path("decals/damp.sommat");
+        let mut runtime = std::collections::HashMap::new();
+        assert!(super::decal_waits(damp, &runtime), "authored, not resolved yet");
+        assert!(!super::decal_waits(AssetId::NONE, &runtime), "a decal with no material draws its own colour");
+        runtime.insert(damp, 0);
+        assert!(!super::decal_waits(damp, &runtime), "slot 0 is a material like any other");
+    }
 }
 
 /// Whether the asset inventory's poll walks the content root (`content_root_stamp`) on this frame. A game alone
