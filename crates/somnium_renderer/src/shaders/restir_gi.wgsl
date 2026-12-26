@@ -70,7 +70,9 @@ struct GiParams {
     /// restir_gi.rs): lower while the lights flicker or move, instead of
     /// discarding history outright.
     history_m_cap: f32,
-    _pad2: f32,
+    /// How deep in winter's snow the eye stands, 0..1 (snow_deep.wgsl; 0 without SOMNIUM_DEEP_SNOW): the ground its
+    /// rays meet is snow, and snow sends eight tenths of its light on.
+    snow: f32,
 }
 
 /// The full-resolution pixel a GI texel traces this frame.
@@ -420,6 +422,10 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
         // Same lookup, position and arithmetic as eager rt_resolve; only its
         // timing changes. Ordinary textured/MASK hits still resolve there.
         direct_albedo = rt_terrain_albedo(u32(terrain_index), p);
+    }
+    // ponytail: the ground alone, and under a roof too; a hit on a roof or a wall top keeps its own colour.
+    if gi.snow > 0.0 && terrain_index >= 0 {
+        direct_albedo = mix(direct_albedo, vec3<f32>(0.78, 0.81, 0.85), gi.snow * smoothstep(0.45, 0.7, n.y));
     }
     // Lambert: albedo/π times irradiance.
     // `light.color` is already premultiplied by intensity (see

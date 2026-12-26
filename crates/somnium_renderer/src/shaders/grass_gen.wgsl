@@ -47,6 +47,7 @@ struct GrassParams {
 struct GrassTile {
     origin: vec2<f32>,
     terrain: u32,
+    /// The candidates per cell; the top byte is how deep in winter's snow the tile stands (0 none, 255 whole).
     candidates: u32,
 }
 
@@ -496,6 +497,16 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     // A head's seed bit 7 says it is a flower (a dot on the tip) and not a seed head (a spindle).
     if g.head {
         g.seed = (g.seed & 127u) | select(0u, 128u, is_flower);
+    }
+
+    // Winter's snow lies about a hand deep over the sward, deeper in patches: only what stands out of it is drawn.
+    let snow = f32(tile.candidates >> 24u) / 255.0;
+    if snow > 0.0 {
+        let shown = g.height * cos(min(g.lean, 1.2)) - snow * (0.14 + 0.2 * n_small + 0.08 * n_large);
+        if shown < 0.02 || unit(hash(h6 ^ 0x4f1bbcdcu)) < 0.45 * snow {
+            return nothing;
+        }
+        g.height = min(g.height, shown);
     }
 
     // Frustum, then this frame's depth.

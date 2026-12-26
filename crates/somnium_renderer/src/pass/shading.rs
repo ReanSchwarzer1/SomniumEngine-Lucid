@@ -1964,8 +1964,8 @@ impl ShadingPass {
     /// the volume's range and lays over the sky. At or under the fog's base (zero, the default) there is no top, and
     /// the sky and the far land are fogged as they always were: the sky not at all. With them the aerosols' factor
     /// (`Renderer::aerosol`, 1 as the constants are written), on the air's Mie extinction past the volume's range.
-    pub fn set_fog_top(&self, queue: &wgpu::Queue, top: f32, softness: f32, aerosol: f32) {
-        queue.write_buffer(&self.volumetric_range, 16, bytemuck::bytes_of(&[top, softness, aerosol, 0.0]));
+    pub fn set_fog_top(&self, queue: &wgpu::Queue, top: f32, softness: f32, aerosol: f32, dust: f32) {
+        queue.write_buffer(&self.volumetric_range, 16, bytemuck::bytes_of(&[top, softness, aerosol, dust]));
     }
 
     pub fn set_lighting_extra(&self, queue: &wgpu::Queue, params: [f32; 4]) {

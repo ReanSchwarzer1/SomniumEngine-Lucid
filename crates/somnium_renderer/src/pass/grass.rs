@@ -852,6 +852,7 @@ impl GrassPass {
         pixel_angle: f32,
         hiz: Option<((u32, u32), u32)>,
         on: bool,
+        snow: Option<&crate::snow_map::SnowMap>,
     ) {
         self.chunk_count = 0;
         self.instance_index = None;
@@ -897,7 +898,14 @@ impl GrassPass {
                         continue;
                     }
                     let tile = self.tile_scratch.len() as u32;
-                    self.tile_scratch.push(GpuTile { origin: o.to_array(), terrain: slot_index as u32, candidates: n });
+                    // The top byte: how deep in winter's snow the tile's blades stand (snow_map.rs `deep`).
+                    let mid = glam::Vec3::new(o.x + 0.5 * TILE, 0.5 * (y0 + y1), o.y + 0.5 * TILE);
+                    let deep = snow.map_or(0, |s| (s.deep(mid.x, mid.y, mid.z) * 255.0).round() as u32);
+                    self.tile_scratch.push(GpuTile {
+                        origin: o.to_array(),
+                        terrain: slot_index as u32,
+                        candidates: n | (deep << 24),
+                    });
                     self.chunk_scratch.extend((0..n).map(|c| [tile, c]));
                 }
             }

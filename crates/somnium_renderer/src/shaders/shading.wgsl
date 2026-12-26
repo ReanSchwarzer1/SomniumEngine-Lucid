@@ -1,5 +1,8 @@
 //!include "spot_cookie.wgsl"
 //!include "snow.wgsl"
+//!if DEEP_SNOW
+//!include "snow_deep.wgsl"
+//!endif
 //!include "standing_water.wgsl"
 //!if GROUND_BLEND
 //!include "ground_blend.wgsl"
@@ -195,7 +198,7 @@ fn skin_visibility(p: vec3<f32>, emitter: vec3<f32>, reach: f32) -> f32 {
 @group(1) @binding(10) var volumetric_sampler: sampler;
 // a: x metres the volume spans (0 when volumetrics are switched off), y the height fog's density, z its falloff, w
 // its base. b: x the fog's flat top (at or under the base: none), y the metres it fades over, z the aerosols' factor
-// (`atmosphere_aerosol`, set from it at the top of `fs_main`).
+// (`atmosphere_aerosol`, set from it at the top of `fs_main`), w how much of the fog is a dust storm's (0: none).
 struct VolumetricRange {
     a: vec4<f32>,
     b: vec4<f32>,
@@ -2816,6 +2819,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // GPU grass (grass_pool.wgsl): the grass instance's triangle is a blade's, rebuilt as the grass draw built it,
     // in world space with its wind; its colour and root shade are the blade's own.
     let is_grass = grass_material(material);
+    // How much of a cut-out card snow hides (snow_deep.wgsl): it lets no light through there. 0 without DEEP_SNOW.
+    var card_snow = 0.0;
     var grass_tint = vec3<f32>(1.0);
     var grass_root_ao = 0.0;
     // `SOMNIUM_GRASS_REAL` (grass.rs): each blade lit by its own state. The grass material keeps this in the float
@@ -3791,10 +3796,37 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // whitened each upward card edge to edge and a crown read as "solid pale quads" (the developer, 11 Nov,
     // notes/dev_20261111/02_leaf_cards.png). Bark and branches keep it; leaves and grass tips stand out of a snowfall.
     // Far ground keeps its own baked snow (snow.wgsl's `snow_far_ground`).
+//!if DEEP_SNOW
+    // The winter country's snow (snow_deep.wgsl); the same as below wherever that is not.
+    if snow_params.p0.x > 0.5 {
+        if distance(hit_point.xz, view.camera_pos.xz) < snow_params.p5.z {
+            // Nearer than winter's map: what the text without it does, and nothing more.
+            if material.alpha_cutoff <= 0.0 && (snow_far_ground || (material.flags & 64u) == 0u) {
+                surface = apply_snow(surface, hit_point, geo_normal);
+            }
+        } else if is_grass {
+            // What stands out of the snow is winter's straw, rimed.
+            let rime = snow_deep(hit_point);
+            let straw = dot(surface.albedo, vec3<f32>(0.3, 0.6, 0.1)) * vec3<f32>(1.25, 1.06, 0.78);
+            surface.albedo = mix(surface.albedo, mix(straw, vec3<f32>(0.72, 0.75, 0.78), 0.3), rime);
+            card_snow = rime * 0.6;
+        } else if material.alpha_cutoff > 0.0 {
+            card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir);
+            // The leaves and twigs between are wet and dark.
+            surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), vec3<f32>(0.80, 0.835, 0.875), card_snow);
+            surface.roughness = mix(surface.roughness, 0.75, card_snow);
+        } else {
+            surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, material.terrain_index >= 0,
+                                      (material.flags & 64u) != 0u,
+                                      select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), material.terrain_index >= 0));
+        }
+    }
+//!else
     if snow_params.p0.x > 0.5 && material.alpha_cutoff <= 0.0
         && (snow_far_ground || (material.flags & 64u) == 0u) {
         surface = apply_snow(surface, hit_point, geo_normal);
     }
+//!endif
     // ── Geometric specular antialiasing (TSUSHIMA-E) ─────────────────────────
     //
     // Tokuyoshi & Kaplanyan, I3D 2019. The filter kernel comes from the
@@ -4248,6 +4280,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             if (material.flags & 16u) != 0u {
                 transmitted += hair_strand(surface, bitangent, light_dir) * light_color * shadow_factor;
             }
+            transmitted *= 1.0 - card_snow;
         }
 
         // A thin leaf takes the sky's share as traced: in a crown GTAO is dark with the very leaves the rays met, and
@@ -4404,6 +4437,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         emissive *= interior_shade;
 
+        if volumetric_range.b.w > 0.0 {
+            // In a dust storm there is no sun and no clear sky over the ground, only dust that glows from all sides: what
+            // sees the sky is lit by that, evenly and in its colour. (By the captured sky the sand at one's feet lay
+            // white and clean in brown air: the lead, 25 Dec 2026.) A room keeps its lamps and its bounced light.
+            let last = textureSampleLevel(volumetrics, volumetric_sampler,
+                vec3<f32>(screen_uv, 1.0 - 0.5 / f32(textureDimensions(volumetrics).z)), 0.0);
+            let glow = exp(last.rgb) / max(1.0 - last.a, 0.05);
+            let w = 0.85 * volumetric_range.b.w * gi_sky_seen;
+            ambient = mix(ambient, 1.35 * glow * surface.albedo * surface.occlusion * (0.85 + 0.15 * surface.normal.y), w);
+            direct_light *= 1.0 - w;
+            transmitted *= 1.0 - w;
+        }
         result = direct_light + transmitted + local_light_contrib + ambient + emissive;
         if baked {
             // The PS2's way: the light baked into the vertices, the lamps that move (a lighter), what glows; no sun,
@@ -4494,6 +4539,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let inscatter = exp(sample.rgb) * fade;
         let transmittance = mix(1.0, sample.a, fade);
 
+        let dust = volumetric_range.b.w;
+        var dust_light = vec3<f32>(0.0);
+        if dust > 0.0 {
+            // A dust storm lies on near things too: what the wind lifts off the ground stands thickest round the eye, and
+            // the volume's even air left a rock at eight metres clear while the town behind it drowned.
+            let last = textureSampleLevel(volumetrics, volumetric_sampler, vec3<f32>(screen_uv, 1.0 - 0.5 / slices), 0.0);
+            dust_light = exp(last.rgb) / max(1.0 - last.a, 0.05);
+            result = mix(dust_light, result, exp(-0.34 * dust * (1.0 - exp(-dist / 6.0))));
+        }
         result = result * transmittance + inscatter;
         fog_transmittance = transmittance;
 
@@ -4522,6 +4576,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 // light over what it hid), by the fog's share of the depth; the air's share still goes to the sky.
                 let source = exp(sample.rgb) / max(1.0 - sample.a, 0.05);
                 sky = mix(sky, source, saturate(fog_depth / max(dot(depth, vec3<f32>(1.0 / 3.0)), 1e-6)));
+                // In a dust storm the air's share is lit by the dust as well. The sky captured over the storm is so
+                // much brighter that its one part in a hundred drew every far hill as a pale shape in the dust.
+                sky = mix(sky, dust_light, dust * (1.0 - exp(-fog_depth)));
             }
             result = result * air_t + sky * (vec3<f32>(1.0) - air_t);
             fog_transmittance *= dot(air_t, vec3<f32>(0.2126, 0.7152, 0.0722));

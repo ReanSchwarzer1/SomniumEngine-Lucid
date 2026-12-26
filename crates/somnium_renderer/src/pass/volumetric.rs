@@ -75,6 +75,10 @@ struct VolumetricParams {
     /// The planet over the horizon (`VolumetricPass::planet`).
     planet_direction: [f32; 4],
     planet_light: [f32; 4],
+    /// `VolumetricPass::fog_tint`.
+    fog_tint: [f32; 4],
+    /// `VolumetricPass::fog_drift`.
+    fog_drift: [f32; 4],
 }
 
 #[cfg(test)]
@@ -228,6 +232,11 @@ pub struct VolumetricPass {
     /// The aerosols' factor on the air's Mie scattering and extinction (`Renderer::aerosol`, as the renderer steps it;
     /// set each frame), 1 as the shader's constants are written.
     pub aerosol: f32,
+    /// What the fog scatters of the light it meets, by colour (rgb): 1 is water, the default; ochre is dust.
+    pub fog_tint: [f32; 4],
+    /// Sheets in the fog: how far the wind has carried them (xyz, metres) and how deep they are (w, 0..1). All zero,
+    /// the default, is even fog.
+    pub fog_drift: [f32; 4],
     /// `SOMNIUM_FOG_TRACED=1` (light_switches.rs, 4 Dec 2026): the scene's TLAS, bound at 17, so the fog within cascade
     /// 2's reach asks one opaque ray whether the sun reaches it. None, the shader is built without it, as before.
     tlas: Option<wgpu::Tlas>,
@@ -473,6 +482,8 @@ impl VolumetricPass {
             above_air: false,
             planet: [[0.0; 4]; 2],
             aerosol: 1.0,
+            fog_tint: [1.0; 4],
+            fog_drift: [0.0; 4],
         }
     }
 
@@ -676,6 +687,8 @@ impl VolumetricPass {
                 _cloud_pad: 0.0,
                 planet_direction: self.planet[0],
                 planet_light: self.planet[1],
+                fog_tint: self.fog_tint,
+                fog_drift: self.fog_drift,
             }),
         );
 

@@ -56,10 +56,10 @@ pub mod define {
 
     /// Bit index and name pairs, registered at startup.
     pub const ALL: &[(u32, &str)] = &[(SKINNED_BIT, "SKINNED"), (DREAMS_STF_BIT, "DREAMS_STF"), (2, "LOCAL_SHADOWS"), (3, "GROUND_BLEND"),
-        (4, "TERRAIN_FAR_DETAIL"), (5, "CASCADE_SUN"), (6, "VERTEX_TANGENTS")];
+        (4, "TERRAIN_FAR_DETAIL"), (5, "CASCADE_SUN"), (6, "VERTEX_TANGENTS"), (7, "DEEP_SNOW")];
     /// The 17 Dec 2026 surface work, all of it, for the tests; [`surface`] is what a run composes with.
     pub const ALL_SURFACE: Defines =
-        Defines::bit(3).with(Defines::bit(4)).with(Defines::bit(5)).with(Defines::bit(6));
+        Defines::bit(3).with(Defines::bit(4)).with(Defines::bit(5)).with(Defines::bit(6)).with(Defines::bit(7));
 
     /// The surface work this run's environment switches on. What is off is not in the shader's text at all.
     pub fn surface() -> Defines {
@@ -69,6 +69,7 @@ pub mod define {
             (4, crate::terrain::far_detail() > 0.0),
             (5, crate::renderer::cascade_penumbra() || crate::renderer::cascade_bias_m() > 0.0),
             (6, crate::geometry::vertex_tangents_on()),
+            (7, crate::snow_map::deep_on()),
         ]
         .into_iter()
         .filter(|(_, on)| *on)
@@ -165,6 +166,8 @@ impl Shaders {
             "dream_lens.wgsl",
             "tone_curves.wgsl",
             "snow.wgsl",
+            // 25 Dec 2026: the winter country's snow (SOMNIUM_DEEP_SNOW; Sunscar).
+            "snow_deep.wgsl",
             "standing_water.wgsl",
             "ground_blend.wgsl",
             "game_highlight.wgsl",
@@ -644,6 +647,8 @@ mod tests {
             "spot_cookie.wgsl",
             // 7 Nov 2026: snow lying on surfaces (its own uniform at group 1 binding 34; off unless a look turns it on).
             "snow.wgsl",
+            // 25 Dec 2026: the winter country's snow (behind DEEP_SNOW, off unless set; no bindings of its own).
+            "snow_deep.wgsl",
             "standing_water.wgsl",
             // 19 Nov 2026: GPU grass blades rebuilt from the pool (no bindings of their own).
             "grass_pool.wgsl",

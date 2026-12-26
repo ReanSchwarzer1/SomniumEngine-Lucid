@@ -749,6 +749,8 @@ pub struct SomniumRenderer {
     hiz_ready: bool,
     /// GPU grass (`pass/grass.rs`), built once from the project's habitat table (`ensure_grass`).
     pub grass: Option<crate::pass::grass::GrassPass>,
+    /// The snowline map, kept for the grass while SOMNIUM_DEEP_SNOW is on; none otherwise.
+    deep_snow: Option<crate::snow_map::SnowMap>,
     grass_tried: bool,
     /// The tree renderer (`pass/tree.rs`), made in the first frame when `SOMNIUM_TREE_HIER=1`.
     tree_pass: Option<crate::pass::tree::TreePass>,
@@ -1160,6 +1162,8 @@ impl SomniumRenderer {
 
     /// The local snowline map snow.wgsl reads where it covers (`snow_map::parse`), or none.
     pub fn set_snow_map(&mut self, ctx: &RenderContext, map: Option<&crate::snow_map::SnowMap>) {
+        // The blades stand in deep winter's snow (SOMNIUM_DEEP_SNOW).
+        self.deep_snow = map.filter(|_| crate::snow_map::deep_on()).cloned();
         match map {
             Some(m) => {
                 self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, m.width, m.height, &m.metres);
@@ -1949,6 +1953,7 @@ impl SomniumRenderer {
             hiz_pass,
             hiz_ready: false,
             grass: None,
+            deep_snow: None,
             grass_tried: false,
             tree_pass: None,
             cull_stats: std::env::var("SOMNIUM_CULL_STATS").is_ok_and(|v| v == "1"),
@@ -3089,6 +3094,8 @@ impl SomniumRenderer {
         snow[8..11].copy_from_slice(&self.snow_sun.unwrap_or(self.light_direction).normalize_or_zero().to_array());
         // Metres per pixel per metre of distance: the snow's finer patterns fade where a pixel cannot hold them.
         snow[11] = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1e-6) * self.render_height.max(1) as f32);
+        // Metres from the eye to the winter country's map: nearer than that shading.wgsl does none of its work.
+        snow[22] = self.deep_snow.as_ref().map_or(f32::MAX, |m| m.away(self.camera_pos.x, self.camera_pos.z));
         // SOMNIUM_SNOW_AB=1 (measuring its cost): the layer is off for alternate 120-frame stretches, offset by 60, so a
         // run with SOMNIUM_PROFILE_EVERY=120 logs blocks without it (frame=120, 360, ...) and with it (240, 480, ...)
         // under the same clocks.
@@ -6381,7 +6388,7 @@ impl SomniumRenderer {
                 // kinds they replace draw again, as the A/B does.
                 let on = self.debug_toggles.is_on("gpu_grass") && !crate::pass::grass::ab_off(self.profiler.frame_index());
                 grass.prepare(&ctx.device, &ctx.queue, &self.terrains, self.camera_pos, self.view_proj_rel,
-                              pixel_angle, hiz, on);
+                              pixel_angle, hiz, on, self.deep_snow.as_ref().filter(|_| self.snow[0] > 0.5));
                 grass.instance()
             }
             None => None,
@@ -7116,6 +7123,10 @@ impl SomniumRenderer {
                 // Phase 24L. After the DI pass, and for the same reasons: the
                 // TLAS is built and the visibility pass has filled depth and
                 // the id buffer this reads its primary normals from.
+                self.restir_gi_pass.snow = self.deep_snow.as_ref().filter(|_| self.snow[0] > 0.5).map_or(0.0, |m| {
+                    let p = self.camera_pos;
+                    m.deep(p.x, p.y, p.z)
+                });
                 self.profiler.begin(&mut encoder, "ReSTIR GI");
                 self.restir_gi_pass.record(
                     &ctx.device,
@@ -7374,6 +7385,7 @@ impl SomniumRenderer {
             self.volumetric_pass.fog.top_height,
             self.volumetric_pass.fog.top_softness,
             self.aerosol_held,
+            self.volumetric_pass.fog_drift[3].clamp(0.0, 1.0),
         );
 
         // ── 6.9 Volumetric clouds (Phase CONTROL-M) ──────────────────────────
