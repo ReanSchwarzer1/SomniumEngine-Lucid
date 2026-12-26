@@ -157,7 +157,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // man's height long or three (a still of single drops could be any rain).
     let climbs = select(0.0, smoothstep(0.5, 2.0, pp.velocity.y), pp.kind < 0.5);
     let thread = climbs > 0.0 && k.y < 0.11;
-    let diameter = select(pp.size * mix(mix(0.5, 2.2, big), mix(0.45, 2.4, k.x * k.x * k.x), still), mix(0.0022, 0.0065, big), thread);
+    let diameter = select(pp.size * mix(mix(0.5, 2.2, big), mix(0.45, 2.4, big), still), mix(0.0022, 0.0065, big), thread);
     fold = mix(fold, min(fold, 2.0), still);
     let fall = pp.velocity * mix(0.75, 1.3, big);
     // Its wander: a velocity for its streak, and that velocity's own integral for where it is, which stays within a
@@ -222,7 +222,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     let tail = head - travel;
     let here = mix(head, tail, end);
     let distance = max(length(here), 0.05);
-    let width = max(diameter, MIN_PIXELS * pp.pixel_angle * distance);
+    // (A held drop is at least three pixels: with fewer its bright lower edge is lost, and it is a speck of dust.)
+    let width = max(diameter, mix(MIN_PIXELS, 3.0, still) * pp.pixel_angle * distance);
     let length_m = length(travel);
     var along = vec3<f32>(0.0, 1.0, 0.0);
     if length_m > 1e-4 {
@@ -241,7 +242,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // How much of the picture behind a point on the streak the drop covers: the share of the exposure it is over
     // that point, thinned again where it is drawn wider than it is.
     var cover = min(clamp(diameter / (length_m + diameter), 0.0, 1.0) * (diameter / width) * fold, 1.0) * fade;
-    cover = mix(cover, min(diameter * diameter / (width * width) * fold, 1.0) * fade, still);
+    // (Those smaller than a pixel go: a thousand white specks are dust in the air, no rain: s14look.)
+    cover = mix(cover, fade * smoothstep(0.7, 1.4, diameter / (pp.pixel_angle * distance)), still);
     if thread {
         cover = min(diameter / width * min(fold, 3.0), 1.0) * fade * climbs;
     }
