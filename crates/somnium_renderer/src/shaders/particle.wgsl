@@ -411,8 +411,19 @@ struct Fragment {
         temperature -= 220. * smoothstep(.5, 1., radius);
         let crust = smoothstep(.25, .75, flame_noise(q * 2.3 + seed)) * (1. - gap_hot) * (1. - .8 * heat);
         let emissivity = mix(.9, .05, crust);
-        let coverage = (1. - smoothstep(.86, 1., radius)) * soft_depth(in, .03);
-        let rgb = blackbody_rgb(temperature) * (emissivity * blackbody_cd(temperature) * fade * fire_eye());
+        let coverage = (1. - smoothstep(.86, 1., radius)) * soft_depth(in, .003);
+        var rgb = blackbody_rgb(temperature) * (emissivity * blackbody_cd(temperature) * fade * fire_eye());
+        // What is not hot is seen by light: black char, and the grey ash that lies in the gaps and covers the rim, under
+        // the sun, the sky and the flame over it (a wood fire's 1,000 cd/m2 fills about a steradian there).
+        let ashen = smoothstep(.42, .7, flame_noise(in.uv * 23. + seed * 5.) * .55 + .45 * flame_noise(in.uv * 90. + seed) + .35 * smoothstep(.35, 1., radius) - .15 * heat);
+        let albedo = mix(vec3(.028, .025, .023), vec3(.36, .34, .32) * (.7 + .5 * c2.z), ashen);
+        rgb *= 1. - .85 * ashen;
+        var light = vec3(1., .5, .17) * (900. * fade * fire_eye() * (1. - .6 * radius));
+        if sky_on.x > 0.5 {
+            let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
+            light += sun.color * (max(normalize(sun.direction).y, 0.) * sun_seen(in.world, length(in.view_dir))) + up * (3.14159265 * sun.ibl_intensity);
+        }
+        rgb += albedo * light * .3183099;
         out.colour = vec4(rgb * coverage, coverage);
         out.reactive = vec4(coverage, 0., 0., 0.);
         return out;

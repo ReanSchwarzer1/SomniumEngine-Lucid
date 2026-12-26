@@ -134,6 +134,8 @@ pub struct Flame {
     pub tongues: u32,
     /// What burns there: named by the material, or inferred from the size.
     pub kind: FlameKind,
+    /// How far the coals it lies on reach from its middle, metres; 0 when its model draws none ([`Self::lie_on`]).
+    pub bed: f32,
 }
 
 impl Flame {
@@ -157,6 +159,7 @@ impl Flame {
         let half = (*high - *low) * 0.5;
         if half.x.max(half.z) <= 2.5 * self.radius {
             (self.base.x, self.base.z) = (low.x + half.x, low.z + half.z);
+            self.bed = half.x.min(half.z);
         }
         self.base.y = self.base.y.max(high.y);
     }
@@ -273,7 +276,7 @@ pub fn flames_of_kind(positions: &[glam::Vec3], indices: &[u32], named: Option<F
             let low = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
             let high = points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
             let radius = points.iter().map(|p| glam::Vec2::new(p.x - mid.x, p.z - mid.z).length()).fold(0.0, f32::max);
-            Flame { base: glam::Vec3::new(mid.x, low, mid.z), height: high - low, radius, tongues: 1, kind: FlameKind::Lantern }
+            Flame { base: glam::Vec3::new(mid.x, low, mid.z), height: high - low, radius, tongues: 1, kind: FlameKind::Lantern, bed: 0.0 }
         })
         .collect();
     // In a stable order, so a fire is built the same way every run.
@@ -328,7 +331,7 @@ pub fn flames_of_kind(positions: &[glam::Vec3], indices: &[u32], named: Option<F
         let kind = named.unwrap_or_else(|| {
             if tongues == 1 && height < LONE_OPEN_HEIGHT { FlameKind::Lantern } else { FlameKind::infer(height, radius, 2) }
         });
-        flames.push(Flame { base: glam::Vec3::new(mid.x, low, mid.z), height, radius, tongues, kind });
+        flames.push(Flame { base: glam::Vec3::new(mid.x, low, mid.z), height, radius, tongues, kind, bed: 0.0 });
     }
     flames
 }
@@ -493,9 +496,9 @@ mod tests {
     #[test]
     fn a_material_names_its_kind_and_a_named_open_kind_joins_short_tongues() {
         // On its coals: Glenhal's gate brazier, and a tongue on a long hearth, which stays where it is but for its height.
-        let mut fire = Flame { base: glam::Vec3::new(-0.05, 1.05, -0.06), height: 0.4, radius: 0.22, tongues: 5, kind: FlameKind::Brazier };
+        let mut fire = Flame { base: glam::Vec3::new(-0.05, 1.05, -0.06), height: 0.4, radius: 0.22, tongues: 5, kind: FlameKind::Brazier, bed: 0.0 };
         fire.lie_on(&[(glam::Vec3::new(-0.34, 0.99, -0.34), glam::Vec3::new(0.34, 1.09, 0.34))]);
-        assert!((fire.base - glam::Vec3::new(0.0, 1.09, 0.0)).length() < 1e-5, "{fire:?}");
+        assert!((fire.base - glam::Vec3::new(0.0, 1.09, 0.0)).length() < 1e-5 && (fire.bed - 0.34).abs() < 1e-5, "{fire:?}");
         fire.base = glam::Vec3::new(0.5, 0.0, 0.0);
         fire.lie_on(&[(glam::Vec3::new(-2.0, 0.0, -0.3), glam::Vec3::new(2.0, 0.1, 0.3))]);
         assert_eq!(fire.base, glam::Vec3::new(0.5, 0.1, 0.0));

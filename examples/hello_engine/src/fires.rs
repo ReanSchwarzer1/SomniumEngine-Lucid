@@ -649,7 +649,7 @@ fn burn_book(
         })
         .collect();
     let coals = (coal_k > 0.0).then(|| {
-        let bed = CoalBed { diameter: radius * 1.9, hot_k: coal_k, seed, clock: seed * 30.0, fade: 0.0 };
+        let bed = CoalBed { diameter: if flame.bed > 0.0 { flame.bed * unit * 1.96 } else { radius * 1.9 }, hot_k: coal_k, seed, clock: seed * 30.0, fade: 0.0 };
         let bed = ParticleEmitter { max_particles: 0, spawn_rate: 0.0, coals: Some(bed), ..Default::default() };
         child(world, "fire: coals", Vec3::Y * 0.005, Some(bed), None)
     });
