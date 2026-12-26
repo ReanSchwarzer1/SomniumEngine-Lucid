@@ -580,6 +580,7 @@ mod tests {
             smoke_by_night: true,
             smoke_roofed: true,
             smoke_plume: true,
+            soft_puffs: true,
             hiz_whole: true,
             gi_ground_roof: true,
             night_fill: 3.0,

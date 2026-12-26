@@ -129,6 +129,10 @@ const DAY_FLAMES: f32 = 0.0;
 // `SOMNIUM_SMOKE_BY_FIRE` (light_switches.rs; lane engine, 26 Dec 2026): the planet's or the moon's own light reaches a
 // lit sprite as the sun's does. The sky's light alone left every smoke black by night. Off: as before.
 const SMOKE_BY_NIGHT: bool = false;
+// `SOMNIUM_SOFT_PUFFS` (light_switches.rs; lane engine, 26 Dec 2026): a lit puff with no picture of its own (the falls' and
+// brooks' spray, dust, mist) is torn by noise, fades where it meets rock or water and where the eye stands in it. As plain
+// discs the spray stood by the brooks as white capsules and has been off since 12 Nov.
+const SOFT_PUFFS: bool = false;
 // The share of a beam that a puff scatters into the eye (Henyey-Greenstein, forward).
 fn puff_phase(cosine: f32) -> f32 {
     let g = 0.5;
@@ -159,6 +163,15 @@ fn flame_hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2(127.1, 311.7))
 fn flame_noise(p: vec2<f32>) -> f32 {
     let i = floor(p); let f = fract(p); let u = f * f * (3. - 2. * f);
     return mix(mix(flame_hash(i), flame_hash(i + vec2(1., 0.)), u.x), mix(flame_hash(i + vec2(0., 1.)), flame_hash(i + vec2(1., 1.)), u.x), u.y);
+}
+fn slope_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p); let f = fract(p); let u = f * f * f * (f * (f * 6. - 15.) + 10.);
+    var d: array<f32, 4>;
+    for (var k = 0u; k < 4u; k++) {
+        let c = vec2(f32(k & 1u), f32(k >> 1u)); let a = 6.2831853 * plume_hash(i + c);
+        d[k] = dot(vec2(cos(a), sin(a)), f - c);
+    }
+    return mix(mix(d[0], d[1], u.x), mix(d[2], d[3], u.x), u.y);
 }
 // ── Sunscar's fire, 19 Nov 2026 (design/fire/FIRE.md) ─────────────────────────────────────────────────────────────
 // A blackbody from 800 to 2,200 K in steps of 100 K (Planck through the CIE 1931 observer; the game's
@@ -278,6 +291,7 @@ fn pixel_angle() -> f32 {
             up = vec3(0.,1.,0.);
         }
         corner = p.position + right*offset.x + up*offset.y;
+        out.plume = vec4(p.rotation, p.size, 0., 0.);
     }
     out.position = pview.view_proj * vec4(corner,1.);
     if (p.flags & 32u) != 0u {
@@ -402,6 +416,7 @@ struct Fragment {
     let by_fire = (in.flags & 24u) == 24u;
     // One body of smoke: its coverage, what it scatters of the sun, how much of the sky it shows.
     let is_plume = (in.flags & PLUME) != 0u;
+    let veil = SOFT_PUFFS && (in.flags & 152u) == 8u && !is_plume && in.texture_index < 0;
     var body = vec3(1.);
     if is_plume {
         let p = particles[u32(in.whose.x)];
@@ -447,15 +462,22 @@ struct Fragment {
         let core = (1. - smoothstep(0., half * .55 + .001, abs(x))) * (1. - smoothstep(.15, .75, hh));
         let hot = mix(vec3(1., .5, .26), vec3(1.45, 1.4, 1.55), core);
         sprite = vec4(hot * (.75 + .5 * n2), edge);
-    } else if by_fire {
+    } else if by_fire || veil {
         // A puff of smoke, torn by three sizes of noise and never the disc it is drawn on; no two alike (`uv_rect.w`).
-        let seed = in.uv_rect.w * 17.3 + 40.;
+        // A veil's seed is its own turn, which its spin moves on: it changes shape as it hangs.
+        let seed = select(in.uv_rect.w * 17.3, in.plume.x * 6., veil) + 40.;
         let at = in.local_uv - .5;
         let q = at * vec2(1., -1.);
-        let n = .55 * flame_noise(q * 3. + vec2(seed, -seed)) + .3 * flame_noise(q * 7. + vec2(-seed, seed * 1.7))
+        var n = .55 * flame_noise(q * 3. + vec2(seed, -seed)) + .3 * flame_noise(q * 7. + vec2(-seed, seed * 1.7))
             + .15 * flame_noise(q * 15. + vec2(seed * 2.1, seed));
+        if veil {
+            // Rounder: slopes at the lattice's points, not heights, whose cells showed as squares in thin mist.
+            n = .5 + .62 * slope_noise(q * 2.3 + vec2(seed, -seed)) + .4 * slope_noise(q * mat2x2(3.7, 2.9, -2.9, 3.7) + vec2(-seed, seed * 1.7))
+                + .24 * slope_noise(q * mat2x2(3.1, 9.2, -9.2, 3.1) + seed);
+        }
         let inside = max(1. - 4. * dot(at, at), 0.);
-        sprite.a = inside * smoothstep(.36, .72, n + .22 * inside);
+        sprite.a = inside * smoothstep(.36, select(.72, 1., veil), n + .22 * inside);
+        if veil { sprite.a *= soft_depth(in, .4 * in.plume.y) * saturate(length(in.view_dir) / (.7 * in.plume.y + .3) - .3); }
     } else {
         sprite.a = 1. - smoothstep(.2,.5,distance(in.local_uv,vec2(.5)));
     }
