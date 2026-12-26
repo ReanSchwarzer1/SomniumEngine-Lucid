@@ -45,6 +45,7 @@ pub mod mesh_blend;
 pub mod skin_scatter;
 pub mod smaa;
 pub mod spd;
+pub mod star;
 pub mod storm;
 pub mod taa;
 pub mod terrain_clipmap;

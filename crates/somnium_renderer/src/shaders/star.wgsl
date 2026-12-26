@@ -1,0 +1,147 @@
+// The broken star's pass (`pass/star.rs`; Sunscar, 25-26 Dec 2026; `TimeOfDay.sun_wreck` 4). Its body and the torn piece
+// are dear and change over minutes, so they are drawn into a sheet of their own, one small tile a frame. Each frame lays
+// the sheet on the sky with all that moves drawn live over it: the boiling core, the ring, the energy that streams off,
+// the glare. That is after shading has drawn the sky and before the clouds, which so cover it, as the land does. Nothing
+// here lights the land.
+
+//!include "sky_star.wgsl"
+//!include "fog_beyond.wgsl"
+
+struct StarView {
+    /// Camera-relative, jittered as the frame is (TAA resolves its edges).
+    view_proj: mat4x4<f32>,
+    camera_pos: vec3<f32>,
+    /// Seconds.
+    time: f32,
+    sun_dir: vec3<f32>,
+    /// The body's width on the sky, degrees.
+    size_deg: f32,
+    /// The light the air leaves the sun, its brightest channel 1.
+    tint: vec3<f32>,
+    /// The rocks' field from end to end, degrees.
+    span_deg: f32,
+    rocks: f32,
+    bolts: f32,
+    /// The sheet's size, texels.
+    sheet: vec2<f32>,
+    /// The exposure set by hand, and whether the eye's own (`metered`) stands in its place.
+    exposure: f32,
+    auto_exposure: f32,
+    pad: vec2<f32>,
+}
+
+struct VolumetricRange {
+    a: vec4<f32>,
+    b: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> view: StarView;
+@group(0) @binding(1) var sheet_tex: texture_2d<f32>;
+@group(0) @binding(2) var sheet_samp: sampler;
+@group(0) @binding(3) var scene_depth: texture_depth_2d;
+@group(0) @binding(4) var env_cube: texture_cube<f32>;
+@group(0) @binding(5) var env_samp: sampler;
+@group(0) @binding(6) var volumetrics: texture_3d<f32>;
+@group(0) @binding(7) var volumetric_samp: sampler;
+@group(0) @binding(8) var<uniform> volumetric_range: VolumetricRange;
+/// `[0]`: what the last frame's light was multiplied by.
+@group(0) @binding(9) var<storage, read> metered: array<f32, 2>;
+
+/// The sheet's middle and half its size, body radii: the body and the torn piece, no more.
+const SHEET_AT: vec2<f32> = vec2<f32>(0.62, -0.22);
+const SHEET_HALF: vec2<f32> = vec2<f32>(1.80, 1.26);
+
+@vertex
+fn vs_sheet(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(select(-1.0, 3.0, vid == 1u), select(-1.0, 3.0, vid == 2u), 0.0, 1.0);
+}
+
+@fragment
+fn fs_sheet(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = SHEET_AT + (at.xy / view.sheet * 2.0 - 1.0) * vec2<f32>(1.0, -1.0) * SHEET_HALF;
+    let s = star_ray(p, view.time / 60.0);
+    // Each ray's light is held, or one hot texel whitens its neighbours and the edge crawls. Premultiplied.
+    return vec4<f32>(min(s.light, vec3<f32>(9.0)), s.cover);
+}
+
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    /// Body radii from its middle, x right, y up.
+    @location(0) p: vec2<f32>,
+    @location(1) ray: vec3<f32>,
+    /// The sky's luminance beside it, cd/m2.
+    @location(2) @interpolate(flat) sky: f32,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VOut {
+    let corner = vec2<f32>(select(-1.0, 1.0, vid == 1u || vid > 3u), select(-1.0, 1.0, vid == 2u || vid == 3u || vid == 5u));
+    let right = normalize(cross(view.sun_dir, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(1e-5, 0.0, 0.0));
+    let up = cross(right, view.sun_dir);
+    var out: VOut;
+    out.p = corner * 4.5;
+    // On the plane a unit away the body's radius is its half width's tangent.
+    let unit = tan(radians(0.5 * view.size_deg));
+    out.ray = view.sun_dir + (right * out.p.x + up * out.p.y) * unit;
+    // A direction, not a point: at infinity whatever the projection's far plane.
+    out.clip = view.view_proj * vec4<f32>(out.ray, 0.0);
+    out.clip.z = 0.5 * out.clip.w;
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let left = textureSampleLevel(env_cube, env_samp, normalize(view.sun_dir - 0.40 * right + 0.08 * up), 2.0).rgb;
+    let beside = textureSampleLevel(env_cube, env_samp, normalize(view.sun_dir + 0.40 * right + 0.08 * up), 2.0).rgb;
+    out.sky = 0.5 * dot(left + beside, luma);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    // How wide a pixel is here, body radii.
+    let px = max(length(vec4<f32>(dpdx(in.p), dpdy(in.p))) * 0.7071, 1e-5);
+    let along_x = dpdx(in.p);
+    let along_y = dpdy(in.p);
+    // Reversed depth: 0 is the sky.
+    if textureLoad(scene_depth, vec2<i32>(in.clip.xy), 0) > 0.0 {
+        discard;
+    }
+    // The sheet over the pixel's own breadth: four taps, enough to four texels a pixel.
+    // ponytail: no mips; a view that shows the body under some 80 pixels wide would want them.
+    var s = vec4<f32>(0.0);
+    let on_sheet = in.p - SHEET_AT;
+    if abs(on_sheet.x) < SHEET_HALF.x && abs(on_sheet.y) < SHEET_HALF.y {
+        for (var k = 0; k < 4; k = k + 1) {
+            let q = on_sheet + along_x * (f32(k & 1) - 0.5) * 0.5 + along_y * (f32((k >> 1u) & 1) - 0.5) * 0.5;
+            s += 0.25 * textureSampleLevel(sheet_tex, sheet_samp, q / SHEET_HALF * vec2<f32>(0.5, -0.5) + 0.5, 0.0);
+        }
+    }
+    let low = 1.0 - smoothstep(0.03, 0.30, view.sun_dir.y);
+    // As bright to the eye at every hour, and always the brightest thing in its sky.
+    let exposure = select(view.exposure, metered[0], view.auto_exposure > 0.5);
+    let level = clamp(STAR_LEVEL / max(exposure, 1e-9), 3.0 * in.sky, 34.0 * in.sky);
+    let lived = star_live(in.p, Star(s.rgb, s.a), view.time, view.span_deg / max(view.size_deg, 0.1), i32(view.rocks), px, 0.85 * (1.0 - low));
+    var light = min(lived.light, vec3<f32>(9.0));
+    if view.bolts > 0.5 && low > 0.0 && dot(in.p, in.p) < 20.0 {
+        light += vec3<f32>(1.0, 0.70, 0.42) * star_bolts(in.p, view.time, i32(view.bolts), px) * 0.12 * low * (1.0 - 0.8 * lived.cover);
+    }
+    light *= level * mix(vec3<f32>(1.0), view.tint, 0.6 * low);
+    // By day the air before it is as bright as the sky: little of that is hidden. By night no star shines through it.
+    var cover = lived.cover * mix(0.55, 0.95, low);
+    // Low down the air lies thicker in front of it.
+    let dir = normalize(in.ray);
+    let air = mix(0.55, 1.0, smoothstep(-0.02, 0.14, dir.y));
+    light *= air;
+    cover *= air;
+    // A fog with a top (a valley's, a dust storm's, a whiteout) hides it as shading lets it hide the sky.
+    if volumetric_range.a.x > 0.0 && volumetric_range.b.x > volumetric_range.a.w {
+        let slices = f32(textureDimensions(volumetrics).z);
+        let uv = in.clip.xy / vec2<f32>(textureDimensions(scene_depth));
+        let through = textureSampleLevel(volumetrics, volumetric_samp, vec3<f32>(uv, 1.0 - 0.5 / slices), 0.0).a
+            * exp(-fog_depth_beyond(dir, 1.0e6));
+        light *= through;
+        cover *= through;
+    }
+    // The target holds no more than 65,504, and its sky is under this already.
+    return vec4<f32>(min(light, vec3<f32>(40000.0)), cover);
+}
+
+/// The middle of its face, after the exposure.
+const STAR_LEVEL: f32 = 1.6;

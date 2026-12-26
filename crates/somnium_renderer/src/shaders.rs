@@ -137,6 +137,10 @@ impl Shaders {
             "sky_planet.wgsl",
             // 12 Nov 2026: the sun seen through the Lid's wreck (TimeOfDay sun_wreck; Sunscar).
             "sky_sun.wgsl",
+            // 25 Dec 2026: the broken star (sun_wreck 4), its own pass (Sunscar).
+            "sky_star.wgsl",
+            "star.wgsl",
+            "fog_beyond.wgsl",
             "skinning.wgsl",
             "atmosphere_lut.wgsl",
             "auto_exposure.wgsl",
@@ -640,6 +644,7 @@ mod tests {
             "sky_eye.wgsl",
             "sky_planet.wgsl",
             "sky_sun.wgsl",
+            "fog_beyond.wgsl",
             "shading.wgsl",
             "terrain_morph.wgsl",
             "froxel_depth.wgsl",

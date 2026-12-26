@@ -1251,8 +1251,12 @@ fn time_of_day_schema() -> ComponentSchema {
             night_aurora { min: 0.0, max: 1.0, step: 0.01, precision: 2, group: "Night Sky", display_name: "Aurora" },
             night_halo_road { min: 0.0, max: 1.0, step: 0.01, precision: 2, group: "Night Sky", display_name: "Halo Road" },
             night_thread { min: 0.0, max: 1.0, step: 0.01, precision: 2, group: "Night Sky", display_name: "Thread" },
-            sun_wreck { min: -1, max: 2, group: "Sun", display_name: "Broken Sun (-1 whole, 0 cut, 1 shards, 2 bars)" },
+            sun_wreck { min: -1, max: 4, group: "Sun", display_name: "Broken Sun (-1 whole, 0 cut, 1 shards, 2 bars, 3 disc, 4 star)" },
             sun_wreck_span_deg { min: 0.5, soft_max: 12.0, step: 0.1, precision: 1, unit: "deg", group: "Sun", display_name: "Shards' Span" },
+            sun_body_deg { min: 0.5, max: 40.0, soft_max: 16.0, step: 0.1, precision: 1, unit: "deg", group: "Sun", display_name: "Star's Width" },
+            sun_rocks_span_deg { min: 0.5, max: 80.0, soft_max: 45.0, step: 0.5, precision: 1, unit: "deg", group: "Sun", display_name: "Star's Rocks' Span" },
+            sun_rocks { min: 0, max: 200, group: "Sun", display_name: "Star's Rocks" },
+            sun_bolts { min: 0, max: 24, group: "Sun", display_name: "Star's Bolts" },
         }
     }
 }

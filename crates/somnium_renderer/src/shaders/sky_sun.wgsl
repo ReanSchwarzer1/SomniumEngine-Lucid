@@ -255,6 +255,10 @@ fn low_sun_lift(disc: vec3<f32>, floor_lum: f32) -> f32 {
 /// shards' span on the sky (0 or 2: the 12 Nov design's two degrees). Radiance, cd/m2.
 fn fragmented_sun(dir: vec3<f32>, sun_dir: vec3<f32>, radius: f32, lux: vec3<f32>, beside: vec3<f32>, pole: vec3<f32>,
                   time: f32, variant: i32, floor_lum: f32, span_deg: f32) -> vec3<f32> {
+    // Form 4 is a pass of its own (`star.wgsl`), laid over this sky.
+    if variant == 4 {
+        return vec3<f32>(0.0);
+    }
     let c = dot(dir, sun_dir);
     // Nothing reaches past seven degrees (form 3's trail and glare: nine).
     if c < select(0.99254, 0.98769, variant == 3) {

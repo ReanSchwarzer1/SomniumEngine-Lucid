@@ -122,11 +122,20 @@ pub struct TimeOfDayComponent {
     pub night_thread: f32,
     /// The sun seen through the Lid's wreck (Sunscar): -1 the whole disc (the default); 0 the cut sun (a degree wide,
     /// cut into three or four pieces by drifting lanes); 1 five shards; 2 the true-size sun crossed by two bars, which
-    /// take 30% of its light. Its debris ring lights the night. `SOMNIUM_SUN_FORM` overrides it.
+    /// take 30% of its light; 3 a disc with three bites; 4 the star, degrees wide, its shell broken open (`sun_body_deg`). Its debris ring lights the night. `SOMNIUM_SUN_FORM` overrides it.
     pub sun_wreck: i32,
     /// How wide the five shards (form 1) spread on the sky, degrees: 2 was the 12 Nov design. The shards scale with it;
     /// their light on the ground, the dust's glow round them and the shadows' softness stay as they are.
     pub sun_wreck_span_deg: f32,
+    /// The broken star (form 4): its body's width on the sky, degrees. The light it casts is the clock's whatever this
+    /// says, and the shadows keep a small sun's edges.
+    pub sun_body_deg: f32,
+    /// How far the star's rocks lie from end to end, degrees.
+    pub sun_rocks_span_deg: f32,
+    /// How many rocks.
+    pub sun_rocks: i32,
+    /// How many places a bolt can spring from; about a quarter are alight at a time. 0 none.
+    pub sun_bolts: i32,
 }
 
 impl Component for TimeOfDayComponent {}
@@ -158,6 +167,10 @@ impl Default for TimeOfDayComponent {
             night_thread: 0.0,
             sun_wreck: -1,
             sun_wreck_span_deg: 2.0,
+            sun_body_deg: 10.5,
+            sun_rocks_span_deg: 33.0,
+            sun_rocks: 76,
+            sun_bolts: 14,
         }
     }
 }
