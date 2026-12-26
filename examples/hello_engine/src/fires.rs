@@ -322,7 +322,8 @@ impl Fires {
                 } else if drift.length() < 0.25 { drift.try_normalize().unwrap_or(glam::Vec2::X) * 0.25 } else { drift };
                 emitter.velocity_bias = [drift.x, 0.0, drift.y];
                 if smoke_plume() {
-                    emitter.tip_tint = glare * SMOKE_GLARE;
+                    // One body: what its fire's candela give it, and half as much for the flame being nearer than its lamp (three times was a second flame, s12).
+                    emitter.tip_tint = glare * 1.5;
                 } else if smoke_by_fire() {
                     emitter.tip_tint = glare * SMOKE_GLARE;
                     emitter.velocity_bias = (Vec3::from(emitter.velocity_bias) + smoke_sway(time + fire.seed * 60.0)).to_array();
@@ -654,7 +655,7 @@ fn burn_book(
     });
     let (mut smoke, mut embers) = (None, None);
     if open {
-        let column = child(world, "fire: smoke", Vec3::Y * height * 0.75, Some(smoke_emitter(radius, seed, roofed)), None);
+        let column = child(world, "fire: smoke", Vec3::Y * height * 0.5, Some(smoke_emitter(radius, seed, roofed)), None);
         // A spark is a speck of burning wood at 1,600-1,800 K cooling to 1,000 K as it rises: a 5 mm sprite carries a
         // 1 mm speck's light, drawn as the streak a 1/60 s shutter makes.
         let (hot, warm, cool) = (blackbody(1750.0) * 2500.0, blackbody(1350.0) * 600.0, blackbody(1050.0) * 60.0);

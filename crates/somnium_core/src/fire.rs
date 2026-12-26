@@ -142,6 +142,24 @@ impl Flame {
     pub fn open(&self) -> bool {
         self.kind.open()
     }
+
+    /// A fire burns off the coals its model draws: from their top, and from their middle unless the bed is a long one with
+    /// room for others. The made tongues' own middle stood 8 cm off a brazier's coals, and the glow lay buried in them.
+    fn lie_on(&mut self, beds: &[(glam::Vec3, glam::Vec3)]) {
+        let Some((low, high)) = beds.iter().find(|(low, high)| {
+            self.open()
+                && (low.x..=high.x).contains(&self.base.x)
+                && (low.z..=high.z).contains(&self.base.z)
+                && (high.y - self.base.y).abs() < 0.3
+        }) else {
+            return;
+        };
+        let half = (*high - *low) * 0.5;
+        if half.x.max(half.z) <= 2.5 * self.radius {
+            (self.base.x, self.base.z) = (low.x + half.x, low.z + half.z);
+        }
+        self.base.y = self.base.y.max(high.y);
+    }
 }
 
 /// An entity whose mesh was a made flame: it is not drawn, and the shell burns these in its place.
@@ -171,9 +189,33 @@ pub fn scene_flames(scene: &somnium_asset::LoadedScene) -> HashMap<u32, Arc<[Fla
             continue;
         };
         let positions: Vec<glam::Vec3> = mesh.vertices.iter().map(|v| glam::Vec3::from(v.position)).collect();
-        out.insert(index as u32, flames_of_kind(&positions, &mesh.indices, FlameKind::from_material(material)).into());
+        let mut flames = flames_of_kind(&positions, &mesh.indices, FlameKind::from_material(material));
+        if std::env::var("SOMNIUM_FIRE_BOOKS").as_deref() == Ok("1") {
+            // The beds of coals this model draws, in this node's space.
+            let beds: Vec<(glam::Vec3, glam::Vec3)> = scene
+                .nodes
+                .iter()
+                .filter(|n| n.material_index.and_then(|m| scene.materials.get(m)).is_some_and(|m| is_coal_material(&m.name)))
+                .filter_map(|n| {
+                    let to_flame = node.transform.inverse() * n.transform;
+                    scene.meshes.get(n.mesh_index?)?.vertices.iter().map(|v| to_flame.transform_point3(glam::Vec3::from(v.position))).fold(None, |b, p| {
+                        let (low, high) = b.unwrap_or((p, p));
+                        Some((low.min(p), high.max(p)))
+                    })
+                })
+                .collect();
+            for flame in &mut flames {
+                flame.lie_on(&beds);
+            }
+        }
+        out.insert(index as u32, flames.into());
     }
     out
+}
+
+/// Whether a material is a fire's bed: `br_coal`, `cr_coal`, `kr_ember`, `embers`.
+fn is_coal_material(name: &str) -> bool {
+    ["coal", "ember", "embers"].iter().any(|end| name.ends_with(end))
 }
 
 /// The flames in a made-flame mesh: each teardrop (the triangles that share corners) is a tongue; a lantern's or a
@@ -450,6 +492,14 @@ mod tests {
 
     #[test]
     fn a_material_names_its_kind_and_a_named_open_kind_joins_short_tongues() {
+        // On its coals: Glenhal's gate brazier, and a tongue on a long hearth, which stays where it is but for its height.
+        let mut fire = Flame { base: glam::Vec3::new(-0.05, 1.05, -0.06), height: 0.4, radius: 0.22, tongues: 5, kind: FlameKind::Brazier };
+        fire.lie_on(&[(glam::Vec3::new(-0.34, 0.99, -0.34), glam::Vec3::new(0.34, 1.09, 0.34))]);
+        assert!((fire.base - glam::Vec3::new(0.0, 1.09, 0.0)).length() < 1e-5, "{fire:?}");
+        fire.base = glam::Vec3::new(0.5, 0.0, 0.0);
+        fire.lie_on(&[(glam::Vec3::new(-2.0, 0.0, -0.3), glam::Vec3::new(2.0, 0.1, 0.3))]);
+        assert_eq!(fire.base, glam::Vec3::new(0.5, 0.1, 0.0));
+        assert!(is_coal_material("br_coal") && is_coal_material("kr_ember") && !is_coal_material("ru_timber"));
         assert!(is_flame_material("kp_flame") && is_flame_material("kp_flame_forge") && !is_flame_material("kp_flame_x"));
         assert_eq!(FlameKind::from_material("kp_flame_bonfire"), Some(FlameKind::Bonfire));
         assert_eq!(FlameKind::from_material("kp_flame"), None);

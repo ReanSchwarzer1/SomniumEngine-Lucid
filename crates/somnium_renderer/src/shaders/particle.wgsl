@@ -164,15 +164,6 @@ fn flame_noise(p: vec2<f32>) -> f32 {
     let i = floor(p); let f = fract(p); let u = f * f * (3. - 2. * f);
     return mix(mix(flame_hash(i), flame_hash(i + vec2(1., 0.)), u.x), mix(flame_hash(i + vec2(0., 1.)), flame_hash(i + vec2(1., 1.)), u.x), u.y);
 }
-fn slope_noise(p: vec2<f32>) -> f32 {
-    let i = floor(p); let f = fract(p); let u = f * f * f * (f * (f * 6. - 15.) + 10.);
-    var d: array<f32, 4>;
-    for (var k = 0u; k < 4u; k++) {
-        let c = vec2(f32(k & 1u), f32(k >> 1u)); let a = 6.2831853 * plume_hash(i + c);
-        d[k] = dot(vec2(cos(a), sin(a)), f - c);
-    }
-    return mix(mix(d[0], d[1], u.x), mix(d[2], d[3], u.x), u.y);
-}
 // ── Sunscar's fire, 19 Nov 2026 (design/fire/FIRE.md) ─────────────────────────────────────────────────────────────
 // A blackbody from 800 to 2,200 K in steps of 100 K (Planck through the CIE 1931 observer; the game's
 // tools/fire/fire_book.py): its colour in linear Rec.709 at unit luminance, and its luminance's log2 in cd/m2.
@@ -199,8 +190,11 @@ fn blackbody_cd(t: f32) -> f32 {
 // A fire's own light as an eye fixed on it sees it: when the camera exposes darker than FIRE_EYE_EV (the auto exposure's EV
 // in use, [1]), the fire's own pixels are taken down by the difference; its light on the world is never changed. A night at
 // EV -2 against EV 8 keeps a flame's core white, its edges yellow and orange and its tips red instead of one white blob.
+// By day the other way: the books peak at 1,800 cd/m2 through one thin sheet, a wood fire's own is 5,000 to 20,000 through
+// all of them, so against sunlit ground its flames were a smudge (s12). They may brighten by FIRE_DAY stops, no more.
 const FIRE_EYE_EV: f32 = 8.0;
-fn fire_eye() -> f32 { return exp2(min(metered[1] - FIRE_EYE_EV, 0.0)); }
+const FIRE_DAY: f32 = 2.6;
+fn fire_eye() -> f32 { return exp2(min(metered[1] - FIRE_EYE_EV, FIRE_DAY)); }
 // How far in front of what it meets this fragment is, along the eye's ray, as a 0..1 fade over `reach` metres.
 fn soft_depth(in: Out, reach: f32) -> f32 {
     let far = length(in.view_dir);

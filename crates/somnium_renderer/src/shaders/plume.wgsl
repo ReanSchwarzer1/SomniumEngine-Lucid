@@ -26,6 +26,17 @@ fn plume_noise(p: vec2<f32>) -> f32 {
         mix(plume_hash(i + vec2(0., 1.)), plume_hash(i + vec2(1., 1.)), u.x), u.y);
 }
 
+// Slopes at the lattice's points, not heights, whose cells showed as squares in thin smoke and mist. About -0.7 to 0.7.
+fn slope_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p); let f = fract(p); let u = f * f * f * (f * (f * 6. - 15.) + 10.);
+    var d: array<f32, 4>;
+    for (var k = 0u; k < 4u; k++) {
+        let c = vec2(f32(k & 1u), f32(k >> 1u)); let a = 6.2831853 * plume_hash(i + c);
+        d[k] = dot(vec2(cos(a), sin(a)), f - c);
+    }
+    return mix(mix(d[0], d[1], u.x), mix(d[2], d[3], u.x), u.y);
+}
+
 // Where the smoke of age `a` is. It leaves at `rise`, slows as it draws in still air, and takes up the wind within a
 // second; each breath of it left a little to one side of the last and keeps going there, so the column winds.
 fn plume_way(p: Plume, a: f32) -> PlumePoint {
@@ -95,7 +106,7 @@ fn plume_eddies(t: f32, s: f32, turn: f32, clock: f32, seed: f32, fine: f32) -> 
         // lattice of none is seen.
         var n = 0.; var gain = .5; var size = 1.25;
         for (var o = 0; o < 5; o++) {
-            let v = plume_noise(q * size + f32(o) * 9.7);
+            let v = saturate(.5 + 1.15 * slope_noise(q * size + f32(o) * 9.7));
             let heap = 1. - sqrt((2. * v - 1.) * (2. * v - 1.) + .012) * 1.35;
             let keep = select(1., fine, o >= 3);
             n += gain * mix(.52, mix(v, 1. - heap, .55), keep);
