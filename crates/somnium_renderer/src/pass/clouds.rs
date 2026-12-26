@@ -224,7 +224,8 @@ struct CloudParams {
     planet_light: [f32; 4],
     /// Metres the cloud noise has risen through the layer (`CloudPass::advance_wind`): the field's slow churn.
     churn: f32,
-    _churn_pad0: f32,
+    /// The cut of a thin sky's scraps, 0..1: only heaps, gone as the field fills.
+    thin: f32,
     _churn_pad1: f32,
     _churn_pad2: f32,
     /// The air and the height fog past the froxel volume (`CloudPass::haze`).
@@ -1469,7 +1470,7 @@ impl CloudPass {
                 planet_direction: self.planet[0],
                 planet_light: self.planet[1],
                 churn: self.churn,
-                _churn_pad0: 0.0,
+                thin: thin_sky(self.heap, self.settings.coverage.clamp(0.0, 3.0)),
                 _churn_pad1: 0.0,
                 _churn_pad2: 0.0,
                 haze_a: self.haze[0],
@@ -1832,9 +1833,24 @@ fn shadow_uniform_for(enabled: bool, settings: CloudSettings, camera_pos: glam::
     }
 }
 
+/// How far `slab_density` cuts a heap where the field's cover is thin: whole in a sky of up to 0.60, nothing from 0.85 and
+/// nothing on an unheaped deck.
+fn thin_sky(heap: f32, coverage: f32) -> f32 {
+    let full = ((coverage - 0.60) / 0.25).clamp(0.0, 1.0);
+    heap.clamp(0.0, 1.0) * (1.0 - full * full * (3.0 - 2.0 * full))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_thin_heaped_sky_is_cut() {
+        assert_eq!(thin_sky(0.0, 0.45), 0.0);
+        assert_eq!(thin_sky(1.0, 0.45), 1.0);
+        assert_eq!((thin_sky(1.0, 0.85), thin_sky(1.0, 3.0)), (0.0, 0.0));
+        assert!((0..30).all(|i| thin_sky(1.0, 0.1 * i as f32) >= thin_sky(1.0, 0.1 * (i + 1) as f32)));
+    }
 
     #[test]
     fn params_keep_rust_and_wgsl_uniform_alignment() {
