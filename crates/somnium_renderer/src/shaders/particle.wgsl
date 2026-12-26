@@ -207,19 +207,30 @@ fn book_texel(index: i32, frame: u32, band0: u32, cols: u32, cell: vec2<f32>, uv
     let origin = vec2(f32(frame % cols), f32(frame / cols + band0)) * cell;
     return textureSampleLevel(textures[index], sprite_sampler, origin + clamp(uv, vec2(.002), vec2(.998)) * cell, lod);
 }
-// Voronoi cells for the coal bed: the nearest and second-nearest feature and the nearest cell's id.
-fn coal_cells(p: vec2<f32>) -> vec3<f32> {
+// The coal bed's lumps: cells in space, not on a plane, so they keep their shape on a slope and on a log.
+struct Coal { away: vec3<f32>, edge: f32, id: f32 } // from the lump's middle; to its neighbour, 0 in the gap
+fn coal_hash(p: vec3<f32>) -> vec3<f32> {
+    return fract(sin(vec3(dot(p, vec3(127.1, 311.7, 74.7)), dot(p, vec3(269.5, 183.3, 246.1)), dot(p, vec3(113.5, 271.9, 124.6)))) * 43758.5453);
+}
+fn coal_cells(p: vec3<f32>) -> Coal {
     let i = floor(p);
-    var d1 = 8.0; var d2 = 8.0; var id = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let c = i + vec2(f32(x), f32(y));
-            let h = vec2(flame_hash(c), flame_hash(c + vec2(17.3, 5.1)));
-            let d = distance(p, c + 0.15 + 0.7 * h);
-            if d < d1 { d2 = d1; d1 = d; id = flame_hash(c + vec2(3.7, 9.2)); } else if d < d2 { d2 = d; }
-        }
+    var d1 = 8.0; var d2 = 8.0; var out = Coal(vec3(0.), 0., 0.);
+    for (var n = 0; n < 27; n++) {
+        let c = i + vec3(f32(n % 3), f32(n / 3 % 3), f32(n / 9)) - 1.;
+        let h = coal_hash(c); let v = p - (c + 0.1 + 0.8 * h); let d = length(v);
+        if d < d1 { d2 = d1; d1 = d; out.away = v; out.id = fract(h.x * 7. + h.y); } else if d < d2 { d2 = d; }
     }
-    return vec3(d1, d2, id);
+    out.edge = d2 - d1;
+    return out;
+}
+fn coal_noise(p: vec3<f32>) -> f32 {
+    let i = floor(p); let f = fract(p); let u = f * f * (3. - 2. * f);
+    var sum = 0.;
+    for (var n = 0; n < 8; n++) {
+        let c = vec3(f32(n & 1), f32((n >> 1u) & 1), f32(n >> 2u));
+        let w = mix(1. - u, u, c); sum += coal_hash(i + c).x * w.x * w.y * w.z;
+    }
+    return sum;
 }
 
 // One pixel's angle, radians: the view-projection's second row is as long as the projection's own.
@@ -294,7 +305,7 @@ fn pixel_angle() -> f32 {
     }
     if (p.flags & 64u) != 0u {
         // Its own depth for the fragment, then nearer than anything it may lie on, or the logs would hide it.
-        out.plume = vec4(out.position.z / out.position.w, p.position);
+        out.plume = vec4(out.position.z, p.position - pview.camera_pos);
         out.flutter = p.size;
         out.position.z *= out.position.w / max(out.position.w - p.size, out.position.w * .2);
     }
@@ -326,8 +337,6 @@ struct Fragment {
     // Derivatives first, in uniform control flow: a book's level of detail.
     let duv_x = dpdx(in.local_uv);
     let duv_y = dpdy(in.local_uv);
-    let ray_x = dpdx(in.view_dir);
-    let ray_y = dpdy(in.view_dir);
     if (in.flags & 32u) != 0u && in.texture_index >= 0 {
         // A flame's card from its simulated book (bit 5): frame A carried forward along its motion and frame B back,
         // blended; luminance from R, colour from the temperature in G through a blackbody, at the book's peak
@@ -403,52 +412,58 @@ struct Fragment {
         // glows only at their feet and ends raggedly where the flame no longer reaches them.
         let hot = in.colour.x; let fade = clamp(in.colour.y, 0., 1.); let seed = in.colour.z; let clock = in.colour.w;
         let px = vec2<i32>(in.position.xy);
-        let hit = in.view_dir * (in.plume.x / max(textureLoad(scene_depth, px, 0), 1e-9));
-        let hit_x = (in.view_dir + ray_x) * (in.plume.x / max(textureLoad(scene_depth, px + vec2(1, 0), 0), 1e-9));
-        let hit_y = (in.view_dir + ray_y) * (in.plume.x / max(textureLoad(scene_depth, px + vec2(0, 1), 0), 1e-9));
-        var normal = normalize(cross(hit_y - hit, hit_x - hit) + vec3(0., 1e-9, 0.));
+        // The eye's ray to the plane one metre off, even across the picture; all from the eye, for a place in the world is
+        // only good to 2 mm this far out.
+        let ray = in.view_dir * in.position.w;
+        let hit = ray * (in.plume.x / max(textureLoad(scene_depth, px, 0), 1e-9));
+        // The surface's slope from the nearer neighbour on each axis, or a log's edge would tilt the coals beside it.
+        let dx = dpdx(ray); let dy = dpdy(ray);
+        let right = (ray + dx) * (in.plume.x / max(textureLoad(scene_depth, px + vec2(1, 0), 0), 1e-9)) - hit;
+        let left = hit - (ray - dx) * (in.plume.x / max(textureLoad(scene_depth, px - vec2(1, 0), 0), 1e-9));
+        let below = (ray + dy) * (in.plume.x / max(textureLoad(scene_depth, px + vec2(0, 1), 0), 1e-9)) - hit;
+        let above = hit - (ray - dy) * (in.plume.x / max(textureLoad(scene_depth, px - vec2(0, 1), 0), 1e-9));
+        var normal = normalize(cross(select(above, below, dot(below, below) < dot(above, above)),
+            select(left, right, dot(right, right) < dot(left, left))) + vec3(0., 1e-9, 0.));
         if dot(normal, hit) > 0. { normal = -normal; }
-        let world = pview.camera_pos + hit;
-        let at = world - in.plume.yzw;
+        let at = hit - in.plume.yzw;
         let reach = in.flutter * .5;
         let radius = length(at.xz) / reach;
         let high = at.y / reach;
-        // On the logs the pattern climbs with them.
-        let q0 = at.xz + at.y * vec2(.31, .83);
-        let rag = flame_noise(q0 * 34. + seed) * .6 + flame_noise(q0 * 90. + seed) * .4;
+        let place = at + seed * vec3(3.1, 1.7, 2.3);
+        let grain = coal_noise(place / .004);
+        let crumb = coal_noise(place / .011);
+        let broad = coal_noise(place / .05);
+        let rag = crumb * .6 + broad * .4;
         let on_log = smoothstep(.08, .16, high);
-        // A log scorches over a hand's breadth before it is char.
-        let coverage = (1. - smoothstep(0., mix(.1, .45, on_log), radius - .84 - .16 * rag + .34 * on_log))
-            * (1. - smoothstep(0., .4, high - 1.2 - .5 * rag)) * smoothstep(-.6, -.5, high);
-        if coverage <= 0. { discard; }
-        // Lumps of 3 cm, warped so no edge runs straight; on a log the char's own finer cracks.
-        let warp = vec2(flame_noise(q0 * 31. + seed), flame_noise(q0 * 31. + seed + 7.3)) - .5;
-        let q = q0 / mix(.032, .018, on_log) + seed * 17. + warp * .9;
-        let c = coal_cells(q);
-        let c2 = coal_cells(q * 2.7 + 5.1);
-        let edge = c.y - c.x;
-        let gap = 1. - smoothstep(.02, .22, edge);
-        let breath = 1. + .05 * sin(clock * .45 * 6.2831853 + c.z * 6.2831853) + .03 * sin(clock * 1.7 + c.z * 40.);
-        // The middle glows, the rim is dying; a lump in four is hot right through, the rest only where they touch.
-        let draught = 1. - smoothstep(.35, 1.05, radius + .35 * (flame_noise(q * .45 + seed * 3.) - .5));
-        let through = smoothstep(.45, .9, c.z) * draught;
-        let glow = max(gap * draught, through * (.75 + .25 * c2.z)) * (1. - smoothstep(.04, .3, high));
+        // A log scorches over a hand's breadth before it is char. Below the coals only what faces up is bed: not the bowl.
+        let coverage = (1. - smoothstep(0., mix(.1, .45, on_log), radius - .93 - .14 * rag + .43 * on_log))
+            * (1. - smoothstep(0., .4, high - 1.2 - .5 * rag)) * smoothstep(-.6, -.5, high)
+            * max(smoothstep(.15, .35, normal.y), smoothstep(-.03, .03, high));
+        // Lumps of 3.5 cm, their edges broken; the char on a log cracks finer.
+        let lump = coal_cells(place / .035 + (vec3(broad, crumb, grain) - .5) * vec3(.7, .5, .3));
+        let whole = smoothstep(0., .32, lump.edge);
+        // Each lump is round: its sides turn away from its middle, its gaps are deep.
+        let side = lump.away - normal * dot(lump.away, normal);
+        let turned = normalize(normal + side * (1.5 - .6 * on_log) + (vec3(crumb, grain, broad) - .5) * .5);
+        // Ash: a dull grey powder, crumbled, on what faces up, thick toward the rim where the fire has been.
+        let ash = smoothstep(.45, .66, .4 * broad + .35 * crumb + .25 * grain + .22 * smoothstep(.3, 1., radius) - .06)
+            * smoothstep(.2, .75, turned.y) * (1. - .75 * on_log);
+        // The middle glows in patches, most where lumps touch; the rim is dying.
+        let draught = 1. - smoothstep(.35, 1.15, radius + .8 * (coal_noise(place / .09) - .5));
+        let patchy = smoothstep(.4, .8, .45 * crumb + .45 * lump.id + .3 * draught);
+        let breath = 1. + .05 * sin(clock * .45 * 6.2831853 + lump.id * 6.2831853) + .03 * sin(clock * 1.7 + lump.id * 40.);
+        let glow = draught * mix(1., patchy, .35 + .65 * whole) * (.55 + .45 * grain) * (1. - .75 * ash) * (1. - smoothstep(.04, .3, high));
         let temperature = mix(760., hot + 90., glow) * breath;
         var rgb = blackbody_rgb(temperature) * (.9 * glow * blackbody_cd(temperature) * fade * fire_eye());
-        // What is not hot is seen by light: black char, and grey ash in flakes on the lumps' tops, thick toward the rim.
-        let flakes = smoothstep(.5, .75, .5 * c2.z + .5 * rag + .3 * smoothstep(.4, 1., radius));
-        let ashen = flakes * smoothstep(.15, .7, normal.y) * smoothstep(.05, .3, edge) * (1. - .9 * glow) * (1. - .8 * on_log);
-        let albedo = mix(vec3(.042, .039, .037), vec3(.42, .43, .44) * (.6 + .6 * c2.z), ashen);
-        // Each lump is a dome: its sides turn away from the flame over the middle and from the sky, its gaps are deep.
-        let dome = mix(.35, 1., smoothstep(0., .45, edge));
+        let albedo = mix(vec3(.036, .033, .031) * (.7 + .6 * grain), vec3(.175, .172, .17) * (.65 + .7 * crumb), ash);
         let to_flame = normalize(vec3(0., reach * .7, 0.) - at);
-        var light = vec3(1., .5, .17) * (900. * fade * fire_eye() * (.15 + .85 * max(dot(normal, to_flame), 0.)) * (1. - .5 * min(radius, 1.)));
+        var light = vec3(1., .5, .17) * (900. * fade * fire_eye() * (.15 + .85 * max(dot(turned, to_flame), 0.)) * (1. - .5 * min(radius, 1.)));
         if sky_on.x > 0.5 {
             let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
-            light += sun.color * (max(dot(normal, normalize(sun.direction)), 0.) * sun_seen(world, length(hit)))
-                + up * (3.14159265 * sun.ibl_intensity * (.5 + .5 * normal.y));
+            light += sun.color * (max(dot(turned, normalize(sun.direction)), 0.) * sun_seen(pview.camera_pos + hit, length(hit)))
+                + up * (3.14159265 * sun.ibl_intensity * (.5 + .5 * turned.y));
         }
-        rgb += albedo * light * (.3183099 * dome);
+        rgb += albedo * light * (.3183099 * mix(.25, 1., whole));
         out.colour = vec4(rgb * coverage, coverage);
         out.reactive = vec4(coverage, 0., 0., 0.);
         return out;
