@@ -64,7 +64,8 @@ pub struct PrecipitationSettings {
     pub splash: f32,
     /// 1 when the eye is under a roof: what the picture cannot show above a drop or a splash is taken as covered.
     pub sheltered: f32,
-    /// Flakes only, 0..1: thin glass that turns as it falls and throws the sun and the lamps back in sparks.
+    /// Flakes only, 0..1: thin glass that turns as it falls and throws the sun and the lamps back in sparks; -1: torn,
+    /// burnt scraps, matt, that turn over as they sink.
     pub glass: f32,
 }
 
@@ -461,7 +462,7 @@ impl PrecipitationPass {
                 },
                 flash_pos,
                 flash_color,
-                fallen: [self.fallen.x, self.fallen.y, self.fallen.z, s.glass.clamp(0.0, 1.0)],
+                fallen: [self.fallen.x, self.fallen.y, self.fallen.z, s.glass.clamp(-1.0, 1.0)],
             }),
         );
         if matches!(s.falling, Falling::Rain) && s.splash > 0.0 {

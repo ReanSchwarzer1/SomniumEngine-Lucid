@@ -53,7 +53,7 @@ struct PrecipParams {
     /// Lightning and lamps: xyz where, w 1 if lit; rgb candela.
     flash_pos: array<vec4<f32>, 4>,
     flash_color: array<vec4<f32>, 4>,
-    /// xyz how far the mean drop has fallen, metres (its velocity summed); w 0..1, the flakes are glass.
+    /// xyz how far the mean drop has fallen, metres (its velocity summed); w 0..1, the flakes are glass; below 0, burnt scraps.
     fallen: vec4<f32>,
 }
 
@@ -148,7 +148,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     }
     // Most drops are small and a few are large (Marshall and Palmer); a larger drop falls faster.
     let big = k.x * k.x;
-    let glass = select(0.0, pp.fallen.w, pp.kind > 0.5 && pp.kind < 1.5);
+    let glass = select(0.0, max(pp.fallen.w, 0.0), pp.kind > 0.5 && pp.kind < 1.5);
+    let scrap = pp.fallen.w < 0.0 && pp.kind > 0.5 && pp.kind < 1.5;
     // Rain that stands still in the air is beads, no streaks: many of a millimetre and a few of a centimetre, and what
     // is too small to see far off stays unseen (drawn for its neighbours too, it was a field of white dots: snow).
     let still = select(0.0, 1.0 - smoothstep(0.3, 2.0, length(pp.velocity)), pp.kind < 0.5);
@@ -317,6 +318,31 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         cover = mix(cover, share * mix(0.10, 1.0, fresnel), glass);
     }
 
+    if scrap {
+        // Burnt paper and leaf: a torn flat scrap, matt on both sides, that rocks and turns over as it sinks. Most are crumbs
+        // of a few millimetres; a few are as long as a finger's joint.
+        let long_m = pp.size * mix(0.75, 3.6, pow(k.x, 5.0));
+        let turn = k.y * 6.2832 + pp.time * 0.8 * (k.z - 0.5);
+        let dip = 1.1 * sin(pp.time * mix(0.5, 1.3, h.x) + k.z * 40.0);
+        let spine = vec3<f32>(cos(turn) * cos(dip), sin(dip), sin(turn) * cos(dip));
+        let first = normalize(cross(spine, vec3<f32>(0.03, 1.0, 0.02)));
+        let roll = pp.time * mix(0.6, 2.4, k.x) * select(1.0, -1.0, h.y < 0.5) + k.z * 6.2832;
+        let facing = first * cos(roll) + cross(spine, first) * sin(roll);
+        aside = normalize(cross(spine, toward) + vec3<f32>(1e-4, 0.0, 0.0));
+        let wide_m = long_m * mix(0.45, 0.95, h.z);
+        let seen_m = wide_m * (0.06 + 0.94 * abs(dot(cross(facing, spine), aside)));
+        let pixel_m = pp.pixel_angle * distance;
+        let drawn = max(vec2<f32>(seen_m, long_m), vec2<f32>(1.0, 1.0) * pixel_m);
+        at = here + aside * (side * drawn.x * 0.5) + spine * ((0.5 - end) * drawn.y);
+        pixels = drawn.x / pixel_m;
+        cover = min(seen_m * long_m / (drawn.x * drawn.y) * fold, 1.0) * fade;
+        // Light on whichever face the eye sees; some scraps are burnt through to pale ash.
+        let front = facing * select(1.0, -1.0, dot(facing, toward) > 0.0);
+        let lit_side = max(dot(front, normalize(pp.sun_direction)), 0.0) + 0.25 * max(-dot(front, normalize(pp.sun_direction)), 0.0);
+        radiance = 0.85 * (mix(land, sky, 0.5 + 0.5 * front.y) + sun * lit_side / PRECIP_PI) * mix(0.75, 1.9, pow(k.z, 6.0));
+        glint = 1.0;
+    }
+
     var out: VOut;
     out.clip = pp.view_proj * vec4<f32>(at, 1.0);
     // In fog a flake is lit by the fog all round it, which the env cube does not hold: in a white-out the fog behind
@@ -356,9 +382,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     out.middle = length_m / (length_m + width);
     out.flake = select(0.0, 1.0, (pp.kind > 0.5 && pp.kind < 1.5) || pp.kind > 2.5);
     let pick = hash3(drop * 7u + 3u);
-    out.still = vec2<f32>(select(still, -glass, glass > 0.0), pixels);
+    out.still = vec2<f32>(select(select(still, 2.0, scrap), -glass, glass > 0.0), pixels);
     out.toward = toward;
-    out.aside = select(aside, thrown, glass > 0.0);
+    out.aside = select(select(aside, k * 6.2832, scrap), thrown, glass > 0.0);
     out.sprite = vec2<f32>(pp.extra.z + min(floor(pick.x * pp.extra.w), max(pp.extra.w - 1.0, 0.0)), select(1.0, -1.0, pick.y < 0.5));
     return out;
 }
@@ -455,6 +481,20 @@ fn fs_main(in: VOut) -> FOut {
         if inside <= 0.0 {
             discard;
         }
+        return out;
+    }
+    if in.still.x > 1.5 {
+        // A scrap's torn edge: a round thing pulled out of round by three waves of its own.
+        let p = vec2<f32>(in.across, in.along);
+        let a = atan2(p.y, p.x);
+        let torn = 0.70 + 0.16 * sin(2.0 * a + in.aside.x) + 0.10 * sin(5.0 * a + in.aside.y) + 0.06 * sin(11.0 * a + in.aside.z);
+        let soft = clamp(1.6 / max(in.still.y, 1.0), 0.06, 0.7);
+        let there = min(in.cover, 1.0) * (1.0 - smoothstep(torn - 0.5 * soft, torn + 0.5 * soft, length(p)));
+        if there <= 0.0 {
+            discard;
+        }
+        out.colour = vec4<f32>(in.radiance * there, there);
+        out.reactive = vec4<f32>(clamp(there * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
         return out;
     }
     var radiance = in.radiance;
