@@ -198,8 +198,8 @@ fn blackbody_cd(t: f32) -> f32 {
 }
 // A fire's own light as an eye fixed on it sees it: when the camera exposes darker than FIRE_EYE_EV (the auto exposure's EV
 // in use, [1]), the fire's own pixels are taken down by the difference; its light on the world is never changed. A night at
-// EV -2 against EV 5 keeps a flame's core white, its edges yellow and orange and its tips red instead of one white blob.
-const FIRE_EYE_EV: f32 = 5.0;
+// EV -2 against EV 8 keeps a flame's core white, its edges yellow and orange and its tips red instead of one white blob.
+const FIRE_EYE_EV: f32 = 8.0;
 fn fire_eye() -> f32 { return exp2(min(metered[1] - FIRE_EYE_EV, 0.0)); }
 // How far in front of what it meets this fragment is, along the eye's ray, as a 0..1 fade over `reach` metres.
 fn soft_depth(in: Out, reach: f32) -> f32 {
@@ -343,8 +343,9 @@ struct Fragment {
         let cell = vec2(1. / f32(cols), 1. / f32(rows + down0));
         let frame_px = dims * cell;
         let footprint = max(length(duv_x * frame_px), length(duv_y * frame_px));
-        let lod = max(log2(max(footprint, 1.0e-4)), 0.);
         let small = (in.flags & 512u) != 0u;
+        // An open fire's book is read a little soft (its finest curls showed as fuzz), a candle's sharp.
+        let lod = max(log2(max(footprint, 1.0e-4)), 0.) + select(.8, 0., small);
         let down = clamp(in.flutter, 0., 1.) * select(0., 1., down0 > 0u);
         var y = 0.; var yt = 0.; var blue = 0.;
         for (var band = 0u; band < 2u; band++) {
@@ -363,7 +364,19 @@ struct Fragment {
             yt += (ya * (800. + 1400. * a.g) + yb * (800. + 1400. * b.g)) * share;
             if small && in.local_uv.y > .4 { blue += (book_decode(a.b) * (1. - t) + book_decode(b.b) * t) * share; }
         }
+        if small {
+            // The books keep the blue as a plain block over the wick: a real foot is a cup, narrowing to it.
+            let cup = mix(.26, .07, smoothstep(.84, .99, in.local_uv.y));
+            blue *= 1. - smoothstep(cup - .07, cup + .02, abs(in.local_uv.x - .5));
+        }
         let temperature = yt / max(y, 1.0e-12);
+        if !small {
+            // Folds: the brighter than its surroundings (three mips up) the brighter still, the darker the darker. A real
+            // flame is thin sheets, bright along their folds with clear gaps between tongues; the simulation is a soft cloud.
+            let band0 = select(0u, down0, down > .5);
+            let round = book_decode(book_texel(in.texture_index, fa, band0, cols, cell, in.local_uv, lod + 3.).r);
+            y *= .5 * clamp(pow(y / max(round, 1.0e-7), 1.5), 0., 4.);
+        }
         let gain = in.colour.x * clamp(in.colour.y, 0., 1.) * fire_eye()
             * soft_depth(in, .06);
         var rgb = (y * blackbody_rgb(temperature) + blue * BLUE_FOOT) * gain;

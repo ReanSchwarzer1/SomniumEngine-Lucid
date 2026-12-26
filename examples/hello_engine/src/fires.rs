@@ -492,10 +492,10 @@ fn kind_at(world: &World, mut entity: Entity, flame: &Flame) -> FlameKind {
     flame.kind
 }
 
-/// The book a kind burns from. The forge's and the bonfire's own are a dome and two lumps (26 Dec, off screen): a hearth's
-/// at their size has the tongues.
+/// The book a kind burns from. Off screen, 26 Dec: the hearth's own shows the box of logs it was simulated from as square
+/// blocks at its foot, the forge's is a dome and the bonfire's two lumps; the brazier's, at their size, has the tongues.
 fn book_of(kind: FlameKind) -> FlameKind {
-    if matches!(kind, FlameKind::Forge | FlameKind::Bonfire) { FlameKind::Hearth } else { kind }
+    if matches!(kind, FlameKind::Hearth | FlameKind::Forge | FlameKind::Bonfire) { FlameKind::Brazier } else { kind }
 }
 
 /// A wide fire is no one column: a tall tongue off the middle and lower ones round it, each at its own moment of the book.
@@ -583,8 +583,13 @@ fn burn_book(
         _ => 2.0 * flame.radius * unit / book.bed.width_m.max(1e-3),
     }
     .clamp(0.4, 5.0);
-    // Under the bellows' blast the bed is the fire: its flames are low.
-    let tall = if kind == FlameKind::Forge { 0.45 } else { 1.0 };
+    // The brazier's book is twice as tall as its bed; a hearth's flames keep under the hood, and under the bellows' blast
+    // the bed is the fire: its flames are low.
+    let tall = match kind {
+        FlameKind::Hearth => 0.65,
+        FlameKind::Forge => 0.3,
+        _ => 1.0,
+    };
     let candela = book.intensity_cd * scale * scale;
     let lumens = own.and_then(|light| world.get::<LightComponent>(light).map(|l| l.intensity)).filter(|lumens| *lumens > 0.0);
     // The flame is as bright as its lamp says, within what a flame can be.
@@ -953,7 +958,8 @@ mod tests {
         let flame = |kind| Flame { base: Vec3::ZERO, height: 0.3, radius: 0.2, tongues: 5, kind };
         assert_eq!(kind_at(&world, node, &flame(FlameKind::Brazier)), FlameKind::Forge);
         assert_eq!(kind_at(&world, node, &flame(FlameKind::Candle)), FlameKind::Candle, "a candle in a smithy");
-        assert_eq!(book_of(FlameKind::Forge), FlameKind::Hearth);
+        assert_eq!(book_of(FlameKind::Forge), FlameKind::Brazier);
+        assert_eq!(book_of(FlameKind::Hearth), FlameKind::Brazier);
         assert_eq!(blackbody(500.0), blackbody(1000.0));
     }
 
