@@ -644,7 +644,6 @@ mod tests {
             "sky_eye.wgsl",
             "sky_planet.wgsl",
             "sky_sun.wgsl",
-            "fog_beyond.wgsl",
             "shading.wgsl",
             "terrain_morph.wgsl",
             "froxel_depth.wgsl",
