@@ -3835,6 +3835,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, material.terrain_index >= 0,
                                       (material.flags & 64u) != 0u,
                                       select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), material.terrain_index >= 0));
+            // Soot is black felt: at a low sun it has no gloss. (With it the charcoal by the fire mountain was half as bright as
+            // the sand: b12soot.) Nor has any other ground as rough as it.
+            if snow_dye > 0.0 && snow_params.p7.z <= 0.0 && snow_params.p7.w < 0.3 && surface.roughness > 0.85 {
+                brdf_leaf_card = true;
+            }
         }
     }
 //!else
