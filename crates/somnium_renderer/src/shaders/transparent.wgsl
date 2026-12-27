@@ -167,6 +167,12 @@ struct VOut {
     @location(3) @interpolate(flat) material_id: u32,
 }
 
+/// `SOMNIUM_FROM_EYE` (light_switches.rs; lane engine, 27 Dec 2026, after lane player's patch): the corners of all that is
+/// not terrain are taken from the eye with the origins subtracted FIRST. In world metres 15 km out f32 has steps of 1 mm,
+/// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
+/// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
+const FROM_EYE: bool = false;
+
 @vertex
 fn vs_main(
     @builtin(vertex_index)   v_idx:    u32,
@@ -184,6 +190,10 @@ fn vs_main(
 
     var out: VOut;
     out.clip        = depth_tie_clip(view.view_proj, world.xyz, view.camera_pos);
+    if FROM_EYE {
+        let rel = (instance.model * vec4<f32>(local, 0.0)).xyz + (instance.model[3].xyz - view.camera_pos);
+        out.clip = view.view_proj * vec4<f32>(rel, 0.0) + view.view_proj * vec4<f32>(view.camera_pos, 1.0);
+    }
     // One tie above every opaque draw (depth_tie.wgsl): the opaque depth it is tested against has been drawn nearer
     // by its ties, which hid a picture's glass a millimetre over its print from 5 m off (F's check, 29 Oct).
     out.clip.z     += depth_tie_offset(DEPTH_TIE_GLASS, normal, world.xyz, out.clip.w, view.view, view.camera_pos,

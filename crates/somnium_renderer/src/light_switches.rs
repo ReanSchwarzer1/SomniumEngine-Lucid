@@ -27,6 +27,7 @@
 //! | `SOMNIUM_HEAP_UNDERSIDE` | 0 | 1: a heap's underside darkens by the heap's own height and only where the cloud is thick (a wisp keeps the sky's fill), and under the planet's diffused light too (`clouds.wgsl`). |
 //! | `SOMNIUM_WET_SHORE` | 0 | 0 to 1: a dark, shining band where ground, quay or hull meets water (`water.wgsl` `fs_shore`). |
 //! | `SOMNIUM_CLIFF_TRUE` | off | Steep ground projects its scan by the triangle drawn, so none smears (`terrain_material.wgsl`). |
+//! | `SOMNIUM_FROM_EYE` | off | Meshes are drawn from the eye without 1 mm steps far from the origin (`shading.wgsl` `FROM_EYE`). |
 //! | `SOMNIUM_SMOKE_BY_FIRE` | 0 | 1: smoke takes the planet's or the moon's light, and its own fire's (`particle.wgsl`). |
 //! | `SOMNIUM_SOFT_PUFFS` | 0 | 1: spray, dust and mist are torn veils that fade where they meet something (particle.wgsl). |
 //! | `SOMNIUM_SMOKE_PLUME` | 0 | 1: the smoke of fires and chimneys is one torn body following the wind, not puffs (`plume.wgsl`). |
@@ -117,6 +118,9 @@ pub struct LightSwitches {
     /// `SOMNIUM_CLIFF_TRUE=1` (lane engine, 25 Dec 2026): no smeared scans on cliffs; see terrain_material.wgsl
     /// `CLIFF_TRUE`.
     pub cliff_true: bool,
+    /// `SOMNIUM_FROM_EYE=1` (lane engine, 27 Dec 2026): visibility, shading, velocity and transparent; see shading.wgsl
+    /// `FROM_EYE`.
+    pub from_eye: bool,
 }
 
 impl Default for LightSwitches {
@@ -128,7 +132,7 @@ impl Default for LightSwitches {
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
             impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false,
             cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0,
-            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false }
+            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false }
     }
 }
 
@@ -159,6 +163,7 @@ const HEAP_UNDERSIDE: &str = "const HEAP_UNDERSIDE: bool = false;";
 const WET_SHORE: &str = "const WET_SHORE: f32 = 0.0;";
 const WATER_NETS: &str = "const WATER_NETS: f32 = 0.0;";
 const CLIFF_TRUE: &str = "const CLIFF_TRUE: bool = false;";
+const FROM_EYE: &str = "const FROM_EYE: bool = false;";
 const DAY_FLAMES: &str = "const DAY_FLAMES: f32 = 0.0;";
 const SMOKE_BY_NIGHT: &str = "const SMOKE_BY_NIGHT: bool = false;";
 const SOFT_PUFFS: &str = "const SOFT_PUFFS: bool = false;";
@@ -235,6 +240,7 @@ impl LightSwitches {
             gi_ground_roof: on("SOMNIUM_GI_GROUND_ROOF"),
             night_fill: float("SOMNIUM_NIGHT_FILL", d.night_fill, |v| (0.0..=16.0).contains(&v)),
             cliff_true: on("SOMNIUM_CLIFF_TRUE"),
+            from_eye: on("SOMNIUM_FROM_EYE"),
         }
     }
 
@@ -251,14 +257,14 @@ impl LightSwitches {
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
             || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.cloud_haze || self.heap_underside
-            || self.shore() || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
+            || self.shore() || self.from_eye || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {} soft_puffs {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} from_eye {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {} soft_puffs {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -288,6 +294,7 @@ impl LightSwitches {
             self.water_nets,
             self.day_flames,
             self.cliff_true,
+            self.from_eye,
             self.smoke_by_night,
             self.night_fill,
             self.smoke_roofed,
@@ -336,6 +343,7 @@ impl LightSwitches {
             (self.cloud_haze, CLOUD_HAZE),
             (self.heap_underside, HEAP_UNDERSIDE),
             (self.cliff_true, CLIFF_TRUE),
+            (self.from_eye, FROM_EYE),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
@@ -425,6 +433,10 @@ mod tests {
         assert_eq!(include_str!("shaders/particle.wgsl").matches(SOFT_PUFFS).count(), 1);
         assert_eq!(include_str!("shaders/hiz_read.wgsl").matches(HIZ_WHOLE).count(), 1);
         assert_eq!(SHADING.matches(NIGHT_FILL).count(), 1);
+        for (name, text) in [("shading", SHADING), ("visibility", include_str!("shaders/visibility.wgsl")),
+            ("velocity", include_str!("shaders/velocity.wgsl")), ("transparent", include_str!("shaders/transparent.wgsl"))] {
+            assert_eq!(text.matches(FROM_EYE).count(), 1, "{name}");
+        }
         assert_eq!(include_str!("shaders/terrain_material.wgsl").matches(CLIFF_TRUE).count(), 1);
     }
 

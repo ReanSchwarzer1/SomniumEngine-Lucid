@@ -589,6 +589,7 @@ mod tests {
             gi_ground_roof: true,
             night_fill: 3.0,
             cliff_true: true,
+            from_eye: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {

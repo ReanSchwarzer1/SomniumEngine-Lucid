@@ -888,6 +888,12 @@ const GI_CONTACT_BOUNCE: bool = false;
 /// ray goes to the planet or the moon and the night's light takes its shadow; without it that light came through
 /// every roof and wall. Off, nothing changes.
 const NIGHT_TRACED: bool = false;
+/// `SOMNIUM_FROM_EYE` (light_switches.rs; lane engine, 27 Dec 2026, after lane player's patch): the corners of all that is
+/// not terrain are taken from the eye with the origins subtracted FIRST. In world metres 15 km out f32 has steps of 1 mm,
+/// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
+/// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
+const FROM_EYE: bool = false;
+
 /// `SOMNIUM_NIGHT_FILL=<0..16>` (light_switches.rs; lane engine, 26 Dec 2026), beside NIGHT_TRACED: where the ray to the
 /// planet is blocked, the sky's light comes this many times stronger again. The ring spans the whole sky and no single
 /// ray stands for it, so walls in shadow fell to black. It goes through the traced sky's share: a closed room stays dark.
@@ -1129,7 +1135,7 @@ fn vis_barycentric(
 }
 
 /// Barycentrics of where the camera ray through `sample_ndc` meets the plane of the triangle `p0 p1 p2` (world
-/// space). For gradients: `vis_barycentric` divides each vertex by its w, and a long triangle with a vertex near or
+/// space; from the eye with FROM_EYE). For gradients: `vis_barycentric` divides each vertex by its w, and a long triangle with a vertex near or
 /// behind the eye (a 7.9 m corridor wall panel reaching past the player, 16 Oct) puts that vertex at an enormous NDC,
 /// so the difference between two neighbouring pixels' barycentrics was rounding noise: a mip chosen afresh per row
 /// and column, a plaid on the Office's entry wall. The ray form has no such division. `None` when the ray runs
@@ -1141,7 +1147,7 @@ fn ray_barycentric(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, sample_ndc: vec2
     // direction built through it snapped every 21.6 px at 2560 wide: the "blocky ground" (Sunscar, 5 Nov 2026).
     // Depth 1 is the near plane (reversed-Z): a point on the ray, camera-relative, so the ray's direction.
     let on_ray = view.inv_view_proj_rel * vec4<f32>(sample_ndc, 1.0, 1.0);
-    let origin = view.camera_pos;
+    let origin = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
     let dir = on_ray.xyz / on_ray.w;
     let e1 = p1 - p0;
     let e2 = p2 - p0;
@@ -2827,6 +2833,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var p0: vec3<f32>;
     var p1: vec3<f32>;
     var p2: vec3<f32>;
+    var r0: vec3<f32>;
+    var r1: vec3<f32>;
+    var r2: vec3<f32>;
+    var exact = false;
     // GPU grass (grass_pool.wgsl): the grass instance's triangle is a blade's, rebuilt as the grass draw built it,
     // in world space with its wind; its colour and root shade are the blade's own.
     let is_grass = grass_material(material);
@@ -2879,19 +2889,37 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // reconstructing the rest pose would shade a leaf where it is not drawn.
         if material.terrain_index < 0 {
             let pivot = instance.model[3].xyz;
-            p0 += wind_offset(p0, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
-            p1 += wind_offset(p1, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
-            p2 += wind_offset(p2, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
+            let s0 = wind_offset(p0, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
+            let s1 = wind_offset(p1, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
+            let s2 = wind_offset(p2, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
+            p0 += s0;
+            p1 += s1;
+            p2 += s2;
+            if FROM_EYE {
+                let o = pivot - view.camera_pos;
+                r0 = (instance.model * vec4<f32>(m0, 0.0)).xyz + o + s0;
+                r1 = (instance.model * vec4<f32>(m1, 0.0)).xyz + o + s1;
+                r2 = (instance.model * vec4<f32>(m2, 0.0)).xyz + o + s2;
+                exact = true;
+            }
         }
+    }
+    // The corners as everything below takes them: in world metres, or with FROM_EYE from the eye (`seen_from` = zero).
+    let seen_from = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
+    if !exact {
+        let o = view.camera_pos - seen_from;
+        r0 = p0 - o;
+        r1 = p1 - o;
+        r2 = p2 - o;
     }
 
     // Camera-relative, as the visibility pass rasterised them (depth_tie.wgsl `depth_tie_clip`): a world position
     // kilometres from the origin keeps only millimetres in f32, and projecting it whole stepped the barycentrics,
     // and with them everything they interpolate (Sunscar, 31 Oct 2026: blocky ground at the feet 15 km out).
     let eye_clip = view.view_proj * vec4<f32>(view.camera_pos, 1.0);
-    let c0 = view.view_proj * vec4<f32>(p0 - view.camera_pos, 0.0) + eye_clip;
-    let c1 = view.view_proj * vec4<f32>(p1 - view.camera_pos, 0.0) + eye_clip;
-    let c2 = view.view_proj * vec4<f32>(p2 - view.camera_pos, 0.0) + eye_clip;
+    let c0 = view.view_proj * vec4<f32>(r0 - seen_from, 0.0) + eye_clip;
+    let c1 = view.view_proj * vec4<f32>(r1 - seen_from, 0.0) + eye_clip;
+    let c2 = view.view_proj * vec4<f32>(r2 - seen_from, 0.0) + eye_clip;
 
     let ndc0 = c0.xy / c0.w;
     let ndc1 = c1.xy / c1.w;
@@ -2903,7 +2931,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // (`ray_barycentric`). Its neighbours below follow.
     let near_eye = min(c0.w, min(c1.w, c2.w)) < 1.0;
     if near_eye {
-        let rc = ray_barycentric(p0, p1, p2, target_ndc);
+        let rc = ray_barycentric(r0, r1, r2, target_ndc);
         if rc.w > 0.0 {
             bary = rc.xyz;
         }
@@ -2951,8 +2979,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         var bary_x = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
         var bary_y = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
         if near_eye {
-            let rx = ray_barycentric(p0, p1, p2, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
-            let ry = ray_barycentric(p0, p1, p2, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
+            let rx = ray_barycentric(r0, r1, r2, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
+            let ry = ray_barycentric(r0, r1, r2, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
             if rx.w > 0.0 && ry.w > 0.0 {
                 bary_x = rx.xyz;
                 bary_y = ry.xyz;
@@ -2963,9 +2991,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // World-position gradients for the world-projected paint layers,
         // only where a layer can show.
         if paint_slot != 0u {
-            let here = p0 * bary.x + p1 * bary.y + p2 * bary.z;
-            paint_pos_ddx = ((p0 * bary_x.x + p1 * bary_x.y + p2 * bary_x.z) - here) * view.lod_scale;
-            paint_pos_ddy = ((p0 * bary_y.x + p1 * bary_y.y + p2 * bary_y.z) - here) * view.lod_scale;
+            let here = r0 * bary.x + r1 * bary.y + r2 * bary.z;
+            paint_pos_ddx = ((r0 * bary_x.x + r1 * bary_x.y + r2 * bary_x.z) - here) * view.lod_scale;
+            paint_pos_ddy = ((r0 * bary_y.x + r1 * bary_y.y + r2 * bary_y.z) - here) * view.lod_scale;
         }
         // The PS2 picture (`retro`, bit 512): textures two mip levels coarser than the screen asks for (its 128 to 256
         // texel maps), a whole level with no blend to the next (the bands show, as they did: it filtered within one
@@ -3004,7 +3032,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // triangle. Using that discontinuous normal for receiver bias made the
     // shadow term reproduce the topology as large dark triangles. Terrain
     // therefore uses the smooth geometric normal; normal maps remain excluded.
-    let face_cross = cross(p1 - p0, p2 - p0);
+    let face_cross = cross(r1 - r0, r2 - r0);
     var shadow_normal = geo_normal;
     if material.terrain_index < 0 && dot(face_cross, face_cross) > 1.0e-16 {
         shadow_normal = normalize(face_cross);
@@ -3013,7 +3041,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
-    let hit_point = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    let hit_point = r0 * bary.x + r1 * bary.y + r2 * bary.z + (view.camera_pos - seen_from);
     // The same point in the mesh's own space: a terrain's coordinates come from it (`terrain_xz`, below).
     let local_hit = vec3<f32>(v0.pos_x, v0.pos_y, v0.pos_z) * bary.x
         + vec3<f32>(v1.pos_x, v1.pos_y, v1.pos_z) * bary.y
@@ -3083,8 +3111,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 //!endif
 
     // TBN matrix (derived from edge vectors + UV deltas, no vertex tangents)
-    let edge0 = p1 - p0;
-    let edge1 = p2 - p0;
+    let edge0 = r1 - r0;
+    let edge1 = r2 - r0;
     let duv0  = uv1 - uv0;
     let duv1  = uv2 - uv0;
 

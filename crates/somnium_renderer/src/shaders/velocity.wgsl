@@ -71,7 +71,21 @@ fn vertex_position(v: Vertex) -> vec3<f32> {
     return vec3<f32>(v.pos_x, v.pos_y, v.pos_z);
 }
 
-/// Where `world` was last frame, for a pixel of instance `id`'s triangle `prim` that moved on its own.
+/// `SOMNIUM_FROM_EYE` (light_switches.rs; lane engine, 27 Dec 2026, after lane player's patch): the corners of all that is
+/// not terrain are taken from the eye with the origins subtracted FIRST. In world metres 15 km out f32 has steps of 1 mm,
+/// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
+/// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
+const FROM_EYE: bool = false;
+
+/// A point of a mesh where `model` puts it: in world metres, or from this frame's eye with FROM_EYE.
+fn placed(model: mat4x4<f32>, p: vec3<f32>) -> vec3<f32> {
+    if FROM_EYE {
+        return (model * vec4<f32>(p, 0.0)).xyz + (model[3].xyz - view.camera_pos);
+    }
+    return (model * vec4<f32>(p, 1.0)).xyz;
+}
+
+/// Where `world` (as `placed` counts) was last frame, for a pixel of instance `id`'s triangle `prim` that moved on its own.
 fn previous_world(id: u32, prim: u32, world: vec3<f32>) -> vec3<f32> {
     let inst = instances[id];
     let mo = motion[id];
@@ -79,9 +93,9 @@ fn previous_world(id: u32, prim: u32, world: vec3<f32>) -> vec3<f32> {
     let i0 = indices[base];
     let i1 = indices[base + 1u];
     let i2 = indices[base + 2u];
-    let a = (inst.model * vec4<f32>(vertex_position(vertices[inst.vertex_offset + i0]), 1.0)).xyz;
-    let b = (inst.model * vec4<f32>(vertex_position(vertices[inst.vertex_offset + i1]), 1.0)).xyz;
-    let c = (inst.model * vec4<f32>(vertex_position(vertices[inst.vertex_offset + i2]), 1.0)).xyz;
+    let a = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i0]));
+    let b = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i1]));
+    let c = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i2]));
     // The point's place on its triangle (barycentric), then the same place on last frame's triangle.
     let e0 = b - a;
     let e1 = c - a;
@@ -107,7 +121,7 @@ fn previous_world(id: u32, prim: u32, world: vec3<f32>) -> vec3<f32> {
         pc = vertex_position(previous_pose[mo.prev_vertex_base + i2]);
     }
     let local = pa * w.x + pb * w.y + pc * w.z;
-    return (mo.prev_model * vec4<f32>(local, 1.0)).xyz;
+    return placed(mo.prev_model, local);
 }
 
 struct VertexOutput {
@@ -158,7 +172,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec2<f32> {
         let vis = textureLoad(vis_tex, coord, 0).xy;
         if vis.x != 0u && vis.x - 1u < arrayLength(&motion) && motion[vis.x - 1u].moving != 0u {
             // ponytail: world space for the instance's matrices, ~1 mm steps 15 km out; fine for motion.
-            world = previous_world(vis.x - 1u, vis.y, world + view.camera_pos) - view.camera_pos;
+            // With FROM_EYE they are taken from the eye instead.
+            let seen_from = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
+            world = previous_world(vis.x - 1u, vis.y, world + seen_from) - seen_from;
             moved = true;
         }
     }
