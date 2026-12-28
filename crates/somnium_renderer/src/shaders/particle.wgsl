@@ -348,10 +348,12 @@ fn sheet(in: Out) -> Fragment {
         let at = q + .55 * vec2(slope_noise(q * 1.3 + b * 7.3), slope_noise(q * 1.3 - b * 5.1 + 9.));
         let n = billow(at * 1.55 + vec2(b * 3.7, -b * 9.1));
         let thick = saturate((1. - r * r) * 1.35 + (n - .5) * 1.5 - in.colour.z);
-        let kelvin = mix(1000., a, smoothstep(.05, 1., thick * (.35 + .8 * saturate(n))));
+        // Its edge is always cooler than its middle: one cooled under 1,000 K had a rim brighter than itself, pink by day.
+        let kelvin = mix(min(1120., a - 150.), a, smoothstep(.05, 1., thick * (.35 + .8 * saturate(n))));
         s.rgb = blackbody_rgb(kelvin) * (in.colour.x * blackbody_cd(kelvin) / blackbody_cd(a));
         s.a = in.colour.w * smoothstep(0., .3, thick) * smoothstep(1., .8, r) * soft_depth(in, .25 * in.plume.z);
-        s.covers = in.colour.y;
+        // Thin gas hides nothing behind it: by day a flame has no dark rim.
+        s.covers = in.colour.y * smoothstep(0., .6, thick);
     } else {
         // A chip: a solid scrap with split ends, cut sharp at a pixel.
         let ends = 1. - abs(q.x) - a * .5 * flame_noise(vec2(v * 7. + b * 13., a * 9.));
