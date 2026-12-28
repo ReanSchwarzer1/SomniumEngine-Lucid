@@ -465,7 +465,7 @@ fn snow_tracks(xz: vec2<f32>) -> vec4<f32> {
         let out = vec2<f32>(-along.y, along.x) * sign(strength);
         let u = dot(d, along) / 0.17;
         let arch = exp(-pow((u + 0.22) / 0.24, 2.0));
-        let half_width = (0.062 + 0.007 * u) * (1.0 - 0.20 * arch);
+        let half_width = (0.068 + 0.007 * u) * (1.0 - 0.27 * arch);
         let p = vec2<f32>(u, (dot(d, out) - 0.012 * u) / half_width);
         let r = pow(pow(abs(p.x), 2.6) + pow(abs(p.y), 2.6), 1.0 / 2.6) + rough;
         let away = normalize(along * p.x / 0.17 + out * p.y / half_width + 1e-5);
@@ -479,10 +479,11 @@ fn snow_tracks(xz: vec2<f32>) -> vec4<f32> {
         let floor_only = 1.0 - smoothstep(0.58, 0.80, r);
         slope += along * (0.95 * exp(-step_at * step_at) * floor_only * abs(strength));
         slope += (vec2<f32>(snow_noise(xz, 0.014), snow_noise(xz.yx + 7.3, 0.014)) - 0.5) * (0.32 * floor_only * abs(strength));
-        // A thin dry cover is pressed down, not swept off: only crumbs of it come away with the boot.
-        let crumbs_off = 0.55 * snow_noise(xz, 0.017) + 0.45 * snow_noise(xz.yx, 0.007);
-        tread = max(tread, inside * smoothstep(0.56, 0.80, crumbs_off));
-        deep = max(deep, inside);
+        // In a thin dry cover a boot leaves two flat patches, the sole and the heel, and hardly touches it at the arch.
+        let gap = exp(-pow((u + 0.33) / 0.10, 2.0));
+        let flat_patch = (1.0 - smoothstep(0.76, 0.86, r)) * (1.0 - smoothstep(0.35, 0.6, gap)) * abs(strength);
+        tread = max(tread, flat_patch * (0.72 + 0.28 * snow_noise(xz, 0.012)));
+        deep = max(deep, inside * (0.72 + 0.28 * smoothstep(0.35, 0.70, r)));
     }
     return vec4<f32>(slope, deep, tread);
 }
@@ -702,7 +703,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         let thin = smoothstep(0.12, 0.5, way);
         // The player's own prints: holes with the snow's blue shade in them, shallow where the way is packed or little lies.
         if snow_params.p3.w > 0.5 && ground && dist < 40.0 && geo_n.y > 0.6 && amount > 0.0 {
-            print = snow_tracks(world.xz) * vec4<f32>(vec2<f32>(snow_fade(footprint, 0.09) * select(1.0, 0.4, snow_dye > 0.0)), vec2<f32>(snow_fade(footprint, 0.3))) * (1.0 - 0.45 * thin * (1.0 - snow_dye));
+            print = snow_tracks(world.xz) * vec4<f32>(vec2<f32>(snow_fade(footprint, 0.09) * select(1.0, 0.18, snow_dye > 0.0)), vec2<f32>(snow_fade(footprint, 0.3))) * (1.0 - 0.45 * thin * (1.0 - snow_dye));
         }
         let skin = snow_skin(world.xz, footprint, select(1.0, 1.7, dry)) * smoothstep(0.55, 0.85, geo_n.y) * (1.0 - 0.6 * thin) + lane.slope
             - bank.xy * 0.75 + print.xy;
@@ -712,7 +713,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         let packed = mix(mix(vec3<f32>(0.66, 0.66, 0.655), snow_params.p6.rgb * 0.8, snow_dye), mix(wet, SNOW_SLUSH, damp), lane.dirt * 0.62)
             * (1.0 - 0.36 * lane.hollow);
         s.albedo = mix(s.albedo, mix(wet, packed, amount), thin);
-        s.albedo *= mix(vec3<f32>(1.0), vec3<f32>(0.56, 0.61, 0.68), print.z * amount);
+        s.albedo *= mix(vec3<f32>(1.0), select(vec3<f32>(0.49, 0.54, 0.61), vec3<f32>(0.80), snow_dye > 0.0), print.z * amount);
         if dry {
             // Not one flat colour: thicker and thinner falls of it, and pale ash among the black.
             let tone = 1.0 + 0.5 * (snow_noise(world.xz, 1.7) - 0.5) * snow_fade(footprint, 1.7)
@@ -751,7 +752,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     // The border country: this snow in ragged patches, not a veil, over what lay there before.
     // (Fallen glass is a dust that is seen by its sparks; only the joints are full of it.)
     // A thin cover is trodden through to the ground.
-    let whole = lying_here * mix(1.0, 0.10 + 0.45 * gap, snow_glass()) * (1.0 - select(0.85, 0.55, dry) * snow_dye * (0.12 * print.z + 0.38 * print.w));
+    let whole = lying_here * mix(1.0, 0.10 + 0.45 * gap, snow_glass()) * (1.0 - select(0.85, 0.55, dry) * snow_dye * (0.55 * print.w));
     var old = surface_in;
     if snow_heat <= 0.0 && (!far_ground || snow_far_ground) {
         old = apply_snow(surface_in, world, geo_n);
