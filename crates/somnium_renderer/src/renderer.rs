@@ -6091,18 +6091,7 @@ impl SomniumRenderer {
                 // and its terrain are both in hand, rather than recovering it
                 // by search once per draw command later.
                 {
-                    let verts = terrain.desc.chunk_cells + 1;
-                    let lod_base = terrain.desc.lod_base_range.round().clamp(1.0, 255.0) as u32;
-                    let start = (terrain.lod_morph_start.clamp(0.0, 1.0) * 1023.0) as u32;
-                    let morph_on = u32::from(terrain.lod_morph);
-                    self.terrain_lod_by_vertex.insert(
-                        chunk.vertex_offset,
-                        (u32::from(chunk.lod) & 15)
-                            | ((verts & 511) << 4)
-                            | (morph_on << 13)
-                            | ((lod_base & 255) << 14)
-                            | ((start & 1023) << 22),
-                    );
+                    self.terrain_lod_by_vertex.insert(chunk.vertex_offset, terrain.morph_word(chunk));
                 }
                 let cmd = DrawCommand {
                     paint: 0,

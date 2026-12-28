@@ -195,6 +195,10 @@ pub struct TerrainChunk {
     pub lod: u8,
     /// Edge-stitch mask for the current frame (see `mesh::EDGE_*`).
     pub edge_mask: u8,
+    /// Kept at its finest level whatever its distance: water crosses it, or it holds a hole.
+    pub whole: bool,
+    /// The edges (`mesh::EDGE_*`) it shares with another whole chunk.
+    pub whole_edges: u8,
 }
 
 /// Offset value meaning "this chunk has no pool space".
@@ -632,6 +636,9 @@ pub struct TerrainData {
     pub lod_morph: bool,
     /// 0..1 fraction of the LOD range where morphing starts. 0.7 is the last 30%.
     pub lod_morph_start: f32,
+    /// `SOMNIUM_TERRAIN_MORPH_LEVELS=1` (lane engine, 28 Dec 2026): a vertex morphs to the level its own distance asks,
+    /// not to its chunk's next one, so no slit opens beside a chunk kept fine for water or a hole.
+    pub lod_morph_levels: bool,
     /// Phase 25D: the macro tier's blend against the detail composite.
     pub macro_mode: macro_map::MacroBlendMode,
     /// Phase 25D. `SOMNIUM_TERRAIN_MACRO=0` sets this to zero, which is the
@@ -920,6 +927,8 @@ impl TerrainData {
                     dirty: true,
                     lod: 0,
                     edge_mask: 0,
+                    whole: false,
+                    whole_edges: 0,
                 });
             }
         }
@@ -1075,6 +1084,7 @@ impl TerrainData {
             hex_tiling: std::env::var("SOMNIUM_HEXTILE").as_deref() == Ok("1"),
             lod_morph: std::env::var("SOMNIUM_LOD_MORPH").as_deref() == Ok("1"),
             lod_morph_start: 0.7,
+            lod_morph_levels: std::env::var("SOMNIUM_TERRAIN_MORPH_LEVELS").as_deref() == Ok("1"),
             macro_mode: macro_map::MacroBlendMode::Lerp,
             macro_strength: if std::env::var("SOMNIUM_TERRAIN_MACRO").as_deref() == Ok("0") {
                 0.0
@@ -1886,7 +1896,8 @@ impl TerrainData {
             // high-detail data rather than letting generic distance LOD own it.
             // Only chunks whose vertical range actually crosses an overlapping
             // body's surface are pinned; open water and dry mountains keep LOD.
-            if chunk_crosses_water_surface(chunk, chunk_world, shoreline_regions) {
+            chunk.whole = chunk_crosses_water_surface(chunk, chunk_world, shoreline_regions);
+            if chunk.whole {
                 chunk.lod = 0;
             }
         });
@@ -1894,6 +1905,7 @@ impl TerrainData {
         for (chunk, &hole) in self.chunks.iter_mut().zip(&self.hole_chunks) {
             if hole {
                 chunk.lod = 0;
+                chunk.whole = true;
             }
         }
 
@@ -1934,7 +1946,7 @@ impl TerrainData {
                 self.chunks[i].grid_pos[1] as i64,
             );
             let lod = self.chunks[i].lod;
-            let mut mask = 0u8;
+            let (mut mask, mut whole_edges) = (0u8, 0u8);
             for (dx, dz, bit) in [
                 (-1i64, 0i64, EDGE_WEST),
                 (1, 0, EDGE_EAST),
@@ -1944,9 +1956,33 @@ impl TerrainData {
                 if at(&self.chunks, cx + dx, cz + dz) == Some(lod + 1) {
                     mask |= bit;
                 }
+                let (nx, nz) = (cx + dx, cz + dz);
+                if nx >= 0 && nz >= 0 && nx < i64::from(gx) && nz < i64::from(gz) && self.chunks[(nz as u32 * gx + nx as u32) as usize].whole {
+                    whole_edges |= bit;
+                }
             }
             self.chunks[i].edge_mask = mask;
+            self.chunks[i].whole_edges = whole_edges;
         }
+    }
+
+    /// What `terrain_morph.wgsl` reads of `chunk`, in its instance's spare word: bits 0-3 its level, 4-6 log2 of its
+    /// cells (never 0, which is what tells terrain from foliage: `instance::foliage_fade`), 7-10 the edges it shares with
+    /// another whole chunk, 11 whole, 12 [`Self::lod_morph_levels`], 13 whether it morphs, 14-21 the first level's
+    /// reach in metres, 22-31 where in a level's reach the morph starts.
+    pub fn morph_word(&self, chunk: &TerrainChunk) -> u32 {
+        const { assert!(EDGE_WEST == 1 && EDGE_EAST == 2 && EDGE_NORTH == 4 && EDGE_SOUTH == 8) };
+        let log_cells = self.desc.chunk_cells.ilog2();
+        let on = self.lod_morph && log_cells < 8; // ponytail: a chunk over 128 cells a side draws without the morph
+        let base = self.desc.lod_base_range.round().clamp(1.0, 255.0) as u32;
+        u32::from(chunk.lod & 15)
+            | (log_cells.clamp(1, 7) << 4)
+            | (u32::from(chunk.whole_edges & 15) << 7)
+            | (u32::from(chunk.whole) << 11)
+            | (u32::from(self.lod_morph_levels) << 12)
+            | (u32::from(on) << 13)
+            | (base << 14)
+            | (((self.lod_morph_start.clamp(0.0, 1.0) * 1023.0) as u32) << 22)
     }
 
     /// Regenerate vertices for dirty chunks and rewrite their pool spans
@@ -2893,6 +2929,54 @@ mod tests {
         lods
     }
 
+    /// `terrain_morph.wgsl` with its levels bit, in Rust: where vertex `index` of a chunk of 64 cells is drawn, as a
+    /// vertex of the chunk's own grid and the one it moves towards.
+    fn levels_morph(index: u32, lod: u32, whole: bool, whole_edges: u32, reach: f32) -> ([u32; 2], [u32; 2], f32) {
+        let (vx, vz) = (index % 65, index / 65);
+        let edges = u32::from(vx == 0) | u32::from(vx == 64) << 1 | u32::from(vz == 0) << 2 | u32::from(vz == 64) << 3;
+        if whole && edges & !whole_edges & 15 == 0 {
+            return ([vx, vz], [vx, vz], 0.0);
+        }
+        let level = lod.max(reach.log2().floor().clamp(0.0, 4.0) as u32);
+        let k = ((reach / (1 << level) as f32 - 1.7) / 0.3).clamp(0.0, 1.0);
+        let fall = |step: u32| [vx / step * step, vz / step * step];
+        (fall(1 << level), fall((2 << level).min(64)), k)
+    }
+
+    /// Veruce's slits (28 Dec 2026): a chunk kept fine for water beside one that is not, far off, where each used to
+    /// morph to its own next level. Every point either draws on their shared edge lies on the other's edge too.
+    #[test]
+    fn the_edge_two_chunks_share_is_one_line_whatever_their_levels() {
+        // The west chunk's east edge and the east chunk's west edge, as the rows each stands on, for a reach in lod_bases.
+        let edge = |east: bool, lod: u8, mask: u8, whole: bool, shared: bool, reach: f32| {
+            let x = if east { 0 } else { 64 };
+            let whole_edges = if shared { if east { EDGE_WEST } else { EDGE_EAST } } else { 0 };
+            let mut rows: Vec<(u32, u32, u32)> = mesh::build_lod_indices(64, lod, mask)
+                .into_iter()
+                .filter(|i| i % 65 == x)
+                .map(|i| {
+                    let (a, b, k) = levels_morph(i, u32::from(lod), whole, u32::from(whole_edges), reach);
+                    assert!(a[0] == x && b[0] == x, "an edge's vertex stays on the edge");
+                    let b = if k == 0.0 { a } else { b };
+                    let a = if k == 1.0 { b } else { a };
+                    (a[1], b[1], if a == b { 0 } else { (k * 1000.0) as u32 })
+                })
+                .collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        };
+        for reach in [0.5, 1.8, 2.5, 3.9, 4.84, 7.0, 9.0, 40.0] {
+            // Whole (level 0) in the west, its neighbour one level up, as `select_lods` leaves them.
+            assert_eq!(edge(false, 0, EDGE_EAST, true, false, reach), edge(true, 1, 0, false, false, reach), "reach {reach}");
+            // The next step of that stair, 1 beside 2.
+            assert_eq!(edge(false, 1, EDGE_EAST, false, false, reach), edge(true, 2, 0, false, false, reach), "reach {reach}");
+            // Two whole ones keep every row of the edge between them.
+            let both = edge(false, 0, 0, true, true, reach);
+            assert_eq!((both.len(), &both), (65, &edge(true, 0, 0, true, true, reach)));
+        }
+    }
+
     #[test]
     fn lod_increases_with_distance_and_neighbors_differ_by_at_most_one() {
         let desc = test_desc();
@@ -2959,6 +3043,8 @@ mod tests {
             dirty: false,
             lod: 3,
             edge_mask: 0,
+            whole: false,
+            whole_edges: 0,
         };
 
         assert!(chunk_crosses_water_surface(
