@@ -46,6 +46,17 @@ fn visible_sprite_coverage_respects_alpha_depth_empty_frames_and_viewports() {
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
+    // And the scene's lamps, 7 to 10: none here (`lamp_grid.lamps` 0).
+    let buffer = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
     let global_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
         entries: &[
@@ -59,6 +70,10 @@ fn visible_sprite_coverage_respects_alpha_depth_empty_frames_and_viewports() {
                 },
                 count: std::num::NonZeroU32::new(1),
             },
+            buffer(7),
+            buffer(8),
+            buffer(9),
+            buffer(10),
             wgpu::BindGroupLayoutEntry {
                 binding: 6,
                 visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
@@ -80,6 +95,10 @@ fn visible_sprite_coverage_respects_alpha_depth_empty_frames_and_viewports() {
                 resource: wgpu::BindingResource::TextureViewArray(&[&sprite_view]),
             },
             wgpu::BindGroupEntry { binding: 6, resource: sun.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 7, resource: sun.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: sun.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 9, resource: sun.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: sun.as_entire_binding() },
         ],
     });
     let hdr = gpu::texture(
