@@ -474,10 +474,14 @@ fn snow_tracks(xz: vec2<f32>) -> vec4<f32> {
         let heap = smoothstep(1.02, 1.2, r) * (1.0 - smoothstep(1.2, 1.75, r));
         slope += away * (wall * 1.7 - heap * 0.28 * (1.0 + 0.6 * u)) * abs(strength);
         let inside = (1.0 - smoothstep(0.66, 1.0, r)) * abs(strength);
-        // A smooth leather sole: the ball and the heel press hardest, the arch barely; what it lifts comes off in patches.
-        let press = max(exp(-pow((u - 0.38) / 0.36, 2.0)), exp(-pow((u + 0.72) / 0.20, 2.0)));
-        let patches = 0.6 * snow_noise(xz, 0.028) + 0.4 * snow_noise(xz, 0.009);
-        tread = max(tread, inside * smoothstep(0.62, 0.95, press * 0.62 + patches * 0.75));
+        // A leather sole on a heel a finger high: the heel's front edge cuts a step across the floor, which is crumbled.
+        let step_at = (u + 0.36 + 0.10 * (snow_noise(xz, 0.021) - 0.5)) / 0.055;
+        let floor_only = 1.0 - smoothstep(0.58, 0.80, r);
+        slope += along * (0.95 * exp(-step_at * step_at) * floor_only * abs(strength));
+        slope += (vec2<f32>(snow_noise(xz, 0.014), snow_noise(xz.yx + 7.3, 0.014)) - 0.5) * (0.32 * floor_only * abs(strength));
+        // A thin dry cover is pressed down, not swept off: only crumbs of it come away with the boot.
+        let crumbs_off = 0.55 * snow_noise(xz, 0.017) + 0.45 * snow_noise(xz.yx, 0.007);
+        tread = max(tread, inside * smoothstep(0.56, 0.80, crumbs_off));
         deep = max(deep, inside);
     }
     return vec4<f32>(slope, deep, tread);
@@ -713,7 +717,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
             // Not one flat colour: thicker and thinner falls of it, and pale ash among the black.
             let tone = 1.0 + 0.5 * (snow_noise(world.xz, 1.7) - 0.5) * snow_fade(footprint, 1.7)
                 + 0.5 * (snow_noise(world.xz.yx, 0.17) - 0.5) * snow_fade(footprint, 0.17)
-                + 0.9 * smoothstep(0.86, 0.96, snow_noise(world.xz, 0.019)) * snow_fade(footprint, 0.019);
+                + 0.25 * smoothstep(0.86, 0.96, snow_noise(world.xz, 0.019)) * snow_fade(footprint, 0.019);
             s.albedo *= mix(1.0, tone, amount);
         }
     } else {
@@ -747,7 +751,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     // The border country: this snow in ragged patches, not a veil, over what lay there before.
     // (Fallen glass is a dust that is seen by its sparks; only the joints are full of it.)
     // A thin cover is trodden through to the ground.
-    let whole = lying_here * mix(1.0, 0.10 + 0.45 * gap, snow_glass()) * (1.0 - select(0.85, 0.55, dry) * snow_dye * mix(print.z * 0.25, print.w, 0.85));
+    let whole = lying_here * mix(1.0, 0.10 + 0.45 * gap, snow_glass()) * (1.0 - select(0.85, 0.55, dry) * snow_dye * (0.12 * print.z + 0.38 * print.w));
     var old = surface_in;
     if snow_heat <= 0.0 && (!far_ground || snow_far_ground) {
         old = apply_snow(surface_in, world, geo_n);
