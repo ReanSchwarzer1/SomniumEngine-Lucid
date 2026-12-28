@@ -331,10 +331,12 @@ fn foliage_wind_is_applied_in_every_pass_that_positions_geometry() {
         assert!(calls >= 1, "{root} never displaces by the wind");
         assert!(source.contains("wind_bend") && source.contains("view.wind"), "{root} reads the material and the view");
     }
-    // Shading displaces all three corners of the reconstructed triangle.
+    // Shading displaces all three corners of the reconstructed triangle, in world metres and from the eye (FROM_EYE).
     let shading = composed("shading.wgsl");
-    for corner in ["p0 += wind_offset(p0", "p1 += wind_offset(p1", "p2 += wind_offset(p2"] {
-        assert!(shading.contains(corner), "shading does not sway {corner}");
+    for n in 0..3 {
+        for line in [format!("let s{n} = wind_offset(p{n}, pivot"), format!("p{n} += s{n};"), format!("vec4<f32>(m{n}, 0.0)).xyz + o + s{n};")] {
+            assert_eq!(shading.matches(&line).count(), 1, "shading does not sway {line}");
+        }
     }
     // Velocity returns to the rest pose at this frame's clock and advances to
     // last frame's.
