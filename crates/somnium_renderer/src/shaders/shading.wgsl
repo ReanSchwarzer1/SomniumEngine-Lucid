@@ -1536,7 +1536,8 @@ fn apply_weathering(
     // Rising damp: dark to a ragged line 0.3-0.9 m above the foot.
     let line = 0.3 + 0.6 * weather_noise(damp_at);
     let damp = (1.0 - smoothstep(line * 0.45, line, local_height)) * vertical
-        * step(-0.25, local_height);
+        // Below the foot the damp ends too; hard, that was a line along every wall whose origin stands over its base.
+        * select(step(-0.25, local_height), smoothstep(-0.7, -0.1, local_height), STEADY_STREAKS);
     // Grime and moss where dirt settles: ledges, sills, copings, treads.
     let up = saturate(normal.y);
     let moss = up * smoothstep(0.42, 0.72, weather_fbm(world_pos * 2.3 + 17.0));
