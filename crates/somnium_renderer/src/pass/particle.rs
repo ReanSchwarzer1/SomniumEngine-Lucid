@@ -16,6 +16,7 @@ pub struct GpuParticle {
     /// smoke drawn as one body (particle.wgsl `PLUME` gives what each field then holds). A fire's (somnium_core
     /// `FlameCard`, `CoalBed`): bit 5 a flame's card from its simulated book, bit 9 a small one; bit 6 a bed of coals
     /// lying flat; bit 7 a spark drawn as its streak.
+    /// Bit 15 a lit puff takes the scene's lamps too; a lit sheet always does.
     /// Bit 11 a sheet of the game's own with four free corners ([`GpuParticle::sheet`]), its pattern in bits 12 to 14.
     pub flags: u32,
     /// Tip displacement in sprite-width units; its base stays pinned.

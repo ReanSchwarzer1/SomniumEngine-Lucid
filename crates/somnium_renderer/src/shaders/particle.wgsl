@@ -39,6 +39,19 @@ struct GpuParticle {
 @group(0) @binding(2) var sprite_sampler: sampler;
 @group(1) @binding(4) var textures: binding_array<texture_2d<f32>>;
 @group(1) @binding(6) var<storage, read> sun: ParticleSun;
+// The scene's lamps as the global pool holds them (global_pool.wgsl; cluster.rs is the source of both).
+struct SpriteLamp {
+    at: vec3<f32>, range: f32,
+    color: vec3<f32>, kind: u32,
+    axis: vec3<f32>, cos_outer: f32,
+    cos_inner: f32, radius: f32, _pad: vec2<f32>,
+}
+struct SpriteLampCell { first: u32, count: u32 }
+struct SpriteLampGrid { width: u32, height: u32, slices: u32, tile: u32, near: f32, far: f32, mode: u32, lamps: u32 }
+@group(1) @binding(7) var<storage, read> lamps: array<SpriteLamp>;
+@group(1) @binding(8) var<storage, read> lamp_list: array<u32>;
+@group(1) @binding(9) var<storage, read> lamp_cells: array<SpriteLampCell>;
+@group(1) @binding(10) var<storage, read> lamp_grid: SpriteLampGrid;
 // The light round a lit sprite (Sunscar, 27 Nov 2026): the sun's shadow cascades, the sky's light cube and the
 // clouds' ground shadow, as the water and the rain bind them. `sky_on.x` is 0 until the renderer binds the real
 // ones (the pass's own tests), and then the old fill holds.
@@ -245,6 +258,32 @@ fn billow(p: vec2<f32>) -> f32 {
     for (var o = 0; o < 4; o++) { n += gain * slope_noise(q); gain *= .55; q = mat2x2(1.66, 1.2, -1.2, 1.66) * q + 5.3; }
     return n;
 }
+// The lamps on a sprite (Sunscar, lane vfx, 28 Dec 2026): every lit sheet takes them, and a lit puff that asks with bit 15.
+// Nothing but a game sends either, so every other picture is as before. Without them ice by a fire at night was black.
+// A lamp behind a wall is not shaded here; the lists are cut to a lamp's range.
+const LAMPS: u32 = 32768u;
+const MOST_LAMPS: u32 = 8u;
+struct Lamplight { light: vec3<f32>, way: vec3<f32> } // lux of a face turned to it; the way to it
+fn lamps_here(in: Out) -> SpriteLampCell {
+    if lamp_grid.lamps == 0u { return SpriteLampCell(0u, 0u); }
+    let depth = dot(in.view_dir, cross(pview.camera_up, pview.camera_right));
+    let slice = select(0u, min(u32(f32(lamp_grid.slices) * log(max(depth, lamp_grid.near) / lamp_grid.near) / log(lamp_grid.far / lamp_grid.near)),
+        lamp_grid.slices - 1u), depth > lamp_grid.near);
+    let tile = min(vec2<u32>(in.position.xy) / lamp_grid.tile, vec2(lamp_grid.width, lamp_grid.height) - 1u);
+    let cell = lamp_cells[tile.x + tile.y * lamp_grid.width + slice * lamp_grid.width * lamp_grid.height];
+    return SpriteLampCell(cell.first, min(cell.count, MOST_LAMPS));
+}
+fn lamplight(which: u32, world: vec3<f32>) -> Lamplight {
+    let l = lamps[lamp_list[which]];
+    let off = l.at - world; let far = length(off); let way = off / max(far, 1e-4);
+    // Area lamps carry their own light on surfaces; a sprite leaves them out, as the fog does.
+    if l.kind > 1u || far >= l.range { return Lamplight(vec3(0.), way); }
+    let r = far / l.range; let fade = saturate(1. - r * r * r * r);
+    // Held finite near the flame itself: an effect's own lamp stands among its sprites.
+    var falls = fade * fade / max(far * far, max(l.radius * l.radius, .04));
+    if l.kind == 1u { falls *= smoothstep(l.cos_outer, l.cos_inner, dot(-way, normalize(l.axis))); }
+    return Lamplight(l.color * falls, way);
+}
 // How the scene lights a solid scrap or a bare blade: the sun by its shadows and the clouds, the sky and the land round it.
 // `gloss` 0 to 1 is how much of it is a mirror's.
 fn sheet_light(in: Out, albedo: vec3<f32>, gloss: f32) -> vec3<f32> {
@@ -267,6 +306,12 @@ fn sheet_light(in: Out, albedo: vec3<f32>, gloss: f32) -> vec3<f32> {
         let round = mix(textureSampleLevel(env_cube, env_sampler, vec3(0., -1., 0.), 6.).rgb, textureSampleLevel(env_cube, env_sampler, vec3(0., 1., 0.), 6.).rgb, .5 + .5 * n.y);
         light += (albedo * round * (1. - gloss) + textureSampleLevel(env_cube, env_sampler, r, 3.).rgb * gloss) * open;
     } else { light += albedo * sun.color * (.08 * sun.ibl_intensity); }
+    let near = lamps_here(in);
+    for (var i = 0u; i < near.count; i++) {
+        let lamp = lamplight(near.first + i, in.world); let faces = dot(n, lamp.way);
+        light += lamp.light * (albedo * ((.75 * max(faces, 0.) + .25 * max(-faces, 0.)) * .3183099 * (1. - gloss))
+            + gloss * .9 * pow(max(dot(r, lamp.way), 0.), 90.));
+    }
     return light;
 }
 fn sheet(in: Out) -> Fragment {
@@ -672,6 +717,13 @@ struct Fragment {
             let p = particles[u32(in.whose.x)];
             let off = in.world - p.position;
             own_fire = in.tip / (12.566371 * (dot(off, off) + 12. * p.size * p.size));
+        }
+        if (in.flags & LAMPS) != 0u && !is_plume {
+            let near = lamps_here(in);
+            for (var i = 0u; i < near.count; i++) {
+                let lamp = lamplight(near.first + i, in.world);
+                own_fire += lamp.light * puff_phase(dot(v, lamp.way));
+            }
         }
         if sky_on.x > 0.5 {
             // The sun where the cascades and the clouds let it through; the sky and the land all round as the fill
