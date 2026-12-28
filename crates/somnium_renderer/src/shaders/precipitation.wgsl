@@ -247,6 +247,17 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         } else {
             let d = textureLoad(scene_depth, clamp(vec2<i32>(q.xy), vec2<i32>(0), vec2<i32>(textureDimensions(scene_depth)) - 1), 0);
             fade *= select(1.0, 0.0, d > q.z * 1.02);
+            // A low bank lies within those two in a hundred: so what is seen there, and a step round it, must be no higher
+            // than the water (s14c: threads stood on the sand).
+            for (var i = 0; i < 4 && fade > 0.0; i++) {
+                var off = vec2<f32>(0.0);
+                if i > 0 {
+                    off = vec2<f32>(cos(f32(i) * 2.094), sin(f32(i) * 2.094)) * 1.2;
+                }
+                if seen_height(vec3<f32>(foot.x + off.x, -pp.camera_pos.y, foot.z + off.y)) > select(0.12, 0.05, i == 0) {
+                    fade = 0.0;
+                }
+            }
         }
     }
     let tail = head - travel;
@@ -572,11 +583,15 @@ fn fs_main(in: VOut) -> FOut {
         let x = across / max(half_wide, 1e-3);
         let soft = clamp(2.0 / max(in.still.y, 1.0), 0.05, 1.0);
         // Higher up it is drops, then mist, then cloud.
-        let there = in.cover * smoothstep(0.0, soft, half_wide - abs(across) + 0.5 * soft * half_wide) * smoothstep(0.0, 0.5, foot);
+        // (And its foot runs out into the water: cut straight across it was a peg.)
+        let there = in.cover * smoothstep(0.0, soft, half_wide - abs(across) + 0.5 * soft * half_wide) * smoothstep(0.0, 0.5, foot)
+            * smoothstep(0.0, 0.05, in.aside.x - metres);
         if there <= 0.002 {
             discard;
         }
-        let edge = smoothstep(0.25, 0.95, abs(x));
+        // Near the eye it is clear water: what stands behind it shows through all but its rim (white all across, it was a cord).
+        let close = smoothstep(6.0, 18.0, in.still.y);
+        let edge = smoothstep(mix(0.25, 0.62, close), mix(0.95, 1.0, close), abs(x));
         let sideways = normalize(cross(vec3<f32>(0.0, -1.0, 0.0), in.toward) + vec3<f32>(1e-5, 0.0, 0.0));
         let n = sideways * clamp(x, -1.0, 1.0) - in.toward * sqrt(max(1.0 - x * x, 0.0));
         let toward_sun = normalize(normalize(pp.sun_direction) - in.toward);
@@ -584,7 +599,7 @@ fn fs_main(in: VOut) -> FOut {
         let near = max(dot(normalize(n.xz + vec2<f32>(1e-5, 0.0)), normalize(toward_sun.xz + vec2<f32>(1e-5, 0.0))), 0.0);
         let sparks = pow(near, 60.0) * (0.35 + 0.65 * sin(metres * 71.0 + in.aside.z * 9.0) * sin(metres * 23.0));
         let light = in.radiance * mix(0.55, 1.35, smoothstep(-0.6, 0.9, x)) + pp.sun_light * sun_through() * max(sparks, 0.0) * 0.6;
-        let hides = there * max(mix(0.22, 0.9, edge), min(1.6 / max(in.still.y, 1.0), 0.9));
+        let hides = there * max(mix(mix(0.22, 0.09, close), mix(0.9, 0.62, close), edge), min(1.6 / max(in.still.y, 1.0), 0.9));
         out.colour = vec4<f32>(light * hides, hides);
         out.reactive = vec4<f32>(clamp(hides * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
         return out;
@@ -638,6 +653,22 @@ fn to_screen(p: vec3<f32>) -> vec4<f32> {
     }
     let dims = vec2<f32>(textureDimensions(scene_depth));
     return vec4<f32>((ndc.x * 0.5 + 0.5) * dims.x, (0.5 - ndc.y * 0.5) * dims.y, ndc.z, 1.0);
+}
+
+/// How high over the sea what the picture shows at a camera-relative point stands, metres; 0 off the picture, and where what
+/// is seen there is something else, nearer or further (a reed, the far shore).
+fn seen_height(p: vec3<f32>) -> f32 {
+    let q = to_screen(p);
+    if q.w < 0.0 {
+        return 0.0;
+    }
+    let dims = vec2<f32>(textureDimensions(scene_depth));
+    let d = textureLoad(scene_depth, clamp(vec2<i32>(q.xy), vec2<i32>(0), vec2<i32>(dims) - 1), 0);
+    if d <= 0.0 || abs(d / q.z - 1.0) > 0.12 {
+        return 0.0;
+    }
+    let hp = pp.inverse_view_proj * vec4<f32>(q.x / dims.x * 2.0 - 1.0, 1.0 - q.y / dims.y * 2.0, d, 1.0);
+    return hp.y / hp.w + pp.camera_pos.y;
 }
 
 /// 1 if nothing the picture shows lies over a point (camera-relative), 0 if a roof or a canopy does: steps up from it
