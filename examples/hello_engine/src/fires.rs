@@ -980,7 +980,7 @@ mod tests {
         let mut world = World::new();
         let smithy = world.spawn((Name::new("kept_Forge_2"),));
         let node = world.spawn((Name::new("kp_flame"), Parent { entity: smithy }));
-        let flame = |kind| Flame { base: Vec3::ZERO, height: 0.3, radius: 0.2, tongues: 5, kind };
+        let flame = |kind| Flame { base: Vec3::ZERO, height: 0.3, radius: 0.2, tongues: 5, kind, bed: 0.0 };
         assert_eq!(kind_at(&world, node, &flame(FlameKind::Brazier)), FlameKind::Forge);
         assert_eq!(kind_at(&world, node, &flame(FlameKind::Candle)), FlameKind::Candle, "a candle in a smithy");
         assert_eq!(book_of(FlameKind::Forge), FlameKind::Brazier);
