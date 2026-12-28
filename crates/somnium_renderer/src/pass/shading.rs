@@ -301,31 +301,47 @@ struct LampMemory {
     frame: u32,
     /// Last frame's camera; none after a new buffer.
     before: Option<(glam::Mat4, glam::Vec3)>,
-    /// Last frame's lamps by the bits of their positions, and their slots.
-    stood: std::collections::HashMap<[u32; 3], u32>,
+    /// Where last frame's lamps stood, and their slots.
+    stood: Vec<(glam::Vec3, u32)>,
 }
 
 const LAMP_HEAD_WORDS: usize = 32 + crate::cluster::MAX_LOCAL_LIGHTS;
 
-/// Each lamp's slot (shading.wgsl `LampMemory::slots`). One that stands where one stood last frame keeps that one's;
-/// any other takes the first that no lamp within its reach has, + 32 for its first frame. A lamp that moves is a new
-/// one each frame.
-fn lamp_slots(stood: &mut std::collections::HashMap<[u32; 3], u32>, lights: &[crate::cluster::GpuLocalLight]) -> Vec<u32> {
-    let key = |l: &crate::cluster::GpuLocalLight| l.position_ws.map(f32::to_bits);
-    let mut slots: Vec<Option<u32>> = lights.iter().map(|l| stood.get(&key(l)).copied()).collect();
-    for i in 0..lights.len() {
-        if slots[i].is_some() {
-            continue;
-        }
-        let at = glam::Vec3::from(lights[i].position_ws);
-        let taken = lights.iter().zip(&slots).fold(0u32, |taken, (other, slot)| match slot {
-            Some(slot) if at.distance(other.position_ws.into()) < lights[i].range + other.range => taken | 1 << (slot & 31),
+/// A lamp that went no further than this since last frame, metres, is the same lamp: a flame's light wanders with its
+/// flame, and one carried at a walk goes 3 cm a frame. (Asked for the very same place, no fire's light was ever known
+/// and every ray was still traced: 29 Dec 2026.) Anything faster, a thrown spell, is a new lamp each frame.
+const LAMP_STEP: f32 = 0.05;
+
+/// Each lamp's slot (shading.wgsl `LampMemory::slots`). One that stands where one stood last frame (`LAMP_STEP`) keeps
+/// that one's, unless it has come within reach of another with the same; any other takes the first that no lamp within
+/// its reach has, + 32 for its first frame.
+fn lamp_slots(stood: &mut Vec<(glam::Vec3, u32)>, lights: &[crate::cluster::GpuLocalLight]) -> Vec<u32> {
+    let at = |l: &crate::cluster::GpuLocalLight| glam::Vec3::from(l.position_ws);
+    let mut slots: Vec<Option<u32>> = vec![None; lights.len()];
+    let taken = |slots: &[Option<u32>], i: usize| {
+        lights.iter().zip(slots).fold(0u32, |taken, (other, slot)| match slot {
+            Some(slot) if at(&lights[i]).distance(at(other)) < lights[i].range + other.range => taken | 1 << (slot & 31),
             _ => taken,
+        })
+    };
+    for i in 0..lights.len() {
+        let near = (0..stood.len()).min_by(|&a, &b| {
+            at(&lights[i]).distance_squared(stood[a].0).total_cmp(&at(&lights[i]).distance_squared(stood[b].0))
         });
-        slots[i] = Some((0..16).find(|s| taken & (1 << s) == 0).map_or(16, |s| s + 32));
+        // The one it was is taken off the list: two lamps on one spot are two.
+        if let Some(near) = near.filter(|&n| at(&lights[i]).distance(stood[n].0) <= LAMP_STEP) {
+            let slot = stood.swap_remove(near).1;
+            slots[i] = (slot < 16 && taken(&slots, i) & 1 << slot == 0).then_some(slot);
+        }
+    }
+    for i in 0..lights.len() {
+        if slots[i].is_none() {
+            let taken = taken(&slots, i);
+            slots[i] = Some((0..16).find(|s| taken & 1 << s == 0).map_or(16, |s| s + 32));
+        }
     }
     let slots: Vec<u32> = slots.into_iter().flatten().collect();
-    *stood = lights.iter().zip(&slots).map(|(l, s)| (key(l), s & 31)).collect();
+    *stood = lights.iter().zip(&slots).map(|(l, s)| (at(l), s & 31)).collect();
     slots
 }
 
@@ -2210,15 +2226,18 @@ mod tests {
 
     #[test]
     fn lamps_that_meet_have_slots_of_their_own_and_keep_them() {
-        use std::collections::HashMap;
         let lamp = |x: f32| crate::cluster::GpuLocalLight { position_ws: [x, 2.0, 0.0], range: 7.0, ..bytemuck::Zeroable::zeroed() };
-        let mut stood = HashMap::new();
+        let mut stood = Vec::new();
         let first = super::lamp_slots(&mut stood, &[lamp(0.0), lamp(3.0), lamp(100.0)]);
         assert_eq!(first, [32, 33, 32], "new lamps are traced; the far one shares a slot");
-        // Another order, one gone, one new beside the first: the old keep theirs, the new one takes neither's.
-        assert_eq!(super::lamp_slots(&mut stood, &[lamp(100.0), lamp(3.0), lamp(1.0)]), [0, 1, 32]);
+        // Another order, one gone, one new beside the first, a flame's light 3 cm off: the old keep theirs, the new one
+        // takes neither's.
+        assert_eq!(super::lamp_slots(&mut stood, &[lamp(100.0), lamp(3.03), lamp(1.0)]), [0, 1, 32]);
         // The first comes back to a slot taken meanwhile.
         assert_eq!(super::lamp_slots(&mut stood, &[lamp(0.0), lamp(1.0), lamp(3.0)]), [34, 0, 1]);
+        // One that keeps its slot and comes within reach of another with the same gives it up.
+        let mut met = vec![(glam::Vec3::new(14.02, 2.0, 0.0), 0), (glam::Vec3::new(0.0, 2.0, 0.0), 0)];
+        assert_eq!(super::lamp_slots(&mut met, &[lamp(0.0), lamp(13.98)]), [0, 33]);
         // Twenty in one room: sixteen slots, the rest always traced.
         let many: Vec<_> = (0..20).map(|i| lamp(500.0 + i as f32 * 0.1)).collect();
         assert_eq!(super::lamp_slots(&mut stood, &many).iter().filter(|&&s| s == 16).count(), 4);
