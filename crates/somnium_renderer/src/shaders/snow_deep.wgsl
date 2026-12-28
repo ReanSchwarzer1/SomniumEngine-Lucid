@@ -341,7 +341,7 @@ fn snow_lane(xz: vec2<f32>, way: f32, footprint: f32) -> SnowLane {
 // ended on a kerb in an airbrush's edge.)
 fn snow_patch_field(world: vec3<f32>, footprint: f32, broad: f32) -> vec4<f32> {
     var cells = array<f32, 9>(61.0, 23.0, 8.7, 3.1, 1.1, 0.37, 0.13, 0.043, 0.014);
-    var parts = array<f32, 9>(0.20, 0.20, 0.19, 0.17, 0.14, 0.10, 0.06, 0.035, 0.022);
+    var parts = array<f32, 9>(0.20, 0.20, 0.19, 0.17, 0.14, 0.10, 0.075, 0.055, 0.040);
     var turns = array<vec2<f32>, 9>(vec2<f32>(0.94, 0.34), vec2<f32>(0.57, 0.82), vec2<f32>(0.05, 0.9987),
         vec2<f32>(-0.49, 0.87), vec2<f32>(-0.88, 0.47), vec2<f32>(-0.9975, -0.07), vec2<f32>(-0.77, -0.64), vec2<f32>(-0.26, -0.966), vec2<f32>(0.42, -0.907));
     let q = world.xz + world.y * vec2<f32>(0.61, -0.43);
@@ -488,7 +488,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         // A thin snow that melts: roofs are colder than the ground and hold it, trodden ways lose it first, slopes turned
         // to the sun before those in shade. What lies flat and low (a kerb, a step, a rim) keeps half of what a roof does.
         let sun = snow_params.p2.xz / max(length(snow_params.p2.xz), 1e-4);
-        var eaten = select(0.08 + 0.32 * way, mix(-0.30, -0.02, smoothstep(0.97, 0.995, geo_n.y)), made) + 0.5 * dot(geo_n.xz, sun);
+        var eaten = select(0.08 + 0.32 * way, mix(-0.30, -0.02, smoothstep(0.90, 0.99, geo_n.y)), made) + 0.5 * dot(geo_n.xz, sun);
         let melt = snow_params.p7.z * smoothstep(0.0, 0.2, deep);
         if geo_n.y > 0.9 && way > 0.0 {
             // Feet clear the stones' tops, and what is left lies in the low ground between them, in wedges and crumbs: the
@@ -497,7 +497,11 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
             let clump = 0.6 * (snow_noise(world.xz, 0.31) - 0.5) * snow_fade(footprint, 0.31)
                 + 0.4 * (snow_noise(world.zx + 1.9, 0.083) - 0.5) * snow_fade(footprint, 0.083);
             let crumb = (snow_noise(world.xz, 0.017) - 0.5) * snow_fade(footprint, 0.017);
-            eaten -= saturate(way * 2.5) * clamp(1.5 * (0.43 - terrain_relief_seen) + 0.8 * clump + 0.16 * crumb, -0.34, 0.40);
+            // Where feet and wheels go most it is all but gone, a step beside that it lies nearly whole. (Evenly strewn it
+            // read as a stencil: two blind judges, s14b, 28 Dec; lip.py.)
+            let broad = (snow_noise(vec2<f32>(dot(world.xz, vec2<f32>(0.94, 0.34)), dot(world.xz, vec2<f32>(-0.34, 0.94))), 2.3) - 0.5)
+                * snow_fade(footprint, 2.3);
+            eaten -= saturate(way * 2.5) * clamp(1.5 * (0.43 - terrain_relief_seen) + 0.8 * clump + 0.16 * crumb + 1.1 * broad, -0.46, 0.55);
         }
         // The ray is sent only where its answer decides: not where snow lies without it, nor where none would with it.
         let least = deep - melt * eaten - field.x;
@@ -525,7 +529,9 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     // Beside melting snow the ground is wet: a dark rim a hand wide round each patch, on what faces the sky and sees it.
     var wet_rim = 0.0;
     if melts && geo_n.y > 0.5 && snow_params.p7.w < 0.3 {
-        wet_rim = smoothstep(-0.10, 0.0, deep - field.x) * (1.0 - smoothstep(0.02, 0.2, footprint)) * smoothstep(0.5, 0.8, geo_n.y);
+        let to_snow = deep - field.x;
+        // Wet a hand wide, and dark where the snow's edge stands on the stone.
+        wet_rim = (0.95 * smoothstep(-0.16, -0.02, to_snow) + 0.55 * smoothstep(-0.035, 0.0, to_snow)) * (1.0 - smoothstep(0.02, 0.2, footprint)) * smoothstep(0.5, 0.8, geo_n.y);
         if wet_rim > 0.01 {
             wet_rim *= snow_open(world + geo_n * 0.03, 0.05, dist);
         }
@@ -605,7 +611,8 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         // (world-land, 26 Dec), so there the smooth slope holds it, broken by the ground's own noises. Flat things (a roof)
         // have one slope either way, and what lies nearly level is not broken.
         let far_mesh = smoothstep(0.025, 0.06, footprint);
-        let up = mix(min(geo_n.y, face_n.y + 0.1), geo_n.y, far_mesh);
+        // (The face's own slope only keeps snow off what stands upright: at 0.1 a fire bowl held it in triangles, s14b.)
+        let up = mix(min(geo_n.y, face_n.y + 0.25), geo_n.y, far_mesh);
         let wind = snow_params.p3.xy / max(length(snow_params.p3.xy), 1e-4);
         var ragged = (fine * 0.22 * snow_fade(footprint, 0.19) + mid * 0.1 * snow_fade(footprint, 1.7));
         if far_mesh > 0.0 {
@@ -640,9 +647,21 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         // It is a finger deep and ends in a rounded lip, through which the ground shows where it is thinnest. (Flat to its
         // edge, it was white paint: s11mo.)
         let rise = max(deep - field.x, 0.0);
-        let lip = exp(-rise / 0.055);
-        s.normal = normalize(s.normal + vec3<f32>(field.z, 0.0, field.w) * (select(0.26, 0.05, dry) * lip * (1.0 - snow_glass())));
-        s.albedo = mix(s.albedo, old.albedo, 0.45 * exp(-rise / 0.035) * (1.0 - smoothstep(0.02, 0.1, footprint)));
+        let near = 1.0 - smoothstep(0.02, 0.1, footprint);
+        if melts && snow_params.p7.w < 0.3 {
+            // Under a grey sky a leaning lip is no darker than the top, so the edge is shaded for what it does not see of
+            // the sky, and the snow greys where it is thin (s14b's judges: a flat decal, one white).
+            let lip = clamp(vec2<f32>(field.z, field.w) * (0.12 * exp(-rise / 0.075)), vec2<f32>(-0.9), vec2<f32>(0.9));
+            s.normal = normalize(s.normal + vec3<f32>(lip.x, 0.0, lip.y));
+            s.albedo *= mix(1.0, (1.0 - 0.40 * exp(-rise / 0.022)) * (1.0 - 0.16 * exp(-rise / 0.12)), near);
+            s.albedo = mix(s.albedo, old.albedo, 0.30 * exp(-rise / 0.05) * near);
+            // Wet snow does not sparkle.
+            snow_spark = min(snow_spark, 0.04);
+        } else {
+            let lip = exp(-rise / 0.055);
+            s.normal = normalize(s.normal + vec3<f32>(field.z, 0.0, field.w) * (select(0.26, 0.05, dry) * lip * (1.0 - snow_glass())));
+            s.albedo = mix(s.albedo, old.albedo, 0.45 * exp(-rise / 0.035) * near);
+        }
     }
     snow_shade *= whole;
     s.albedo = mix(old.albedo, s.albedo, whole);
