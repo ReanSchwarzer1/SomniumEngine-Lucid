@@ -81,7 +81,9 @@ fn way_open(origin: vec3<f32>, dir: vec3<f32>, reach: f32) -> f32 {
 // How far over a fire something stops its smoke, m.
 fn roof_over(origin: vec3<f32>) -> f32 {
     var rq: ray_query;
-    rayQueryInitialize(&rq, smoke_accel, RayDesc(0x1u, 0x1u, 0.02, 30.0, origin, vec3<f32>(0.0, 1.0, 0.0)));
+    // What hangs within a metre of the fire is a pot, a spit, a grate or the throat of its flue, never a roof: smoke goes round
+    // it. Taken for a roof, a pot spread the smoke in a fan metres wide.
+    rayQueryInitialize(&rq, smoke_accel, RayDesc(0x1u, 0x1u, 1.0, 30.0, origin, vec3<f32>(0.0, 1.0, 0.0)));
     rayQueryProceed(&rq);
     let hit = rayQueryGetCommittedIntersection(&rq);
     return select(1.0e6, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE);
