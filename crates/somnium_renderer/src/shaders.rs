@@ -572,7 +572,7 @@ mod tests {
             gi_plane_test: true,
             terrain_morph_fix: true,
             sun_close: true,
-            lamp_memory: true,
+            lamp_memory: 3,
             fog_traced_far: true,
             sun_clip: true,
             impostor_leaf_fresnel: true,

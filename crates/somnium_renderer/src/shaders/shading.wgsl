@@ -31,10 +31,12 @@ enable wgpu_ray_query;
 //!endif
 
 /// `SOMNIUM_LAMP_MEMORY` (light_switches.rs): each lamp costs a ray on every pixel its light meets, and a room by night
-/// has five (14 of a frame's 30 ms in the wreckers' hull, 29 Dec 2026). With this on a pixel keeps whether each lamp
-/// reached it, finds that again where last frame's camera saw the same point, and traces a third of its lamps a frame.
+/// has five (12 of a frame's 29 ms in the wreckers' hull, 29 Dec 2026). At N a pixel keeps whether each lamp reached
+/// it, finds that again where last frame's camera saw the same point, and traces each lamp every Nth frame, 0 = always.
+/// All pixels of a 16 x 16 tile trace the same lamps: where neighbours took turns, each group the card shades together
+/// still waited for every lamp's ray, and nothing was gained.
 /// A lamp that moved or just came, a point not seen before and all within 2 m of the eye are traced as ever.
-const LAMP_MEMORY: bool = false;
+const LAMP_MEMORY: u32 = 0u;
 
 /// What `ShadingPass::remember_lamps` writes, then two frames of one word a pixel: bits 0 to 15 the lamps' slots that
 /// reach it, 16 to 31 its distance (`lamp_depth_code`; 0 = nothing kept).
@@ -91,7 +93,8 @@ fn remembered_lamp(lit: vec3<f32>, p: vec3<f32>, geometric_normal: vec3<f32>, em
             *kept |= before & bit;
             return vec3<f32>(0.0);
         }
-        if before != 0u && given < 32u && (slot + pixel.x + 2u * pixel.y + lamp_memory.frame) % 3u != 0u {
+        let tile = pixel / 16u;
+        if before != 0u && given < 32u && (slot + tile.x + 2u * tile.y + lamp_memory.frame) % max(LAMP_MEMORY, 1u) != 0u {
             *kept |= before & bit;
             return select(vec3<f32>(0.0), lit, (before & bit) != 0u);
         }
@@ -4561,7 +4564,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let hair = (material.flags & 16u) != 0u;
             var lamps_kept = 0u;
             var lamps_known = 0u;
-            if LAMP_MEMORY && cluster_data.count > 0u {
+            if LAMP_MEMORY > 0u && cluster_data.count > 0u {
                 lamps_known = lamps_before(hit_point);
             }
             for (var i = 0u; i < cluster_data.count; i++) {
@@ -4603,7 +4606,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
 
                 let lamp = lamp_light(ll, surface, hit_point, bitangent, hair);
-                if LAMP_MEMORY {
+                if LAMP_MEMORY > 0u {
                     local_light_contrib += remembered_lamp(lamp.lit, hit_point, shadow_normal, lamp.at, light_idx,
                         frag_coord, lamps_known, &lamps_kept);
                 } else {
@@ -4611,7 +4614,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
             }
             //!if LOCAL_SHADOWS
-            if LAMP_MEMORY && all(frag_coord < lamp_memory.size) {
+            if LAMP_MEMORY > 0u && all(frag_coord < lamp_memory.size) {
                 // Skin's lamps go their own way above and keep nothing.
                 lamp_memory.words[lamp_word(frag_coord, false)] =
                     select(lamps_kept | (lamp_depth_code(view_depth) << 16u), 0u, skin > 0.0);

@@ -330,9 +330,10 @@ fn lamp_slots(stood: &mut std::collections::HashMap<[u32; 3], u32>, lights: &[cr
 }
 
 impl LampMemory {
-    /// One pixel's room, for the binding alone, until the switch asks for a picture's.
+    /// A few pixels' room, for the binding alone, until the switch asks for a picture's (the shader's struct ends on
+    /// 16 bytes: one pixel's words were 8 short and stopped the game).
     fn new(device: &wgpu::Device) -> Self {
-        Self { buffer: Self::alloc(device, 1), size: [0, 0], frame: 0, before: None, stood: Default::default() }
+        Self { buffer: Self::alloc(device, 8), size: [0, 0], frame: 0, before: None, stood: Default::default() }
     }
 
     fn alloc(device: &wgpu::Device, pixels: u64) -> wgpu::Buffer {
@@ -1873,7 +1874,7 @@ impl ShadingPass {
     #[allow(clippy::too_many_arguments)]
     pub fn remember_lamps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lights: &[crate::cluster::GpuLocalLight],
         view_proj_rel: glam::Mat4, camera: glam::Vec3, width: u32, height: u32) {
-        if !crate::light_switches::get().lamp_memory || self.local_shadow_tlas.is_none() {
+        if crate::light_switches::get().lamp_memory == 0 || self.local_shadow_tlas.is_none() {
             return;
         }
         if self.lamps.size != [width, height] {

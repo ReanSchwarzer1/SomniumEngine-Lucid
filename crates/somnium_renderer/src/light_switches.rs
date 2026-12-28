@@ -29,7 +29,7 @@
 //! | `SOMNIUM_CLIFF_TRUE` | off | Steep ground projects its scan by the triangle drawn, so none smears (`terrain_material.wgsl`). |
 //! | `SOMNIUM_FROM_EYE` | off | Meshes are drawn from the eye without 1 mm steps far from the origin (`shading.wgsl` `FROM_EYE`). |
 //! | `SOMNIUM_SUN_CLOSE` | off | The first 5 cm of the sun's ray, near the eye, meet other drawn things too (`restir_di.wgsl`). |
-//! | `SOMNIUM_LAMP_MEMORY` | off | A pixel keeps its lamps' shadows and traces a third of them a frame (`shading.wgsl`). |
+//! | `SOMNIUM_LAMP_MEMORY` | 0 | N: a pixel keeps its lamps' shadows and traces each lamp every Nth frame (`shading.wgsl`). |
 //! | `SOMNIUM_SMOKE_BY_FIRE` | 0 | 1: smoke takes the planet's or the moon's light, and its own fire's (`particle.wgsl`). |
 //! | `SOMNIUM_SOFT_PUFFS` | 0 | 1: spray, dust and mist are torn veils that fade where they meet something (particle.wgsl). |
 //! | `SOMNIUM_SMOKE_PLUME` | 0 | 1: the smoke of fires and chimneys is one torn body following the wind, not puffs (`plume.wgsl`). |
@@ -128,8 +128,8 @@ pub struct LightSwitches {
     pub from_eye: bool,
     /// `SOMNIUM_SUN_CLOSE=1` (lane engine, 29 Dec 2026); see restir_di.wgsl `SUN_CLOSE`.
     pub sun_close: bool,
-    /// `SOMNIUM_LAMP_MEMORY=1` (lane engine, 29 Dec 2026); see shading.wgsl `LAMP_MEMORY`.
-    pub lamp_memory: bool,
+    /// `SOMNIUM_LAMP_MEMORY=<0..>` (lane engine, 29 Dec 2026); see shading.wgsl `LAMP_MEMORY`.
+    pub lamp_memory: u32,
 }
 
 impl Default for LightSwitches {
@@ -141,7 +141,7 @@ impl Default for LightSwitches {
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
             impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false, living_faces: false,
             cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0,
-            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false, sun_close: false, lamp_memory: false }
+            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false, sun_close: false, lamp_memory: 0 }
     }
 }
 
@@ -175,7 +175,7 @@ const WATER_NETS: &str = "const WATER_NETS: f32 = 0.0;";
 const CLIFF_TRUE: &str = "const CLIFF_TRUE: bool = false;";
 const FROM_EYE: &str = "const FROM_EYE: bool = false;";
 const SUN_CLOSE: &str = "const SUN_CLOSE: bool = false;";
-const LAMP_MEMORY: &str = "const LAMP_MEMORY: bool = false;";
+const LAMP_MEMORY: &str = "const LAMP_MEMORY: u32 = 0u;";
 const DAY_FLAMES: &str = "const DAY_FLAMES: f32 = 0.0;";
 const SMOKE_BY_NIGHT: &str = "const SMOKE_BY_NIGHT: bool = false;";
 const SOFT_PUFFS: &str = "const SOFT_PUFFS: bool = false;";
@@ -255,7 +255,7 @@ impl LightSwitches {
             cliff_true: on("SOMNIUM_CLIFF_TRUE"),
             from_eye: on("SOMNIUM_FROM_EYE"),
             sun_close: on("SOMNIUM_SUN_CLOSE"),
-            lamp_memory: on("SOMNIUM_LAMP_MEMORY"),
+            lamp_memory: std::env::var("SOMNIUM_LAMP_MEMORY").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         }
     }
 
@@ -272,7 +272,7 @@ impl LightSwitches {
             || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
             || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.living_faces || self.cloud_haze || self.heap_underside
-            || self.shore() || self.from_eye || self.sun_close || self.lamp_memory || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
+            || self.shore() || self.from_eye || self.sun_close || self.lamp_memory > 0 || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
     }
 
     /// One line for the log and the shader fingerprint.
@@ -364,11 +364,13 @@ impl LightSwitches {
             (self.cliff_true, CLIFF_TRUE),
             (self.from_eye, FROM_EYE),
             (self.sun_close, SUN_CLOSE),
-            (self.lamp_memory, LAMP_MEMORY),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
             }
+        }
+        if self.lamp_memory > 0 {
+            out = out.replace(LAMP_MEMORY, &format!("const LAMP_MEMORY: u32 = {}u;", self.lamp_memory));
         }
         if self.gi_sky_cap != d.gi_sky_cap {
             out = out.replace(GI_SKY_WEIGHT_CAP, &format!("const GI_SKY_WEIGHT_CAP: f32 = {:?};", self.gi_sky_cap));
