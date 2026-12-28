@@ -581,6 +581,11 @@ pub struct SomniumRenderer {
     particle_pass: ParticlePass,
     /// Particle instances to render this frame (uploaded in render()).
     pending_particles: Vec<GpuParticle>,
+    /// Sprites and sheets the game makes itself, given each frame in `GameApp::on_render` and drawn once with the
+    /// emitters' (Sunscar, lane vfx, 28 Dec 2026).
+    pub game_sprites: Vec<GpuParticle>,
+    /// The game's bent air, in the world; kept until it is changed.
+    pub haze: Vec<crate::pass::postprocess::Haze>,
 
     /// Phase 13: Water pass.
     pub water_pass: crate::pass::water::WaterPass,
@@ -1947,6 +1952,8 @@ impl SomniumRenderer {
             editor_glow_style: Default::default(),
             particle_pass,
             pending_particles: Vec::new(),
+            game_sprites: Vec::new(),
+            haze: Vec::new(),
             indirect: crate::indirect::IndirectDrawBuffer::new(&ctx.device),
             transparent_pass,
             scene_capture,
@@ -3546,6 +3553,7 @@ impl SomniumRenderer {
     /// uploads the data and draws instanced billboards in `render()`.
     pub fn set_particles(&mut self, particles: Vec<GpuParticle>) {
         self.pending_particles = particles;
+        self.pending_particles.append(&mut self.game_sprites);
     }
 
     /// Resize all internal renderer targets.
@@ -8484,6 +8492,13 @@ impl SomniumRenderer {
         // very values being inspected.
         let debugging =
             self.taa_pass.debugging() || (self.shading_debug > 34.5 && self.shading_debug < 35.5);
+        self.postprocess_pass.haze = Default::default();
+        if !debugging {
+            for (h, to) in self.haze.iter().zip(self.postprocess_pass.haze.chunks_exact_mut(2)) {
+                to[0] = (h.at - self.camera_pos).extend(h.radius).to_array();
+                to[1] = [h.strength, h.ring, 0.0, 0.0];
+            }
+        }
         self.postprocess_pass.set_params(
             &ctx.queue,
             if debugging { 1.0 } else { self.exposure },

@@ -504,7 +504,7 @@ fn the_post_params_struct_matches_the_rust_layout() {
     let naga::TypeInner::Struct { members, span } = &ty.inner else {
         panic!("PostParams is not a struct");
     };
-    assert_eq!(*span, 124 * 4, "WGSL size disagrees with POST_PARAM_FLOATS");
+    assert_eq!(*span, (124 + 48) * 4, "WGSL size disagrees with POST_PARAM_FLOATS");
     let offset = |name: &str| {
         members
             .iter()

@@ -233,6 +233,98 @@ fn coal_noise(p: vec3<f32>) -> f32 {
     return sum;
 }
 
+// ── The game's own sheets (bit 11; Sunscar, lane vfx, 28 Dec 2026): four free corners in the world and a pattern by its
+// number in bits 12 to 14 (pass/particle.rs `Sheet`, `GpuParticle::sheet`). `position` and `tip_tint` are the old end's two
+// corners, `uv_rect.xyz` and (`uv_rect.w`, `rotation`, `flutter`) the new end's; `size` and `aspect` are the pattern's own
+// two numbers, `a` and `b`. Nothing but a game sends one.
+const SHEET: u32 = 2048u;
+struct Seen { rgb: vec3<f32>, a: f32, covers: f32 }
+// A billow's or a thread's roughness, about 0 to 1: slopes at a lattice's points, four sizes, each turned against the last.
+fn billow(p: vec2<f32>) -> f32 {
+    var q = p; var n = .5; var gain = .62;
+    for (var o = 0; o < 4; o++) { n += gain * slope_noise(q); gain *= .55; q = mat2x2(1.66, 1.2, -1.2, 1.66) * q + 5.3; }
+    return n;
+}
+// How the scene lights a solid scrap or a bare blade: the sun by its shadows and the clouds, the sky and the land round it.
+// `gloss` 0 to 1 is how much of it is a mirror's.
+fn sheet_light(in: Out, albedo: vec3<f32>, gloss: f32) -> vec3<f32> {
+    let v = normalize(in.view_dir); let l = normalize(sun.direction);
+    var n = normalize(cross(dpdx(in.view_dir), dpdy(in.view_dir)) + vec3(0., 1e-12, 0.));
+    if dot(n, v) > 0. { n = -n; }
+    var seen = 1.;
+    if sky_on.x > .5 {
+        seen = sun_seen(in.world, length(in.view_dir)) * in.open.x;
+        if cloud_shadow_params.w > 0. {
+            seen *= textureSampleLevel(cloud_shadow_tex, env_sampler, (in.world.xz - cloud_shadow_params.xy) / max(cloud_shadow_params.z, 1.) * .5 + .5, 0.).r;
+        }
+    }
+    let r = reflect(v, n);
+    // A scrap is thin: light comes through it too.
+    var light = albedo * sun.color * (seen * (.75 * max(dot(n, l), 0.) + .25 * max(-dot(n, l), 0.)) * .3183099 * (1. - gloss));
+    light += sun.color * (gloss * seen * .9 * pow(max(dot(r, l), 0.), 90.));
+    if sky_on.x > .5 {
+        let open = mix(ROOM_SKY, 1., in.open.y) * sun.ibl_intensity;
+        let round = mix(textureSampleLevel(env_cube, env_sampler, vec3(0., -1., 0.), 6.).rgb, textureSampleLevel(env_cube, env_sampler, vec3(0., 1., 0.), 6.).rgb, .5 + .5 * n.y);
+        light += (albedo * round * (1. - gloss) + textureSampleLevel(env_cube, env_sampler, r, 3.).rgb * gloss) * open;
+    } else { light += albedo * sun.color * (.08 * sun.ibl_intensity); }
+    return light;
+}
+fn sheet(in: Out) -> Fragment {
+    let kind = (in.flags >> 12u) & 7u; let lit = (in.flags & 8u) != 0u;
+    let a = in.plume.x; let b = in.plume.y; let u = in.local_uv.x; let v = in.local_uv.y;
+    let q = in.local_uv * 2. - 1.; let r = length(q); let far = length(in.view_dir);
+    var s = Seen(in.colour.rgb, 0., 1.);
+    if kind == 0u {
+        // A ribbon: soft across, `a` of its strength left at its old end.
+        s.a = pow(max(1. - abs(q.y), 0.), max(b, .1)) * mix(a, 1., u) * soft_depth(in, .05);
+    } else if kind == 1u {
+        // A blade's blur: threads along its way where the edge caught light, most at the tip, `a` of it left at its old end.
+        let threads = .55 + .45 * flame_noise(vec2(v * in.plume.w * 90., 7.)) + .3 * (flame_noise(vec2(v * in.plume.w * 260., 3.)) - .5);
+        s.a = mix(a, 1., u) * smoothstep(0., .6, v) * (1. - smoothstep(.97, 1., v)) * threads * soft_depth(in, .03);
+        if lit { s.rgb = sheet_light(in, in.colour.rgb, b); }
+    } else if kind == 2u {
+        // A ring, broken along its way; with `a` 0 a soft disc.
+        let across = (r - a) / max(b, .01);
+        let broken = select(1., .35 + 1.3 * saturate(billow(q / max(r, .01) * 1.7 + a * 1.3) - .2), a > 0.);
+        s.a = exp(-across * across) * broken * saturate((1. - r) * 6.) * soft_depth(in, .02);
+    } else if kind == 3u {
+        // A ward: what one sees of it is its rim, uneven and moving, and where it was struck; its middle stays clear.
+        let turn = q / max(r, .01);
+        let round = billow(turn * 1.4 + vec2(a * .21, -a * .13));
+        let rim = exp(-pow((r - .95) / .012, 2.)) * smoothstep(.35, 1., round) + .1 * pow(min(r / .95, 1.), 12.) * round * step(r, .95);
+        let ridge = 1. - abs(billow(q * 1.9 + vec2(a * .16, a * -.11)) - .5) * 9.;
+        let threads = (.03 + .3 * exp(-b * 5.) * exp(-pow((r - b * 2.4) / .3, 2.))) * pow(saturate(ridge), 3.) * step(r, .95);
+        let front = (r - b * 3.2) / .035;
+        let struck = .45 * exp(-front * front) * exp(-b * 9.) * (.3 + round) + .5 * exp(-r * r * 40.) * exp(-b * 22.);
+        s.a = (rim + threads + struck * step(r, .97)) * soft_depth(in, .08);
+    } else if kind == 4u {
+        // A billow of burning gas: thick and hottest within, thin and cooler toward its torn edge; the light of a black
+        // body at its heat, so its colours are a flame's own.
+        let at = q + .55 * vec2(slope_noise(q * 1.3 + b * 7.3), slope_noise(q * 1.3 - b * 5.1 + 9.));
+        let n = billow(at * 1.55 + vec2(b * 3.7, -b * 9.1));
+        let thick = saturate((1. - r * r) * 1.35 + (n - .5) * 1.5 - in.colour.z);
+        let kelvin = mix(1000., a, smoothstep(.05, 1., thick * (.35 + .8 * saturate(n))));
+        s.rgb = blackbody_rgb(kelvin) * (in.colour.x * blackbody_cd(kelvin) / blackbody_cd(a));
+        s.a = in.colour.w * smoothstep(0., .3, thick) * smoothstep(1., .8, r) * soft_depth(in, .25 * in.plume.z);
+        s.covers = in.colour.y;
+    } else {
+        // A chip: a solid scrap with split ends, cut sharp at a pixel.
+        let ends = 1. - abs(q.x) - a * .5 * flame_noise(vec2(v * 7. + b * 13., a * 9.));
+        let side = 1. - abs(q.y) - a * .35 * flame_noise(vec2(u * 5. + a * 7., b * 5.));
+        let d = min(ends, side); let w = max(fwidth(d), 1e-4);
+        s.a = saturate(d / w + .5);
+        if lit { s.rgb = sheet_light(in, in.colour.rgb * (.75 + .5 * flame_noise(vec2(u * 3., v * 23. + a * 9.))), b); }
+    }
+    if !lit { s.rgb *= fire_eye(); }
+    // What stands before the eye itself does not fill the picture.
+    s.a *= smoothstep(.1, .4, far);
+    if kind != 4u { s.a = saturate(s.a * in.colour.a); }
+    var out: Fragment;
+    out.colour = vec4(max(s.rgb, vec3(0.)) * s.a, select(s.a * s.covers, 0., (in.flags & 1u) != 0u));
+    out.reactive = vec4(saturate(s.a), 0., 0., 0.);
+    return out;
+}
+
 // One pixel's angle, radians: the view-projection's second row is as long as the projection's own.
 fn pixel_angle() -> f32 {
     let row = vec3(pview.view_proj[0].y, pview.view_proj[1].y, pview.view_proj[2].y);
@@ -274,6 +366,11 @@ fn pixel_angle() -> f32 {
         // A bed of coals (bit 6) lies on whatever stands there, the mound and the logs' feet: a square facing the eye,
         // wide enough for the whole of it, whose fragments find the surface behind them (`fs_main`).
         corner = p.position + (pview.camera_right * (uv.x - .5) + pview.camera_up * (.5 - uv.y)) * p.size * 1.5;
+    } else if (p.flags & SHEET) != 0u {
+        // A sheet of the game's own (bit 11), between its four corners.
+        let last = vec3(p.uv_rect.w, p.rotation, p.flutter);
+        corner = mix(mix(p.position, p.tip_tint, uv.y), mix(p.uv_rect.xyz, last, uv.y), uv.x);
+        out.plume = vec4(p.size, p.aspect, length(p.uv_rect.xyz - p.position), length(p.tip_tint - p.position));
     } else if (p.flags & 128u) != 0u {
         // A spark (bit 7): the streak it draws in its shutter, from where it was to where it is, as wide as it is.
         let travel = p.uv_rect.xyz * p.uv_rect.w;
@@ -315,7 +412,7 @@ fn pixel_angle() -> f32 {
     //!if LOCAL_SHADOWS
     if (p.flags & 8u) != 0u {
         // Four rays to a puff, one a corner, so what is open fades across it.
-        let side = (corner - p.position) / max(p.size, .01);
+        let side = select((corner - p.position) / max(p.size, .01), vec3(0.), (p.flags & SHEET) != 0u);
         out.open.y = way_open(p.position, normalize(vec3(0., 1.2, 0.) + side), 60.);
         if dot(sun.color, vec3(1.)) > 0. {
             out.open.x = way_open(mix(p.position, corner, .5), normalize(sun.direction), 2000.);
@@ -325,6 +422,7 @@ fn pixel_angle() -> f32 {
     out.uv = p.uv_rect.xy + uv*p.uv_rect.zw;
     out.local_uv = uv; out.colour = p.color; out.tip = p.tip_tint;
     out.uv_rect = p.uv_rect;
+    if (p.flags & SHEET) != 0u { out.tip = vec3(1.); out.uv_rect = vec4(0.); out.flutter = 0.; }
     out.texture_index = p.texture_index; out.flags = p.flags;
     return out;
 }
@@ -468,6 +566,7 @@ struct Fragment {
         out.reactive = vec4(coverage, 0., 0., 0.);
         return out;
     }
+    if (in.flags & SHEET) != 0u { return sheet(in); }
     var sprite = vec4(1.);
     // Lit and a flame at once (bits 3 and 4): the smoke of a fire, a torn puff whose `uv_rect` holds the light its own
     // fire throws on it (somnium_core particle.rs), in cd/m2 for a white puff.

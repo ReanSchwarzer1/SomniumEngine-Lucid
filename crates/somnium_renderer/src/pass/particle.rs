@@ -16,9 +16,47 @@ pub struct GpuParticle {
     /// smoke drawn as one body (particle.wgsl `PLUME` gives what each field then holds). A fire's (somnium_core
     /// `FlameCard`, `CoalBed`): bit 5 a flame's card from its simulated book, bit 9 a small one; bit 6 a bed of coals
     /// lying flat; bit 7 a spark drawn as its streak.
+    /// Bit 11 a sheet of the game's own with four free corners ([`GpuParticle::sheet`]), its pattern in bits 12 to 14.
     pub flags: u32,
     /// Tip displacement in sprite-width units; its base stays pinned.
     pub flutter: f32,
+}
+/// What a sheet shows (particle.wgsl `sheet`). `u` runs from its first two corners to its last two, `v` across.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    /// Light or smoke along a way: soft across. `a` the share of its strength left at its old end, `b` how narrow (2 to 8).
+    Ribbon = 0,
+    /// The blur a blade leaves, hilt to tip across: `a` as the ribbon's, `b` its gloss. With the lit bit it shows the sky
+    /// and the sun, as steel does.
+    Sweep = 1,
+    /// A ring, or with `a` 0 a soft disc: `a` its place out from the middle, `b` its width, both 0 to 1.
+    Ring = 2,
+    /// A ward: a bright broken rim, a clear middle; `a` its clock, `b` seconds since it was last struck (at the middle).
+    Ward = 3,
+    /// A billow of fire: `a` its hottest, kelvin, `b` its seed and age; colour: luminance, unused, how torn, density.
+    Fire = 4,
+    /// A solid chip (splinter, straw, stone, ice): `a` how ragged, `b` its gloss. Give it the lit bit.
+    Chip = 5,
+}
+impl GpuParticle {
+    /// A sheet between four corners in the world: `corners` old end side 0 and 1, then new end side 0 and 1. `flags`: 1
+    /// adds its light, 8 is lit by the sun and sky; without 8 its colour is its own light, cd/m2, seen as a fire is.
+    #[must_use]
+    pub fn sheet(kind: Sheet, corners: [glam::Vec3; 4], color: [f32; 4], a: f32, b: f32, flags: u32) -> Self {
+        let [p, q, r, s] = corners;
+        Self {
+            position: p.to_array(),
+            size: a,
+            color,
+            tip_tint: q.to_array(),
+            aspect: b,
+            uv_rect: [r.x, r.y, r.z, s.x],
+            rotation: s.y,
+            texture_index: -1,
+            flags: (flags & 9) | 1 << 11 | (kind as u32) << 12,
+            flutter: s.z,
+        }
+    }
 }
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -508,5 +546,14 @@ mod tests {
         let xs = |v: Vec<GpuParticle>| { let mut x: Vec<_> = v.iter().map(|p| p.position[0]).collect(); x.sort_by(f32::total_cmp); x };
         assert_eq!(xs(nearest(&all, glam::Vec3::ZERO, 3)), [1.0, 2.0, 3.0]);
         assert_eq!(nearest(&all, glam::Vec3::ZERO, 10).len(), 6, "only the unsound one goes");
+    }
+
+    #[test]
+    fn a_sheet_holds_its_four_corners() {
+        let c = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, glam::vec3(4.0, 5.0, 6.0)];
+        let s = GpuParticle::sheet(Sheet::Chip, c, [1.0; 4], 0.5, 0.25, 8 | 32);
+        assert_eq!((s.position, s.tip_tint), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        assert_eq!((s.uv_rect, s.rotation, s.flutter), ([0.0, 0.0, 1.0, 4.0], 5.0, 6.0));
+        assert_eq!(s.flags, 8 | 1 << 11 | 5 << 12, "only what a sheet knows is kept");
     }
 }
