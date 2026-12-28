@@ -441,16 +441,17 @@ fn snow_bank(world: vec3<f32>, geo_n: vec3<f32>, wind: vec2<f32>, dist: f32) -> 
 
 /// The player's own boot prints in what lies (snow_map.rs `PRINT_*`): a ring of 128 x 128 half-metre cells at the end of the
 /// snowline map's buffer, one print to a cell: x, z, heading, and its strength (minus for a left boot). Returns the slope
-/// (d height / dx, dz) and how deep inside a print this is, 0..1.
-fn snow_tracks(xz: vec2<f32>) -> vec3<f32> {
+/// (d height / dx, dz), how deep inside a print this is, 0..1, and how much of a thin dry cover the sole lifted here, 0..1.
+fn snow_tracks(xz: vec2<f32>) -> vec4<f32> {
     let n = 128;
     let base = i32(snow_params.p5.x) * i32(snow_params.p5.y);
     let q = xz * 2.0 - 0.5;
     let c = vec2<i32>(floor(q));
     var slope = vec2<f32>(0.0);
     var deep = 0.0;
-    // The sole's edge is crumbled: 34 cm of hole for 30 of boot, broad at the ball, narrow at the heel.
-    let rough = (snow_noise(xz, 0.033) - 0.5) * 0.30 + (snow_noise(xz, 0.012) - 0.5) * 0.14;
+    var tread = 0.0;
+    // The sole's edge is crumbled: 34 cm of hole for 30 of boot, broad at the ball, narrow at the arch.
+    let rough = (snow_noise(xz, 0.033) - 0.5) * 0.16 + (snow_noise(xz, 0.012) - 0.5) * 0.12;
     for (var k = 0; k < 4; k = k + 1) {
         let cell = (c + vec2<i32>(k & 1, k >> 1u)) & vec2<i32>(n - 1);
         let at = base + (cell.y * n + cell.x) * 4;
@@ -463,7 +464,8 @@ fn snow_tracks(xz: vec2<f32>) -> vec3<f32> {
         let along = vec2<f32>(cos(turn), sin(turn));
         let out = vec2<f32>(-along.y, along.x) * sign(strength);
         let u = dot(d, along) / 0.17;
-        let half_width = 0.062 + 0.013 * u;
+        let arch = exp(-pow((u + 0.22) / 0.24, 2.0));
+        let half_width = (0.062 + 0.007 * u) * (1.0 - 0.20 * arch);
         let p = vec2<f32>(u, (dot(d, out) - 0.012 * u) / half_width);
         let r = pow(pow(abs(p.x), 2.6) + pow(abs(p.y), 2.6), 1.0 / 2.6) + rough;
         let away = normalize(along * p.x / 0.17 + out * p.y / half_width + 1e-5);
@@ -471,9 +473,14 @@ fn snow_tracks(xz: vec2<f32>) -> vec3<f32> {
         let wall = smoothstep(0.62, 0.84, r) * (1.0 - smoothstep(0.84, 1.08, r));
         let heap = smoothstep(1.02, 1.2, r) * (1.0 - smoothstep(1.2, 1.75, r));
         slope += away * (wall * 1.7 - heap * 0.28 * (1.0 + 0.6 * u)) * abs(strength);
-        deep = max(deep, (1.0 - smoothstep(0.66, 1.0, r)) * abs(strength));
+        let inside = (1.0 - smoothstep(0.66, 1.0, r)) * abs(strength);
+        // A smooth leather sole: the ball and the heel press hardest, the arch barely; what it lifts comes off in patches.
+        let press = max(exp(-pow((u - 0.38) / 0.36, 2.0)), exp(-pow((u + 0.72) / 0.20, 2.0)));
+        let patches = 0.6 * snow_noise(xz, 0.028) + 0.4 * snow_noise(xz, 0.009);
+        tread = max(tread, inside * smoothstep(0.62, 0.95, press * 0.62 + patches * 0.75));
+        deep = max(deep, inside);
     }
-    return vec3<f32>(slope, deep);
+    return vec4<f32>(slope, deep, tread);
 }
 
 /// Snow on a finished opaque surface. `way` is `snow_way`. `geo_n` the smooth normal, `face_n` the triangle's own; `ground` the terrain,
@@ -656,7 +663,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     let fine = snow_noise(world.xz + world.y * 0.37, 0.19) - 0.5;
     let mid = snow_noise(world.xz - world.y * 0.21, 1.7) - 0.5;
     var s = surface_in;
-    var print = vec3<f32>(0.0);
+    var print = vec4<f32>(0.0);
 
     if ground || far_ground {
         var amount = snow_ground_cover(world, geo_n, s.normal, footprint);
@@ -691,7 +698,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         let thin = smoothstep(0.12, 0.5, way);
         // The player's own prints: holes with the snow's blue shade in them, shallow where the way is packed or little lies.
         if snow_params.p3.w > 0.5 && ground && dist < 40.0 && geo_n.y > 0.6 && amount > 0.0 {
-            print = snow_tracks(world.xz) * vec3<f32>(vec2<f32>(snow_fade(footprint, 0.09) * select(1.0, 0.4, snow_dye > 0.0)), snow_fade(footprint, 0.3)) * (1.0 - 0.75 * thin * (1.0 - snow_dye));
+            print = snow_tracks(world.xz) * vec4<f32>(vec2<f32>(snow_fade(footprint, 0.09) * select(1.0, 0.4, snow_dye > 0.0)), vec2<f32>(snow_fade(footprint, 0.3))) * (1.0 - 0.45 * thin * (1.0 - snow_dye));
         }
         let skin = snow_skin(world.xz, footprint, select(1.0, 1.7, dry)) * smoothstep(0.55, 0.85, geo_n.y) * (1.0 - 0.6 * thin) + lane.slope
             - bank.xy * 0.75 + print.xy;
@@ -740,7 +747,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     // The border country: this snow in ragged patches, not a veil, over what lay there before.
     // (Fallen glass is a dust that is seen by its sparks; only the joints are full of it.)
     // A thin cover is trodden through to the ground.
-    let whole = lying_here * mix(1.0, 0.10 + 0.45 * gap, snow_glass()) * (1.0 - select(0.85, 0.55, dry) * snow_dye * print.z);
+    let whole = lying_here * mix(1.0, 0.10 + 0.45 * gap, snow_glass()) * (1.0 - select(0.85, 0.55, dry) * snow_dye * mix(print.z * 0.25, print.w, 0.85));
     var old = surface_in;
     if snow_heat <= 0.0 && (!far_ground || snow_far_ground) {
         old = apply_snow(surface_in, world, geo_n);
