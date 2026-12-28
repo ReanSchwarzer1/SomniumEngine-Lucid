@@ -576,6 +576,7 @@ mod tests {
             impostor_leaf_fresnel: true,
             impostor_crown_shade: 0.8,
             steady_streaks: true,
+            living_faces: true,
             cloud_haze: true,
             heap_underside: true,
             wet_shore: 0.8,
