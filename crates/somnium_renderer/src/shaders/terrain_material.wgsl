@@ -594,9 +594,11 @@ var<private> terrain_wetness_factor: f32 = 0.0;
 var<private> terrain_cliff_blend_dbg: f32 = 0.0;
 /// The painted layers' blended relief at the last point read (0..1), for ground_blend.wgsl's edge.
 var<private> terrain_relief_seen: f32 = 0.5;
-/// That relief as a thin snow smooths it, over some 5 cm of its strongest layer: x and z its slope along the world's x
-/// and z (per metre), y its height. Read only where `terrain_soft_wanted` is set (snow_deep.wgsl's melting snow).
-var<private> terrain_relief_soft: vec3<f32> = vec3<f32>(0.0, 0.5, 0.0);
+/// That relief as a thin snow smooths it, over some 3 cm of its strongest layer: x and z its slope along the world's x and
+/// z (per metre), y its height over w, the mean of the ground two hands round it (so every joint is low and every stone
+/// high, whatever the lie of the scan); w is below 0 where nothing was read. Read only where `terrain_soft_wanted` is set
+/// (snow_deep.wgsl's melting snow).
+var<private> terrain_relief_soft: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, -1.0);
 var<private> terrain_soft_wanted: bool = false;
 /// `SOMNIUM_CLIFF_TRUE=1` (light_switches.rs; lane engine, 25 Dec 2026): steep ground chooses its projection by the
 /// triangle drawn, not only by the smoothed normal of the 2 m grid. In a gully or on a ridge the two part by up to a
@@ -1917,15 +1919,16 @@ fn evaluate_terrain_material(
             let map = terrain_layer_albedo_map(tm, terrain_index, i);
             let tiling = terrain_layer_tiling(tm, terrain_index, i);
             if map >= 0 {
-                let lod = log2(max(0.047 * tiling * f32(textureDimensions(textures[map], 0).x), 1.0));
-                let e = 0.024;
+                let texels = tiling * f32(textureDimensions(textures[map], 0).x);
+                let lod = log2(max(0.026 * texels, 1.0));
+                let e = 0.013;
                 let own_hex = hex && s == 0u;
                 let px = terrain_parallax_height(tm, terrain_index, i, (parallax_xz + vec2<f32>(e, 0.0)) * tiling, lod, own_hex);
                 let mx = terrain_parallax_height(tm, terrain_index, i, (parallax_xz - vec2<f32>(e, 0.0)) * tiling, lod, own_hex);
                 let pz = terrain_parallax_height(tm, terrain_index, i, (parallax_xz + vec2<f32>(0.0, e)) * tiling, lod, own_hex);
                 let mz = terrain_parallax_height(tm, terrain_index, i, (parallax_xz - vec2<f32>(0.0, e)) * tiling, lod, own_hex);
-                terrain_relief_soft = vec3<f32>((px - mx) / (2.0 * e), 0.25 * (px + mx + pz + mz), (pz - mz) / (2.0 * e)) * b
-                    + vec3<f32>(0.0, 0.5 * (1.0 - b), 0.0);
+                let mean = terrain_parallax_height(tm, terrain_index, i, parallax_xz * tiling, log2(max(0.19 * texels, 1.0)), own_hex);
+                terrain_relief_soft = vec4<f32>((px - mx) / (2.0 * e), 0.25 * (px + mx + pz + mz) - mean, (pz - mz) / (2.0 * e), mean);
             }
         }
         albedo += sqrt(samples[s].albedo) * b;

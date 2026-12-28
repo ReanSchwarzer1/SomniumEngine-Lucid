@@ -3543,7 +3543,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
             // Under a melting snow the ground's smoothed relief rounds the snow's edge (snow_deep.wgsl).
             terrain_soft_wanted = snow_params.p0.x > 0.5 && snow_params.p6.w > 0.0 && snow_params.p7.z > 0.0
-                && snow_params.p7.w < 0.3 && distance(hit_point, view.camera_pos) < 25.0;
+                && snow_params.p7.w < 0.3 && distance(hit_point, view.camera_pos) < 60.0;
             terrain = evaluate_terrain_material(
                 tm_idx, hit_point, terrain_xz, geo_normal, uv, world_ddx, world_ddy);
         }
