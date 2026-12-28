@@ -237,6 +237,7 @@ pub struct ShadingPass {
     restir_gi_view: wgpu::TextureView,
     /// Shared scene structure; absent on devices without ray queries.
     local_shadow_tlas: Option<wgpu::Tlas>,
+    lamps: LampMemory,
     /// Phases 24U/25I: froxel volume, its sampler, and the range uniform.
     volumetric_view: wgpu::TextureView,
     volumetric_sampler: wgpu::Sampler,
@@ -291,6 +292,78 @@ pub struct ShadingPass {
     pub clipmap_bind_group: wgpu::BindGroup,
     _clipmap_dummy_detail: wgpu::Texture,
     _clipmap_dummy_macro: wgpu::Texture,
+}
+
+/// The lamps' shadows each pixel keeps (shading.wgsl `LampMemory`): a head, then two frames of one word a pixel.
+struct LampMemory {
+    buffer: wgpu::Buffer,
+    size: [u32; 2],
+    frame: u32,
+    /// Last frame's camera; none after a new buffer.
+    before: Option<(glam::Mat4, glam::Vec3)>,
+    /// Last frame's lamps by the bits of their positions, and their slots.
+    stood: std::collections::HashMap<[u32; 3], u32>,
+}
+
+const LAMP_HEAD_WORDS: usize = 32 + crate::cluster::MAX_LOCAL_LIGHTS;
+
+/// Each lamp's slot (shading.wgsl `LampMemory::slots`). One that stands where one stood last frame keeps that one's;
+/// any other takes the first that no lamp within its reach has, + 32 for its first frame. A lamp that moves is a new
+/// one each frame.
+fn lamp_slots(stood: &mut std::collections::HashMap<[u32; 3], u32>, lights: &[crate::cluster::GpuLocalLight]) -> Vec<u32> {
+    let key = |l: &crate::cluster::GpuLocalLight| l.position_ws.map(f32::to_bits);
+    let mut slots: Vec<Option<u32>> = lights.iter().map(|l| stood.get(&key(l)).copied()).collect();
+    for i in 0..lights.len() {
+        if slots[i].is_some() {
+            continue;
+        }
+        let at = glam::Vec3::from(lights[i].position_ws);
+        let taken = lights.iter().zip(&slots).fold(0u32, |taken, (other, slot)| match slot {
+            Some(slot) if at.distance(other.position_ws.into()) < lights[i].range + other.range => taken | 1 << (slot & 31),
+            _ => taken,
+        });
+        slots[i] = Some((0..16).find(|s| taken & (1 << s) == 0).map_or(16, |s| s + 32));
+    }
+    let slots: Vec<u32> = slots.into_iter().flatten().collect();
+    *stood = lights.iter().zip(&slots).map(|(l, s)| (key(l), s & 31)).collect();
+    slots
+}
+
+impl LampMemory {
+    /// One pixel's room, for the binding alone, until the switch asks for a picture's.
+    fn new(device: &wgpu::Device) -> Self {
+        Self { buffer: Self::alloc(device, 1), size: [0, 0], frame: 0, before: None, stood: Default::default() }
+    }
+
+    fn alloc(device: &wgpu::Device, pixels: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Lamp Memory"),
+            size: (LAMP_HEAD_WORDS as u64 + 2 * pixels) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.buffer = Self::alloc(device, u64::from(width) * u64::from(height));
+        self.size = [width, height];
+        self.before = None;
+    }
+
+    fn write(&mut self, queue: &wgpu::Queue, lights: &[crate::cluster::GpuLocalLight], view_proj_rel: glam::Mat4, camera: glam::Vec3) {
+        let mut head = [16u32; LAMP_HEAD_WORDS];
+        self.frame = self.frame.wrapping_add(1);
+        let (matrix, valid) = self.before.map_or((glam::Mat4::IDENTITY, 0), |(m, c)| (m * glam::Mat4::from_translation(camera - c), 1));
+        for (to, from) in head.iter_mut().zip(matrix.to_cols_array()) {
+            *to = from.to_bits();
+        }
+        head[16..20].copy_from_slice(&[self.size[0], self.size[1], self.frame, valid]);
+        for (to, from) in head[32..].iter_mut().zip(lamp_slots(&mut self.stood, lights)) {
+            *to = from;
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&head));
+        self.before = Some((view_proj_rel, camera));
+    }
 }
 
 impl ShadingPass {
@@ -674,6 +747,16 @@ impl ShadingPass {
         }
         if local_shadow_tlas.is_some() {
             layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 38,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
                 binding: 29,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
@@ -790,6 +873,7 @@ impl ShadingPass {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let lamps = LampMemory::new(device);
         let bind_group = Self::make_bind_group(
             device,
             &bind_group_layout,
@@ -822,6 +906,7 @@ impl ShadingPass {
             &paint_buffer,
             &vertex_tangents,
             local_shadow_tlas,
+            &lamps.buffer,
             path_surface,
             &snow_buffer,
             &snow_map,
@@ -938,6 +1023,7 @@ impl ShadingPass {
             restir_view: restir_view.clone(),
             restir_gi_view: restir_gi_view.clone(),
             local_shadow_tlas: local_shadow_tlas.cloned(),
+            lamps,
             volumetric_view: volumetric_view.clone(),
             volumetric_sampler: volumetric_sampler.clone(),
             volumetric_range,
@@ -1452,6 +1538,7 @@ impl ShadingPass {
         paint: &wgpu::Buffer,
         vertex_tangents: &wgpu::Buffer,
         local_shadow_tlas: Option<&wgpu::Tlas>,
+        lamp_memory: &wgpu::Buffer,
         path_surface: [&wgpu::TextureView; 3],
         snow: &wgpu::Buffer,
         snow_map: &wgpu::Buffer,
@@ -1587,6 +1674,7 @@ impl ShadingPass {
             entries.push(wgpu::BindGroupEntry {
                 binding: 29, resource: wgpu::BindingResource::AccelerationStructure(tlas),
             });
+            entries.push(wgpu::BindGroupEntry { binding: 38, resource: lamp_memory.as_entire_binding() });
         }
         for (binding, view) in (31..).zip(path_surface) {
             entries.push(wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) });
@@ -1780,6 +1868,21 @@ impl ShadingPass {
         self.rebind(device);
     }
 
+    /// `SOMNIUM_LAMP_MEMORY`: this frame's lamps and camera for shading.wgsl `LampMemory`, before the pass runs.
+    /// `view_proj_rel` is un-jittered and camera-relative, as `VelocityPass::record` takes it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remember_lamps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lights: &[crate::cluster::GpuLocalLight],
+        view_proj_rel: glam::Mat4, camera: glam::Vec3, width: u32, height: u32) {
+        if !crate::light_switches::get().lamp_memory || self.local_shadow_tlas.is_none() {
+            return;
+        }
+        if self.lamps.size != [width, height] {
+            self.lamps.resize(device, width, height);
+            self.rebind(device);
+        }
+        self.lamps.write(queue, lights, view_proj_rel, camera);
+    }
+
     fn rebind(&mut self, device: &wgpu::Device) {
         self.bind_group = Self::make_bind_group(
             device,
@@ -1813,6 +1916,7 @@ impl ShadingPass {
             &self.paint_buffer,
             &self.vertex_tangents,
             self.local_shadow_tlas.as_ref(),
+            &self.lamps.buffer,
             [&self.path_surface[0], &self.path_surface[1], &self.path_surface[2]],
             &self.snow_buffer,
             &self.snow_map,
@@ -2101,6 +2205,22 @@ mod tests {
         let (b, size) = crate::shaders::wgsl_member_offset(&text, "VolumetricRange", "b");
         assert_eq!((b, size), (16, 32));
         assert_eq!(text.matches("atmosphere_aerosol = volumetric_range.b.z;").count(), 1);
+    }
+
+    #[test]
+    fn lamps_that_meet_have_slots_of_their_own_and_keep_them() {
+        use std::collections::HashMap;
+        let lamp = |x: f32| crate::cluster::GpuLocalLight { position_ws: [x, 2.0, 0.0], range: 7.0, ..bytemuck::Zeroable::zeroed() };
+        let mut stood = HashMap::new();
+        let first = super::lamp_slots(&mut stood, &[lamp(0.0), lamp(3.0), lamp(100.0)]);
+        assert_eq!(first, [32, 33, 32], "new lamps are traced; the far one shares a slot");
+        // Another order, one gone, one new beside the first: the old keep theirs, the new one takes neither's.
+        assert_eq!(super::lamp_slots(&mut stood, &[lamp(100.0), lamp(3.0), lamp(1.0)]), [0, 1, 32]);
+        // The first comes back to a slot taken meanwhile.
+        assert_eq!(super::lamp_slots(&mut stood, &[lamp(0.0), lamp(1.0), lamp(3.0)]), [34, 0, 1]);
+        // Twenty in one room: sixteen slots, the rest always traced.
+        let many: Vec<_> = (0..20).map(|i| lamp(500.0 + i as f32 * 0.1)).collect();
+        assert_eq!(super::lamp_slots(&mut stood, &many).iter().filter(|&&s| s == 16).count(), 4);
     }
 
     #[test]

@@ -30,6 +30,79 @@ enable wgpu_ray_query;
 @group(1) @binding(29) var local_shadow_accel: acceleration_structure;
 //!endif
 
+/// `SOMNIUM_LAMP_MEMORY` (light_switches.rs): each lamp costs a ray on every pixel its light meets, and a room by night
+/// has five (14 of a frame's 30 ms in the wreckers' hull, 29 Dec 2026). With this on a pixel keeps whether each lamp
+/// reached it, finds that again where last frame's camera saw the same point, and traces a third of its lamps a frame.
+/// A lamp that moved or just came, a point not seen before and all within 2 m of the eye are traced as ever.
+const LAMP_MEMORY: bool = false;
+
+/// What `ShadingPass::remember_lamps` writes, then two frames of one word a pixel: bits 0 to 15 the lamps' slots that
+/// reach it, 16 to 31 its distance (`lamp_depth_code`; 0 = nothing kept).
+struct LampMemory {
+    /// The camera-relative point of now to last frame's clip space (velocity.wgsl `prev_view_proj`).
+    prev_view_proj: mat4x4<f32>,
+    size: vec2<u32>,
+    frame: u32,
+    valid: u32,
+    _pad: array<vec4<u32>, 3>,
+    /// By the lamp's place in `local_lights`: its slot, of which no two lamps that meet share one; + 32: it was not
+    /// there last frame, trace it; 16: none, trace it always.
+    slots: array<u32, 256>,
+    words: array<u32>,
+}
+//!if LOCAL_SHADOWS
+@group(1) @binding(38) var<storage, read_write> lamp_memory: LampMemory;
+
+fn lamp_word(pixel: vec2<u32>, last_frame: bool) -> u32 {
+    let second = ((lamp_memory.frame & 1u) == 1u) != last_frame;
+    return pixel.y * lamp_memory.size.x + pixel.x + select(0u, lamp_memory.size.x * lamp_memory.size.y, second);
+}
+
+/// 2,048 steps for each doubling of the distance; never 0.
+fn lamp_depth_code(metres: f32) -> u32 {
+    return u32(clamp(log2(max(metres, 1.0)) * 2048.0 + 1.0, 1.0, 65535.0));
+}
+//!endif
+
+/// What the pixel that saw `p` last frame kept, 0 where nothing did.
+fn lamps_before(p: vec3<f32>) -> u32 {
+    //!if LOCAL_SHADOWS
+    let clip = lamp_memory.prev_view_proj * vec4<f32>(p - view.camera_pos, 1.0);
+    if lamp_memory.valid == 0u || clip.w < 2.0 { return 0u; }
+    let at = (clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(lamp_memory.size);
+    if any(at < vec2<f32>(0.0)) || any(at >= vec2<f32>(lamp_memory.size)) { return 0u; }
+    let word = lamp_memory.words[lamp_word(vec2<u32>(at), true)];
+    // Within 2 %: a floor's next pixel at 40 m, not another wall.
+    if abs(i32(word >> 16u) - i32(lamp_depth_code(clip.w))) > 58 { return 0u; }
+    return word;
+    //!endif
+    return 0u;
+}
+
+/// `shadowed_lamp` with what the pixel kept (`before`) and what it keeps now.
+fn remembered_lamp(lit: vec3<f32>, p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3<f32>, light: u32,
+    pixel: vec2<u32>, before: u32, kept: ptr<function, u32>) -> vec3<f32> {
+    //!if LOCAL_SHADOWS
+    let given = lamp_memory.slots[light];
+    let slot = given & 31u;
+    if slot < 16u {
+        let bit = 1u << slot;
+        if !(dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722)) > 1.0e-7) {
+            *kept |= before & bit;
+            return vec3<f32>(0.0);
+        }
+        if before != 0u && given < 32u && (slot + pixel.x + 2u * pixel.y + lamp_memory.frame) % 3u != 0u {
+            *kept |= before & bit;
+            return select(vec3<f32>(0.0), lit, (before & bit) != 0u);
+        }
+        let reaches = practical_visibility(p, geometric_normal, emitter);
+        *kept |= select(0u, bit, reaches > 0.5);
+        return lit * reaches;
+    }
+    //!endif
+    return shadowed_lamp(lit, p, geometric_normal, emitter);
+}
+
 /// Direct practical shadows use the same built scene as indirect transport.
 /// One ray to the lamp's centre, for every lamp whose light here can be seen
 /// (`shadowed_lamp`). Finite-source penumbrae need a dedicated filter.
@@ -4486,6 +4559,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
             let cluster_data = cluster_offsets[froxel_idx];
             let hair = (material.flags & 16u) != 0u;
+            var lamps_kept = 0u;
+            var lamps_known = 0u;
+            if LAMP_MEMORY && cluster_data.count > 0u {
+                lamps_known = lamps_before(hit_point);
+            }
             for (var i = 0u; i < cluster_data.count; i++) {
                 let light_idx = light_index_list[cluster_data.offset + i];
                 let ll = local_lights[light_idx];
@@ -4525,8 +4603,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
 
                 let lamp = lamp_light(ll, surface, hit_point, bitangent, hair);
-                local_light_contrib += shadowed_lamp(lamp.lit, hit_point, shadow_normal, lamp.at);
+                if LAMP_MEMORY {
+                    local_light_contrib += remembered_lamp(lamp.lit, hit_point, shadow_normal, lamp.at, light_idx,
+                        frag_coord, lamps_known, &lamps_kept);
+                } else {
+                    local_light_contrib += shadowed_lamp(lamp.lit, hit_point, shadow_normal, lamp.at);
+                }
             }
+            //!if LOCAL_SHADOWS
+            if LAMP_MEMORY && all(frag_coord < lamp_memory.size) {
+                // Skin's lamps go their own way above and keep nothing.
+                lamp_memory.words[lamp_word(frag_coord, false)] =
+                    select(lamps_kept | (lamp_depth_code(view_depth) << 16u), 0u, skin > 0.0);
+            }
+            //!endif
         }
 
         // Phase 24T: self-emitted light. Independent of every light in the

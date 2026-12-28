@@ -5810,6 +5810,8 @@ impl SomniumRenderer {
             shading_mode,
         );
         self.restir_gi_pass.update_local_lights(&self.local_lights);
+        self.shading_pass.remember_lamps(&ctx.device, &ctx.queue, &self.local_lights, self.view_proj_unjittered_rel,
+            self.camera_pos, self.render_width, self.render_height);
         self.local_lights.clear();
 
         // Phase CONTROL-O: the same grid geometry, the same matrices, the same
