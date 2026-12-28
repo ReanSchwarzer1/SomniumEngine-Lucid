@@ -1883,13 +1883,19 @@ impl ShadingPass {
         })
     }
 
-    /// Put a snowline map (metres, row by row along +Z) where snow.wgsl reads it, and rebind.
+    /// Put a snowline map (metres, row by row along +Z) where snow.wgsl reads it, with an empty ring of boot
+    /// prints behind it (`snow_map::print_slot`; wgpu gives the buffer zeroed), and rebind.
     pub fn set_snow_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, metres: &[f32]) {
         debug_assert_eq!(metres.len(), width as usize * height as usize);
-        let buffer = Self::make_snow_map(device, metres.len() as u64);
+        let buffer = Self::make_snow_map(device, (metres.len() + crate::snow_map::PRINT_SIDE * crate::snow_map::PRINT_SIDE * 4) as u64);
         queue.write_buffer(&buffer, 0, bytemuck::cast_slice(metres));
         self.snow_map = buffer;
         self.rebind(device);
+    }
+
+    /// Write one boot print at float `at` of the snow map's buffer.
+    pub fn write_snow_print(&self, queue: &wgpu::Queue, at: usize, print: &[f32; 4]) {
+        queue.write_buffer(&self.snow_map, at as u64 * 4, bytemuck::cast_slice(print));
     }
 
     /// Bind the renderer-owned sparse shadow cache into opaque/terrain shading.

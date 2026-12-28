@@ -501,6 +501,8 @@ pub struct SomniumRenderer {
     /// (all zero is none), and its project path as last asked for.
     pub snow_map_params: [f32; 8],
     pub snow_map_source: String,
+    /// A boot has left a print since the snowline map was set (`leave_snow_print`): until then no pixel looks for one.
+    snow_printed: bool,
     /// The scene's height, in metres, within which meshes blend into the ground where their material says nothing
     /// (`ground_blend.wgsl`, PostProcess `ground_blend_m`); 0 is off.
     pub ground_blend_default: f32,
@@ -1167,6 +1169,7 @@ impl SomniumRenderer {
     pub fn set_snow_map(&mut self, ctx: &RenderContext, map: Option<&crate::snow_map::SnowMap>) {
         // The blades stand in deep winter's snow (SOMNIUM_DEEP_SNOW).
         self.deep_snow = map.filter(|_| crate::snow_map::deep_on()).cloned();
+        self.snow_printed = false;
         match map {
             Some(m) => {
                 self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, m.width, m.height, &m.metres);
@@ -1185,6 +1188,15 @@ impl SomniumRenderer {
         if let Some(map) = &mut self.deep_snow {
             map.fallen = fallen;
         }
+    }
+
+    /// A boot print in what lies at `(x, z)`: `heading` in radians from +X toward +Z, `strength` 0..1, minus for a left
+    /// boot. It shows only where snow (or soot) lies. Nothing without a snowline map.
+    pub fn leave_snow_print(&mut self, ctx: &RenderContext, x: f32, z: f32, heading: f32, strength: f32) {
+        let Some(map) = &self.deep_snow else { return };
+        let at = map.metres.len() + crate::snow_map::print_slot(x, z);
+        self.shading_pass.write_snow_print(&ctx.queue, at, &[x, z, heading, strength]);
+        self.snow_printed = true;
     }
 
     pub fn warm_pipelines(&mut self, ctx: &RenderContext) {
@@ -1890,6 +1902,7 @@ impl SomniumRenderer {
             aerosol_asked: 1.0,
             snow_map_params: [0.0; 8],
             snow_map_source: String::new(),
+            snow_printed: false,
             ground_blend_default: 0.0,
             surfaces_ab_was_off: false,
             vignette_strength: 0.0,
@@ -3106,6 +3119,7 @@ impl SomniumRenderer {
         snow[16..24].copy_from_slice(&self.snow_map_params);
         snow[24..].copy_from_slice(&self.deep_snow.as_ref().map_or([0.0; 8], |m| m.fallen.words()));
         snow[8..11].copy_from_slice(&self.snow_sun.unwrap_or(self.light_direction).normalize_or_zero().to_array());
+        snow[15] = f32::from(u8::from(self.snow_printed));
         // Metres per pixel per metre of distance: the snow's finer patterns fade where a pixel cannot hold them.
         snow[11] = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1e-6) * self.render_height.max(1) as f32);
         // Crystals in the air round the sun (sky_sun.wgsl).
