@@ -2172,6 +2172,12 @@ impl SomniumRenderer {
         self.preview_studio.view(id)
     }
 
+    /// The same picture as a game's canvas binds it on an sRGB window (`UiCanvas::add_view`).
+    #[must_use]
+    pub fn studio_view_srgb(&self, id: crate::pass::preview_studio::StudioTargetId) -> Option<wgpu::TextureView> {
+        self.preview_studio.view_srgb(id)
+    }
+
     /// A studio target's resolved texture, for a copy out.
     #[must_use]
     pub fn studio_texture(&self, id: crate::pass::preview_studio::StudioTargetId) -> Option<&wgpu::Texture> {
