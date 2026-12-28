@@ -293,9 +293,9 @@ fn sheet(in: Out) -> Fragment {
         let round = billow(turn * 1.4 + vec2(a * .21, -a * .13));
         let rim = exp(-pow((r - .95) / .012, 2.)) * smoothstep(.35, 1., round) + .1 * pow(min(r / .95, 1.), 12.) * round * step(r, .95);
         let ridge = 1. - abs(billow(q * 1.9 + vec2(a * .16, a * -.11)) - .5) * 9.;
-        let threads = (.03 + .3 * exp(-b * 5.) * exp(-pow((r - b * 2.4) / .3, 2.))) * pow(saturate(ridge), 3.) * step(r, .95);
+        let threads = (.002 + .07 * exp(-b * 6.) * exp(-pow((r - b * 2.4) / .3, 2.))) * pow(saturate(ridge), 3.) * step(r, .95);
         let front = (r - b * 3.2) / .035;
-        let struck = .45 * exp(-front * front) * exp(-b * 9.) * (.3 + round) + .5 * exp(-r * r * 40.) * exp(-b * 22.);
+        let struck = .3 * exp(-front * front) * exp(-b * 9.) * (.3 + round) + .5 * exp(-r * r * 40.) * exp(-b * 22.);
         s.a = (rim + threads + struck * step(r, .97)) * soft_depth(in, .08);
     } else if kind == 4u {
         // A billow of burning gas: thick and hottest within, thin and cooler toward its torn edge; the light of a black
@@ -315,7 +315,14 @@ fn sheet(in: Out) -> Fragment {
         s.a = saturate(d / w + .5);
         if lit { s.rgb = sheet_light(in, in.colour.rgb * (.75 + .5 * flame_noise(vec2(u * 3., v * 23. + a * 9.))), b); }
     }
-    if !lit { s.rgb *= fire_eye(); }
+    var eye = fire_eye();
+    if kind == 3u && sky_on.x > .5 {
+        // By day a ward's rim glints at twice the sky's own light, or nobody would see it stand before a sunlit wall.
+        let sky = .5 * (textureSampleLevel(env_cube, env_sampler, vec3(0., 1., 0.), 6.).rgb + textureSampleLevel(env_cube, env_sampler, vec3(0., -1., 0.), 6.).rgb) * sun.ibl_intensity;
+        let grey = vec3(.2126, .7152, .0722);
+        eye = max(eye, 2. * dot(sky, grey) / max(dot(s.rgb, grey), 1e-3) * saturate(dot(s.rgb, grey) / 200.));
+    }
+    if !lit { s.rgb *= eye; }
     // What stands before the eye itself does not fill the picture.
     s.a *= smoothstep(.1, .4, far);
     if kind != 4u { s.a = saturate(s.a * in.colour.a); }
