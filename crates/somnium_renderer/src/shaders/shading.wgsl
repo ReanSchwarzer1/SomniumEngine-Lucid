@@ -911,6 +911,10 @@ const IMPOSTOR_CROWN_SHADE: f32 = 0.0;
 /// pattern from the place alone. Off, they measure along the wall from the world's origin, 7,500 m off in the city: a
 /// triangle whose normal leans 0.001 more than its neighbour's shifted its streaks by 7 m, so they broke at its edges.
 const STEADY_STREAKS: bool = false;
+/// `SOMNIUM_LIVING_FACES=1` (lane engine, 28 Dec 2026, after lane player's list): hair takes the sky along its strands
+/// (`hair_sky`), and an eye has a clear wet coat over its iris (`eye_coat`). Off, hair in the shade is a dull mat and an
+/// eye has one roughness for the iris and the tear film over it.
+const LIVING_FACES: bool = false;
 
 /// For `at` on a far tree's impostor, `to_sun` a unit vector: x, metres towards the sun until it is clear of the crown's
 /// cards; y, how much crown lies on the way, in crown radii (1 from its middle, 2 right through). Every impostor card is
@@ -1250,6 +1254,32 @@ fn hair_strand(surface: Surface, strand: vec3<f32>, light_dir: vec3<f32>) -> vec
     // Hair is lit further round than a wall is: light gets in between strands.
     let lit = saturate(dot(surface.normal, light_dir) * 0.65 + 0.35);
     return (vec3<f32>(0.020) * white + surface.albedo * 0.45 * coloured) * lit;
+}
+
+/// The same two bands from the sky, which has no one direction: what a strand mirrors is a cone round it, read from the
+/// rough levels of the sky's cube. The factors are `hair_strand`'s lobes summed over that cone. Call it after
+/// `evaluate_ibl`, which notes how much of the sky is seen here (`gi_sky_seen`).
+fn hair_sky(surface: Surface, strand: vec3<f32>) -> vec3<f32> {
+    let v = surface.view_dir;
+    // A strand is a cylinder: the side of it that faces the eye, whatever way its card lies.
+    let across = normalize(v - strand * dot(v, strand) + surface.normal * 0.05);
+    let sheen = normalize(reflect(-v, normalize(across + strand * 0.10)) + surface.normal * 0.5);
+    let through = normalize(reflect(-v, normalize(across - strand * 0.22)) + surface.normal);
+    let sky = textureSampleLevel(env_cube, env_sampler, sheen, 0.55 * ENV_MAX_MIP).rgb * 0.019
+        + textureSampleLevel(env_cube, env_sampler, through, 0.8 * ENV_MAX_MIP).rgb * surface.albedo * 0.7;
+    return sky * light.ibl_intensity * surface.occlusion * gi_sky_seen;
+}
+
+/// The tear film and cornea over an iris: smooth (the mesh's own normal, not the iris' relief) and clear.
+/// Index 1.38, so 2.5 % seen straight on.
+fn eye_coat(surface: Surface, smooth_normal: vec3<f32>) -> Surface {
+    var coat = surface;
+    coat.normal = smooth_normal;
+    coat.albedo = vec3<f32>(0.0);
+    coat.metallic = 0.0;
+    coat.f0 = vec3<f32>(0.0255);
+    coat.roughness = 0.05;
+    return coat;
 }
 
 /// The light an eye always has in it (`Material.flags & 8u`, glTF extras
@@ -4346,6 +4376,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             if (material.flags & 16u) != 0u {
                 transmitted += hair_strand(surface, bitangent, light_dir) * light_color * shadow_factor;
             }
+            if LIVING_FACES && (material.flags & 8u) != 0u {
+                transmitted += evaluate_brdf_area(eye_coat(surface, geo_normal), light_dir, light.sun_angular_radius)
+                    * light_color * shadow_factor;
+            }
             transmitted *= 1.0 - card_snow;
         }
 
@@ -4368,7 +4402,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         var ambient = evaluate_ibl(surface, gi_texel);
         if (material.flags & 8u) != 0u {
             ambient += eye_glint(surface, ambient);
+            if LIVING_FACES { ambient += evaluate_ibl_specular(eye_coat(surface, geo_normal)) * light.ibl_intensity; }
         }
+        if LIVING_FACES && (material.flags & 16u) != 0u { ambient += hair_sky(surface, bitangent); }
         let extra_flags = bitcast<u32>(lighting_extra.x);
         let vol_uvw = world_volume_uvw(hit_point);
         let vol_sample = textureSampleLevel(world_volume, volumetric_sampler, vol_uvw, 0.0);
