@@ -246,6 +246,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fires_sparks_are_no_string_of_beads() {
+        let mut world = World::new();
+        world.spawn((
+            Transform::from_translation(glam::Vec3::ZERO),
+            ParticleEmitter { stretch: 1.0 / 60.0, spawn_rate: 4.0, initial_speed: 2.0, spread_angle: 0.4, lifetime: 3.0, gravity: 0.0, ..Default::default() },
+        ));
+        let mut last = Vec::new();
+        for frame in 0..180 {
+            last = simulate_particles_reflected(&mut world, 1.0 / 60.0, frame, None);
+        }
+        let gaps: Vec<f32> = last.windows(2).map(|p| (p[0].position[1] - p[1].position[1]).abs()).collect();
+        let mean = gaps.iter().sum::<f32>() / gaps.len() as f32;
+        let uneven = gaps.iter().map(|g| (g - mean).abs()).sum::<f32>() / gaps.len() as f32;
+        assert!(last.len() >= 10 && uneven > 0.3 * mean, "{gaps:?}");
+    }
+
+    #[test]
     fn a_fires_smoke_is_lit_by_its_fire_and_less_the_higher_it_is() {
         let mut world = World::new();
         let at = |y: f32| ParticleState { position: glam::Vec3::Y * y, velocity: glam::Vec3::ZERO, age: 0.2, lifetime: 1., rotation_seed: 0. };
@@ -739,8 +756,11 @@ pub(crate) fn simulate_particles_reflected(
                 .wrapping_add(u64::from(entity.index()).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             // A few frames apart that draw is all but the same: a fire's puffs, seven a second, all left one way, turned
             // and torn alike, and stood as a string of beads (26 Dec 2026). Everything else keeps the draw it was
-            // authored with.
-            let seed = if emitter.flame && emitter.lit { mixed(seed) } else { seed };
+            // authored with. A fire's sparks went up as beads too (28 Dec 2026), and besides each at its own speed: they
+            // leave at even times, so at one speed they would stand at even heights.
+            let spark = emitter.stretch > 0.0;
+            let seed = if spark || emitter.flame && emitter.lit { mixed(seed) } else { seed };
+            let speed = if spark { speed * (0.5 + (seed & 0xFFFF) as f32 / 65535.0) } else { speed };
             let r1 = ((seed >> 33) & 0xFFFF) as f32 / 65535.0; // 0..1
             let r2 = ((seed >> 17) & 0xFFFF) as f32 / 65535.0 * 2.0 * std::f32::consts::PI;
             let theta = r1 * spread;
