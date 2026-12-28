@@ -637,8 +637,18 @@ struct Fragment {
         var light = vec3(1., .5, .17) * (900. * fade * fire_eye() * (.15 + .85 * max(dot(turned, to_flame), 0.)) * (1. - .5 * min(radius, 1.)));
         if sky_on.x > 0.5 {
             let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
-            light += sun.color * (max(dot(turned, normalize(sun.direction)), 0.) * sun_seen(pview.camera_pos + hit, length(hit)))
-                + up * (3.14159265 * sun.ibl_intensity * (.5 + .5 * turned.y));
+            var sun_in = 1.;
+            var sky_in = 1.;
+            //!if LOCAL_SHADOWS
+            // Under a roof the coals take the room's light, as the smoke does: they lay in a dark hearth as a white-blue
+            // lump. Three ways at a slant, for one straight up goes out by the flue.
+            let from_coals = pview.camera_pos + hit + vec3(0., .05, 0.);
+            sun_in = way_open(from_coals, normalize(sun.direction), 2000.);
+            sky_in = mix(ROOM_SKY, 1., (way_open(from_coals, vec3(.766, .643, 0.), 60.) + way_open(from_coals, vec3(-.383, .643, .663), 60.)
+                + way_open(from_coals, vec3(-.383, .643, -.663), 60.)) / 3.);
+            //!endif
+            light += sun.color * (max(dot(turned, normalize(sun.direction)), 0.) * sun_seen(pview.camera_pos + hit, length(hit)) * sun_in)
+                + up * (3.14159265 * sun.ibl_intensity * (.5 + .5 * turned.y) * sky_in);
         }
         rgb += albedo * light * (.3183099 * mix(.25, 1., whole));
         out.colour = vec4(rgb * coverage, coverage);

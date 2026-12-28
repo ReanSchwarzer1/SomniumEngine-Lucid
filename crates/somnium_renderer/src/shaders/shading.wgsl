@@ -1943,6 +1943,11 @@ fn clamp_specular_radiance(radiance: vec3<f32>, sky_mean: vec3<f32>, roughness: 
     return radiance * (ceiling / max(lum, 1e-4));
 }
 
+/// `SOMNIUM_SUN_FACE=1` (light_switches.rs; lane engine, 29 Dec 2026, town-walls' find): a solid face turned away from
+/// the sun takes none of it, whatever its normal map says. The traced sun starts 5 cm off the surface, so nothing
+/// thinner than that shades itself: under a roof of thatch or boards the bumps that lean sunward shone white by day.
+const SUN_FACE: bool = false;
+
 fn evaluate_ibl_specular(surface: Surface) -> vec3<f32> {
     let n = surface.normal;
     let v = surface.view_dir;
@@ -4320,6 +4325,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // the sun's illuminance, so the ceiling is a fraction of the light
         // actually arriving rather than an absolute number that would mean
         // something different at noon and at dusk.
+        if SUN_FACE && material.terrain_index < 0 && !is_grass && material.alpha_cutoff <= 0.0
+            && material.transmission <= 0.0 && skin <= 0.0 && (material.flags & 26u) == 0u {
+            shadow_factor *= smoothstep(-0.04, 0.02, max(dot(shadow_normal, light_dir), dot(geo_normal, light_dir)));
+        }
         var direct_light = evaluate_brdf_area(surface, light_dir, light.sun_angular_radius)
             * light_color * shadow_factor + moonlight;
 
