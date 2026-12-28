@@ -453,7 +453,7 @@ fn sky_layout(device: &wgpu::Device, traced: bool) -> wgpu::BindGroupLayout {
     if traced {
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 7,
-            visibility: wgpu::ShaderStages::VERTEX,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
             count: None,
         });
