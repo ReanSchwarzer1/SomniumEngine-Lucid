@@ -724,7 +724,8 @@ struct Fragment {
             let near = lamps_here(in);
             for (var i = 0u; i < near.count; i++) {
                 let lamp = lamplight(near.first + i, in.world);
-                own_fire += lamp.light * puff_phase(dot(v, lamp.way));
+                // Light goes round and round in a thick white dust before it leaves, and dies in soot at once.
+                own_fire += lamp.light * (puff_phase(dot(v, lamp.way)) + .3 * rgb);
             }
         }
         if sky_on.x > 0.5 {
