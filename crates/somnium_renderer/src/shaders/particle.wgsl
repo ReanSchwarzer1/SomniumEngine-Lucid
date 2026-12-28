@@ -175,7 +175,15 @@ struct Out {
     @location(12) @interpolate(flat) whose: vec2<f32>,
 }
 // A flame tongue's turbulence (bit 4).
-fn flame_hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// Of whole numbers, on integers: with sin() the card's compiler gave one lattice point two values, seen from its two cells,
+// and every torn puff was hard squares (lane vfx's film k1, 29 Dec 2026).
+fn flame_hash(p: vec2<f32>) -> f32 {
+    let c = bitcast<vec2<u32>>(vec2<i32>(p));
+    var h = c.x * 1664525u + c.y * 22695477u + 2654435761u;
+    h = (h ^ (h >> 15u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    return f32((h ^ (h >> 16u)) >> 8u) / 16777216.0;
+}
 fn flame_noise(p: vec2<f32>) -> f32 {
     let i = floor(p); let f = fract(p); let u = f * f * (3. - 2. * f);
     return mix(mix(flame_hash(i), flame_hash(i + vec2(1., 0.)), u.x), mix(flame_hash(i + vec2(0., 1.)), flame_hash(i + vec2(1., 1.)), u.x), u.y);

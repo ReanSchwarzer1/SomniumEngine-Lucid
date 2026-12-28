@@ -571,6 +571,7 @@ mod tests {
             gi_firefly_ratio: 4.0,
             gi_plane_test: true,
             terrain_morph_fix: true,
+            sun_face: true,
             fog_traced_far: true,
             sun_clip: true,
             impostor_leaf_fresnel: true,
