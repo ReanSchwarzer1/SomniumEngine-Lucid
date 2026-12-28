@@ -365,6 +365,39 @@ fn snow_patch_field(world: vec3<f32>, footprint: f32, broad: f32) -> vec4<f32> {
     return vec4<f32>(0.08 + 0.84 * saturate(r * 2.6 + 0.5), 0.009 + 0.55 * sqrt(lost), g * 2.184 * inside);
 }
 
+/// The rim of a slab, a step or a seat close by: xy the way over it, z 1 where the thing ends within a finger or two.
+/// Four short rays down beside the point; how far beside wanders, so what falls off there leaves no straight line.
+fn snow_rim(world: vec3<f32>) -> vec3<f32> {
+    let reach = 0.006 + 0.075 * pow(snow_noise(world.xz + world.y, 0.052), 2.0) + 0.022 * snow_noise(world.zx - world.y, 0.013);
+    var away = vec2<f32>(0.0);
+    var side = vec2<f32>(0.8, 0.6);
+    for (var i = 0; i < 4; i++) {
+        if snow_trace(0x5u, world + vec3<f32>(side.x * reach, 0.03, side.y * reach), vec3<f32>(0.0, -1.0, 0.0), 0.0, 0.065).x < 0.0 {
+            away += side;
+        }
+        side = vec2<f32>(-side.y, side.x);
+    }
+    return vec3<f32>(away, min(length(away), 1.0));
+}
+
+/// Melting snow has a body, a finger's breadth to three high with a round shoulder. Where the line from the eye meets its top
+/// or its side before the ground: x how high (0: it does not), y the shift of the depth from the ground's point to there,
+/// z how steep it is there (height over breadth). `rise` the depth over its edge here, `slope` the way it falls, a metre.
+/// First order: the slope at the ground's point holds for the few centimetres the line crosses. (Shaded only, it was
+/// spilled milk: eight blind judges, 28 Dec; persp.py in the game's tools/sky.)
+fn snow_body(rise: f32, slope: vec2<f32>, tall: f32, eye: vec3<f32>) -> vec3<f32> {
+    let wide = 0.022 * (length(slope) + 0.6);
+    let along = clamp(-dot(slope, eye.xz) / max(eye.y, 0.29), -45.0, 45.0);
+    for (var i = 8; i > 0; i--) {
+        let h = tall * f32(i) / 8.0;
+        let q = 1.0 - saturate((rise + along * h) / wide);
+        if tall * sqrt(1.0 - q * q) >= h - tall / 16.0 {
+            return vec3<f32>(h, along * h, min(q / sqrt(max(1.0 - q * q, 0.02)), 3.0) * tall / 0.022);
+        }
+    }
+    return vec3<f32>(0.0);
+}
+
 /// Where a cover `deep` 0..1 lies over that field, 0..1.
 fn snow_patches(field: vec4<f32>, deep: f32) -> f32 {
     return smoothstep(-field.y, field.y, deep - field.x);
@@ -550,7 +583,30 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
             }
             eaten -= shade * mix(0.12, 0.34, select(1.0, 0.0, made)) * (1.0 - smoothstep(45.0, 70.0, dist));
         }
+        // It falls off a rim first. (White to the very edge of the stone, it was a skin: the judges of the fountain, 16:35.)
+        if made && dist < 16.0 && geo_n.y > 0.9 && deep - melt * eaten - field.x > -field.y {
+            let rim = snow_rim(world) * (1.0 - smoothstep(11.0, 16.0, dist));
+            eaten += 0.9 * rim.z;
+            field.z += 9.0 * rim.x;
+            field.w += 9.0 * rim.y;
+        }
         deep = saturate(deep - melt * eaten);
+    }
+    // The melting snow's body (`snow_body`), and the dark line it draws on the ground at its foot.
+    var body = vec3<f32>(0.0);
+    var foot = 0.0;
+    if melts && deep > 0.0 && geo_n.y > 0.8 && snow_params.p7.w < 0.3 {
+        let near = snow_fade(footprint, 0.05);
+        if near > 0.0 {
+            let fall = field.zw + round.xz * 0.6;
+            let rise = deep - field.x - 0.05 * crumbly;
+            let tall = near * (0.014 + 0.026 * smoothstep(-0.1, 0.2, rise)) * select(1.0, 0.7, made);
+            body = snow_body(rise, fall, tall, normalize(view.camera_pos - world));
+            field.x -= body.y;
+            if body.x <= 0.0 {
+                foot = 0.62 * near * exp(min(rise, 0.0) / (0.011 * (length(fall) + 0.6)));
+            }
+        }
     }
     // Beside melting snow the ground is wet: a dark rim a hand wide round each patch, on what faces the sky and sees it.
     var wet_rim = 0.0;
@@ -593,7 +649,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         if snow_heat <= 0.0 && (!far_ground || snow_far_ground) {
             bare = apply_snow(surface_in, world, geo_n);
         }
-        bare.albedo *= 1.0 - 0.4 * wet_rim;
+        bare.albedo *= (1.0 - 0.4 * wet_rim) * (1.0 - foot);
         bare.roughness = mix(bare.roughness, 0.5, 0.6 * wet_rim);
         return bare;
     }
@@ -689,7 +745,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
     if snow_heat <= 0.0 && (!far_ground || snow_far_ground) {
         old = apply_snow(surface_in, world, geo_n);
     }
-    old.albedo *= 1.0 - 0.4 * wet_rim;
+    old.albedo *= (1.0 - 0.4 * wet_rim) * (1.0 - foot);
     old.roughness = mix(old.roughness, 0.5, 0.6 * wet_rim);
     if snow_dye > 0.0 {
         // It is a finger deep and ends in a rounded lip, through which the ground shows where it is thinnest. (Flat to its
@@ -704,7 +760,11 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
             let lip = exp(-pow(max(deep + round.y - field.x, 0.0) / 0.30, 1.5)) * (1.0 - lone);
             var lean = (vec2<f32>(field.z, field.w) + round.xz) * ((0.014 + 0.075 * lip) * select(1.0, 2.5, made));
             lean *= min(1.0, 1.8 / max(length(lean), 1e-4));
+            // Its side falls away the way its depth does.
+            let away = vec2<f32>(field.z, field.w) + round.xz * 0.6;
+            lean += away / (length(away) + 0.6) * body.z * (1.0 - lone);
             s.normal = normalize(s.normal + vec3<f32>(lean.x, 0.0, lean.y));
+            s.albedo *= 1.0 - 0.45 * exp(-body.x / 0.006) * saturate(body.z) * near;
             // Its own grain: clots of a few centimetres.
             let q = vec2<f32>(world.x + 0.3 * world.z, world.z - 0.3 * world.x);
             let clots = snow_noise_d(q / 0.085) * snow_fade(footprint, 0.085) + snow_noise_d(q / 0.034 + 5.3) * snow_fade(footprint, 0.034)
