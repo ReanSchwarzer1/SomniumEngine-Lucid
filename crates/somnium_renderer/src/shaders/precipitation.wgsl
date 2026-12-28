@@ -362,13 +362,14 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
 
     if scrap {
         // Burnt paper and leaf: a torn flat scrap, matt on both sides, that rocks and turns over as it sinks. Most are crumbs
-        // of a few millimetres; a few are as long as a finger's joint.
-        let long_m = pp.size * mix(0.75, 3.6, pow(k.x, 5.0));
+        // of a few millimetres; a few are as long as a finger's joint. Those round the eye are a third of that: there the
+        // large ones were leaves (b12soot).
+        let long_m = pp.size * mix(0.75, 3.6, pow(k.x, 5.0)) * select(select(1.0, 0.6, layer == 1u), 0.34, layer == 0u);
         let turn = k.y * 6.2832 + pp.time * 0.8 * (k.z - 0.5);
-        let dip = 1.1 * sin(pp.time * mix(0.5, 1.3, h.x) + k.z * 40.0);
+        let dip = 1.1 * sin(pp.time * mix(0.9, 2.3, h.x) + k.z * 40.0);
         let spine = vec3<f32>(cos(turn) * cos(dip), sin(dip), sin(turn) * cos(dip));
         let first = normalize(cross(spine, vec3<f32>(0.03, 1.0, 0.02)));
-        let roll = pp.time * mix(0.6, 2.4, k.x) * select(1.0, -1.0, h.y < 0.5) + k.z * 6.2832;
+        let roll = pp.time * mix(5.0, 1.6, k.x) * select(1.0, -1.0, h.y < 0.5) + k.z * 6.2832;
         let facing = first * cos(roll) + cross(spine, first) * sin(roll);
         aside = normalize(cross(spine, toward) + vec3<f32>(1e-4, 0.0, 0.0));
         let wide_m = long_m * mix(0.45, 0.95, h.z);
@@ -377,7 +378,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         let drawn = max(vec2<f32>(seen_m, long_m), vec2<f32>(1.0, 1.0) * pixel_m);
         at = here + aside * (side * drawn.x * 0.5) + spine * ((0.5 - end) * drawn.y);
         pixels = drawn.x / pixel_m;
-        cover = min(seen_m * long_m / (drawn.x * drawn.y) * fold, 1.0) * fade;
+        // (Those smaller than a pixel or so go: folded into one they are pepper on the picture. The haze is them.)
+        cover = min(seen_m * long_m / (drawn.x * drawn.y) * fold, 1.0) * fade * smoothstep(1.0, 3.0, long_m / pixel_m);
         // Light on whichever face the eye sees; some scraps are burnt through to pale ash.
         let front = facing * select(1.0, -1.0, dot(facing, toward) > 0.0);
         let lit_side = max(dot(front, normalize(pp.sun_direction)), 0.0) + 0.25 * max(-dot(front, normalize(pp.sun_direction)), 0.0);
@@ -592,7 +594,8 @@ fn fs_main(in: VOut) -> FOut {
         let p = vec2<f32>(in.across, in.along);
         let a = atan2(p.y, p.x);
         let torn = 0.70 + 0.16 * sin(2.0 * a + in.aside.x) + 0.10 * sin(5.0 * a + in.aside.y) + 0.06 * sin(11.0 * a + in.aside.z);
-        let soft = clamp(1.6 / max(in.still.y, 1.0), 0.06, 0.7);
+        // (Soft: it turns while the shutter is open, and near the eye it is out of focus.)
+        let soft = clamp(2.2 / max(in.still.y, 1.0), 0.38, 0.8);
         let there = min(in.cover, 1.0) * (1.0 - smoothstep(torn - 0.5 * soft, torn + 0.5 * soft, length(p)));
         if there <= 0.0 {
             discard;
