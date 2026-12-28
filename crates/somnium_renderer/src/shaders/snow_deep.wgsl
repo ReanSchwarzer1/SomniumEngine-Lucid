@@ -479,10 +479,12 @@ fn snow_tracks(xz: vec2<f32>) -> vec4<f32> {
         let floor_only = 1.0 - smoothstep(0.58, 0.80, r);
         slope += along * (0.95 * exp(-step_at * step_at) * floor_only * abs(strength));
         slope += (vec2<f32>(snow_noise(xz, 0.014), snow_noise(xz.yx + 7.3, 0.014)) - 0.5) * (0.32 * floor_only * abs(strength));
-        // In a thin dry cover a boot leaves two flat patches, the sole and the heel, and hardly touches it at the arch.
-        let gap = exp(-pow((u + 0.33) / 0.10, 2.0));
-        let flat_patch = (1.0 - smoothstep(0.76, 0.86, r)) * (1.0 - smoothstep(0.35, 0.6, gap)) * abs(strength);
-        tread = max(tread, flat_patch * (0.72 + 0.28 * snow_noise(xz, 0.012)));
+        // In a thin dry cover the sole and the heel lift some of it off and press the rest into the ground: bare in flecks,
+        // most under the ball, nowhere a clean shape. (Two flat patches read as stickers, s23tracks.)
+        let gap = exp(-pow((u + 0.33) / 0.11, 2.0));
+        let flecks = smoothstep(0.38, 0.72, 0.5 * snow_noise(xz, 0.034) + 0.5 * snow_noise(xz.yx + 3.1, 0.010));
+        let pressed = (1.0 - smoothstep(0.55, 0.97, r)) * (1.0 - 0.8 * smoothstep(0.3, 0.9, gap)) * abs(strength);
+        tread = max(tread, pressed * (0.10 + 0.90 * flecks));
         deep = max(deep, inside * (0.72 + 0.28 * smoothstep(0.35, 0.70, r)));
     }
     return vec4<f32>(slope, deep, tread);
@@ -703,7 +705,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         let thin = smoothstep(0.12, 0.5, way);
         // The player's own prints: holes with the snow's blue shade in them, shallow where the way is packed or little lies.
         if snow_params.p3.w > 0.5 && ground && dist < 40.0 && geo_n.y > 0.6 && amount > 0.0 {
-            print = snow_tracks(world.xz) * vec4<f32>(vec2<f32>(snow_fade(footprint, 0.09) * select(1.0, 0.18, snow_dye > 0.0)), vec2<f32>(snow_fade(footprint, 0.3)));
+            print = snow_tracks(world.xz) * vec4<f32>(vec2<f32>(snow_fade(footprint, 0.09) * select(1.0, 0.42, snow_dye > 0.0)), vec2<f32>(snow_fade(footprint, 0.3)));
             // Packed snow gives less under a boot: a shallower hole. Its floor is no paler for that (below).
             print = vec4<f32>(print.xy * (1.0 - 0.45 * thin * (1.0 - snow_dye)), print.zw);
         }
@@ -717,7 +719,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         s.albedo = mix(s.albedo, mix(wet, packed, amount), thin);
         // The floor of a print: in deep snow it lies in the hole's blue shade; thin snow is pressed until the wet ground
         // shows through. (At half this the camera's shoulder ate it, and the print was one dark line: s23tracks.)
-        let floor_tint = select(mix(vec3<f32>(0.42, 0.47, 0.55), vec3<f32>(0.30, 0.30, 0.31), thin), vec3<f32>(0.80), snow_dye > 0.0);
+        let floor_tint = select(mix(vec3<f32>(0.42, 0.47, 0.55), vec3<f32>(0.30, 0.30, 0.31), thin), vec3<f32>(0.70), snow_dye > 0.0);
         s.albedo *= mix(vec3<f32>(1.0), floor_tint, print.z * amount);
         if dry {
             // Not one flat colour: thicker and thinner falls of it, and pale ash among the black.
