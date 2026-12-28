@@ -1,7 +1,12 @@
 //!include "spot_cookie.wgsl"
 //!include "snow.wgsl"
+//!if DEEP_SNOW
+//!include "snow_deep.wgsl"
+//!endif
 //!include "standing_water.wgsl"
+//!if GROUND_BLEND
 //!include "ground_blend.wgsl"
+//!endif
 // MORROWIND-C: composition is declared here rather than assembled by a
 // `format!` of `include_str!` calls at this pass's construction site. The
 // resolver (`somnium_shader`) emits each module once, in this order, and
@@ -193,7 +198,7 @@ fn skin_visibility(p: vec3<f32>, emitter: vec3<f32>, reach: f32) -> f32 {
 @group(1) @binding(10) var volumetric_sampler: sampler;
 // a: x metres the volume spans (0 when volumetrics are switched off), y the height fog's density, z its falloff, w
 // its base. b: x the fog's flat top (at or under the base: none), y the metres it fades over, z the aerosols' factor
-// (`atmosphere_aerosol`, set from it at the top of `fs_main`).
+// (`atmosphere_aerosol`, set from it at the top of `fs_main`), w how much of the fog is a dust storm's (0: none).
 struct VolumetricRange {
     a: vec4<f32>,
     b: vec4<f32>,
@@ -315,6 +320,7 @@ struct VirtualShadowParams {
 // the built-in weathering (R dirt, G rust, B wetness, A blood).
 @group(1) @binding(30) var<storage, read> vertex_paint: array<u32>;
 
+//!if VERTEX_TANGENTS
 // A tangent word a vertex of the geometry pool (geometry.rs `vertex_tangents`): bit 31 says the vertex has one,
 // bits 0-29 hold it. One zero word in all unless SOMNIUM_VERTEX_TANGENTS=1, and then only as far as the static
 // meshes reach in the pool: a vertex past the buffer has none.
@@ -327,6 +333,7 @@ fn decode_vertex_tangent(word: u32) -> vec3<f32> {
     let fold = max(-z, 0.0);
     return normalize(vec3<f32>(e.x + select(fold, -fold, e.x >= 0.0), e.y + select(fold, -fold, e.y >= 0.0), z));
 }
+//!endif
 
 // While the path tracer runs (path mode bit, 29 Oct 2026): each pixel's finished surface, so it traces the bounced
 // light from exactly the material lit here (path_tracer.wgsl `pt_raster_surface`). Albedo and metallic; the shading
@@ -881,9 +888,52 @@ const GI_CONTACT_BOUNCE: bool = false;
 /// ray goes to the planet or the moon and the night's light takes its shadow; without it that light came through
 /// every roof and wall. Off, nothing changes.
 const NIGHT_TRACED: bool = false;
+/// `SOMNIUM_FROM_EYE` (light_switches.rs; lane engine, 27 Dec 2026, after lane player's patch): the corners of all that is
+/// not terrain are taken from the eye with the origins subtracted FIRST. In world metres 15 km out f32 has steps of 1 mm,
+/// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
+/// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
+const FROM_EYE: bool = false;
+
+/// `SOMNIUM_NIGHT_FILL=<0..16>` (light_switches.rs; lane engine, 26 Dec 2026), beside NIGHT_TRACED: where the ray to the
+/// planet is blocked, the sky's light comes this many times stronger again. The ring spans the whole sky and no single
+/// ray stands for it, so walls in shadow fell to black. It goes through the traced sky's share: a closed room stays dark.
+const NIGHT_FILL: f32 = 0.0;
+var<private> night_fill: f32 = 1.0;
 /// `SOMNIUM_IMPOSTOR_LEAF_FRESNEL=1` (sunscar-foliage-render, 17 Dec 2026): a cut-out the wind bends, a far tree's
 /// impostor, takes the leaf card's bounded Fresnel too (`brdf_leaf_card` in fs_main). Off, nothing changes.
 const IMPOSTOR_LEAF_FRESNEL: bool = false;
+/// `SOMNIUM_IMPOSTOR_CROWN_SHADE=<density>` (22 Dec 2026): how thick a far tree's crown is to the sun, 0 for off. At the
+/// card itself its own crossed cards stand in the shadow map's way, and a crown's edge thrown down an upright flat card
+/// is drawn out into dark streaks. So the map is asked from outside the crown, where only other things shade it, and the
+/// crown shades itself as one soft ellipsoid (`impostor_crown`).
+const IMPOSTOR_CROWN_SHADE: f32 = 0.0;
+/// `SOMNIUM_STEADY_STREAKS=1` (lane engine, 25 Dec 2026): rain streaks, the damp line and a far face's beds take their
+/// pattern from the place alone. Off, they measure along the wall from the world's origin, 7,500 m off in the city: a
+/// triangle whose normal leans 0.001 more than its neighbour's shifted its streaks by 7 m, so they broke at its edges.
+const STEADY_STREAKS: bool = false;
+
+/// For `at` on a far tree's impostor, `to_sun` a unit vector: x, metres towards the sun until it is clear of the crown's
+/// cards; y, how much crown lies on the way, in crown radii (1 from its middle, 2 right through). Every impostor card is
+/// one upright rectangle in two triangles, each with the rectangle's diagonal for its longest edge, and the cards cross
+/// at its middle, so any one triangle gives the crown's centre and size (all 58 files, 22 Dec 2026).
+fn impostor_crown(at: vec3<f32>, p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, to_sun: vec3<f32>) -> vec2<f32> {
+    var a = p0;
+    var b = p1;
+    if distance(p1, p2) > distance(a, b) { a = p1; b = p2; }
+    if distance(p2, p0) > distance(a, b) { a = p2; b = p0; }
+    let half = (b - a) * 0.5;
+    let from_centre = at - (a + b) * 0.5;
+    // The sphere through the cards' corners holds them all.
+    let along = dot(from_centre, to_sun);
+    let clear = sqrt(max(along * along + dot(half, half) - dot(from_centre, from_centre), 0.0)) - along;
+    // The ellipsoid within the rectangle turned about its upright: a chord of the unit sphere once scaled.
+    let radii = max(vec3<f32>(length(half.xz), abs(half.y), length(half.xz)), vec3<f32>(0.1));
+    let q = from_centre / radii;
+    let d = normalize(to_sun / radii);
+    let m = dot(q, d);
+    let root = sqrt(max(m * m + 1.0 - dot(q, q), 0.0));
+    return vec2<f32>(max(clear, 0.0), max(root - m, 0.0) - max(-root - m, 0.0));
+}
 
 // Pipeline overrides. The compact PSO (Island, hex/POM off, ReSTIR sun)
 // sets these false so DXC deletes PCSS/contact/clipmap/debug from the
@@ -1085,7 +1135,7 @@ fn vis_barycentric(
 }
 
 /// Barycentrics of where the camera ray through `sample_ndc` meets the plane of the triangle `p0 p1 p2` (world
-/// space). For gradients: `vis_barycentric` divides each vertex by its w, and a long triangle with a vertex near or
+/// space; from the eye with FROM_EYE). For gradients: `vis_barycentric` divides each vertex by its w, and a long triangle with a vertex near or
 /// behind the eye (a 7.9 m corridor wall panel reaching past the player, 16 Oct) puts that vertex at an enormous NDC,
 /// so the difference between two neighbouring pixels' barycentrics was rounding noise: a mip chosen afresh per row
 /// and column, a plaid on the Office's entry wall. The ray form has no such division. `None` when the ray runs
@@ -1097,7 +1147,7 @@ fn ray_barycentric(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, sample_ndc: vec2
     // direction built through it snapped every 21.6 px at 2560 wide: the "blocky ground" (Sunscar, 5 Nov 2026).
     // Depth 1 is the near plane (reversed-Z): a point on the ray, camera-relative, so the ray's direction.
     let on_ray = view.inv_view_proj_rel * vec4<f32>(sample_ndc, 1.0, 1.0);
-    let origin = view.camera_pos;
+    let origin = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
     let dir = on_ray.xyz / on_ray.w;
     let e1 = p1 - p0;
     let e2 = p2 - p0;
@@ -1377,7 +1427,15 @@ fn apply_far_ground(
     let dry = far_ground_noise(world_pos.xz / 55.0 + vec2<f32>(3.7, 9.1));
     // Along the face, horizontally (as `apply_weathering`): beds 4 m high that wander over 60 m.
     let along = world_pos.x * geo_normal.z - world_pos.z * geo_normal.x;
-    let strata = 0.12 * (2.0 * far_ground_noise(vec2<f32>(along / 60.0, world_pos.y / 4.0)) - 1.0);
+    var beds = far_ground_noise(vec2<f32>(along / 60.0, world_pos.y / 4.0));
+    if STEADY_STREAKS {
+        // The beds seen from the south and from the west, each fixed in the world, blended by the way the face looks.
+        let facing = geo_normal.xz * geo_normal.xz;
+        beds = mix(far_ground_noise(vec2<f32>(world_pos.x / 60.0, world_pos.y / 4.0)),
+            far_ground_noise(vec2<f32>(world_pos.z / 60.0 + 31.7, world_pos.y / 4.0)),
+            smoothstep(0.35, 0.65, facing.x / max(facing.x + facing.y, 1.0e-6)));
+    }
+    let strata = 0.12 * (2.0 * beds - 1.0);
     let level = 1.0 - steep;
     (*surface).albedo = (*surface).albedo * (1.0 + tone * level + strata * steep)
         * mix(vec3<f32>(1.0), vec3<f32>(1.06, 1.0, 0.9), saturate(dry * 2.0 - 1.0) * saturate(30.0 / footprint) * level);
@@ -1393,6 +1451,7 @@ fn far_ground_steep(geo_normal: vec3<f32>) -> f32 {
     return smoothstep(0.4, 0.7, 1.0 - abs(geo_normal.y));
 }
 
+//!if TERRAIN_FAR_DETAIL
 /// `SOMNIUM_FAR_GROUND_DETAIL=1` (`shading_mode` bit 4096; 17 Dec 2026), with the terrain's far-detail rail at 2:
 /// far ground wears the tiles' second band of far detail (`terrain_far_detail_band`), so the grain the tiles carry
 /// to their edge at 800 m does not stop at a line there. A stand-in has no splat: of the first terrain material's
@@ -1449,6 +1508,7 @@ fn apply_far_ground_detail(
     (*surface).normal = resolve_surfgrad((*surface).normal, band.grad);
 }
 
+//!endif
 fn apply_weathering(
     surface: ptr<function, Surface>,
     amount: f32,
@@ -1463,13 +1523,21 @@ fn apply_weathering(
     // Uneven colour across the whole surface, a few metres a blotch.
     let macro_v = weather_fbm(world_pos * 0.22);
     // Rain streaks: narrow across the wall, long down it, in runs.
-    let streak = smoothstep(0.3, 0.62,
-        weather_noise(vec3<f32>(along * 7.0, world_pos.y * 0.5, 3.7))
-        * weather_noise(vec3<f32>(along * 1.9, world_pos.y * 0.12, 9.1)) * 1.6) * vertical;
+    var narrow_at = vec3<f32>(along * 7.0, world_pos.y * 0.5, 3.7);
+    var run_at = vec3<f32>(along * 1.9, world_pos.y * 0.12, 9.1);
+    var damp_at = vec3<f32>(along * 1.3, 0.0, 5.3);
+    if STEADY_STREAKS {
+        // Upright threads standing in the world: a wall of any heading cuts them into the same streaks.
+        narrow_at = vec3<f32>(world_pos.x * 7.0, world_pos.y * 0.5, world_pos.z * 7.0);
+        run_at = vec3<f32>(world_pos.x * 1.9 + 9.1, world_pos.y * 0.12, world_pos.z * 1.9);
+        damp_at = vec3<f32>(world_pos.x * 1.3 + 5.3, 0.0, world_pos.z * 1.3);
+    }
+    let streak = smoothstep(0.3, 0.62, weather_noise(narrow_at) * weather_noise(run_at) * 1.6) * vertical;
     // Rising damp: dark to a ragged line 0.3-0.9 m above the foot.
-    let line = 0.3 + 0.6 * weather_noise(vec3<f32>(along * 1.3, 0.0, 5.3));
+    let line = 0.3 + 0.6 * weather_noise(damp_at);
     let damp = (1.0 - smoothstep(line * 0.45, line, local_height)) * vertical
-        * step(-0.25, local_height);
+        // Below the foot the damp ends too; hard, that was a line along every wall whose origin stands over its base.
+        * select(step(-0.25, local_height), smoothstep(-0.7, -0.1, local_height), STEADY_STREAKS);
     // Grime and moss where dirt settles: ledges, sills, copings, treads.
     let up = saturate(normal.y);
     let moss = up * smoothstep(0.42, 0.72, weather_fbm(world_pos * 2.3 + 17.0));
@@ -1759,20 +1827,33 @@ var<private> screen_occlusion: f32 = 1.0;
 /// A thin leaf adds what comes through it from its far side (`TracedLight.through`), measured against the sky
 /// overhead and not against the leaf's own normal: a leaf that hangs face down over the ground shows the sky above
 /// it, by as much as it lets through.
-fn gathered_light(surface: Surface, traced: TracedLight, sky: vec3<f32>) -> vec3<f32> {
+fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) -> vec3<f32> {
+//!if DEEP_SNOW
+    let sky = snow_sky(open_sky * night_fill);
+//!else
+    let sky = open_sky * night_fill;
+//!endif
     let untraced = sky * surface.occlusion;
     if traced.trust <= 0.0 {
         return untraced;
     }
     let fine = surface.occlusion / (max(screen_occlusion, 0.004) * max(baked_sky_vis, 0.05));
+//!if GROUND_BLEND
     // A blended mesh's band shades as the ground: its share of the sky, for the light it gathers and the sky it
     // reflects, opens toward the ground's (ground_blend.wgsl).
     gi_sky_seen = mix(1.0, saturate(mix(traced.sky, 1.0, ground_blend_open) / max(baked_sky_vis, 0.05)), traced.trust);
+//!else
+    gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
+//!endif
     var bounce = traced.bounce;
     if GI_CONTACT_BOUNCE {
         bounce *= mix(1.0, traced.contact, 0.5);
     }
+//!if GROUND_BLEND
     var gathered = sky * mix(min(traced.sky, traced.contact), 1.0, ground_blend_open) + bounce;
+//!else
+    var gathered = sky * min(traced.sky, traced.contact) + bounce;
+//!endif
     if traced.through > 0.0 {
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
             * (light.ibl_intensity * traced.through);
@@ -2079,6 +2160,7 @@ fn blocker_search(
     return blocker_sum / blocker_count;
 }
 
+//!if CASCADE_SUN
 /// How many taps look for a caster above a point (the first on the point itself), and how many weigh its shadow
 /// (`cascade_penumbra_shadow`).
 const CASCADE_PENUMBRA_BLOCKER_SAMPLES: i32 = 9;
@@ -2163,6 +2245,7 @@ fn cascade_penumbra_shadow(
     return lit / f32(CASCADE_PENUMBRA_FILTER_SAMPLES);
 }
 
+//!endif
 /// Percentage-closer soft shadows for one cascade.
 fn sample_shadow_cascade(
     world_pos: vec3<f32>,
@@ -2211,6 +2294,7 @@ fn sample_shadow_cascade(
     // half the atlas dimension, spanning 2 NDC units.
     let texel_world = 2.0 * world_per_ndc / (light.shadow_map_size * 0.5);
 
+//!if CASCADE_SUN
     // A thin card lit from behind is offset to its sun side (with the epsilon in metres below): its frame faces the
     // eye, so the offset put the sample behind the card, in the card's own shadow, and the light through a leaf
     // went out. The old epsilon is deeper than any card, which is the only reason it never showed.
@@ -2218,6 +2302,10 @@ fn sample_shadow_cascade(
     let flip = light.shadow_bias_m > 0.0 && cascade_receiver_thin && sun_ward < 0.0;
     let offset_normal = select(normal, -normal, flip);
     let n_dot_l = saturate(select(sun_ward, -sun_ward, flip));
+//!else
+    let offset_normal = normal;
+    let n_dot_l = saturate(dot(normal, normalize(light.direction)));
+//!endif
     // Offset along the surface normal, widened at grazing angles where one
     // texel spans more depth. Offsetting in the plane of the surface rather
     // than along depth is what avoids the acne/peter-panning trade entirely.
@@ -2245,10 +2333,14 @@ fn sample_shadow_cascade(
     // hide it; under the traced sun the march is off and the cascades hold exactly the small things. The caster
     // side's slope-scaled raster bias and the normal offset above are what stop acne; the epsilon left over is
     // for what they do not see, never less than a texel of this cascade and never more than the old constant.
+//!if CASCADE_SUN
     var compare_depth = ndc.z - 0.0002;
     if light.shadow_bias_m > 0.0 {
         compare_depth = ndc.z - min(max(light.shadow_bias_m, texel_world) / cascade_depth_metres(cascade), 0.0002);
     }
+//!else
+    let compare_depth = ndc.z - 0.0002;
+//!endif
 
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || compare_depth > 1.0 {
         return 1.0;
@@ -2258,11 +2350,13 @@ fn sample_shadow_cascade(
     let rotation = interleaved_gradient_noise(pixel, u32(light.shadow_map_size) % 64u)
         * 6.28318530;
 
+//!if CASCADE_SUN
     // Bit 10 of shading_mode: the shadow takes the sun's penumbra. A uniform bit, so the frame without it runs the
     // one compare below and none of this.
     if (cluster_params.shading_mode & 1024u) != 0u {
         return cascade_penumbra_shadow(atlas_coord, cascade, compare_depth, texel_world, rotation);
     }
+//!endif
 
     // Bit 1 of shading_mode: PCSS. Off is a single comparison so shadows still
     // exist without the 16+24 tap filter. `enable_pcss` is the compile-time
@@ -2628,6 +2722,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // ray, so it stays lit after the ground's sunset.
         let wreck = light.sun_form.y > 0.5;
         var detail = sky_detail(ray_dir, sun_dir, select(sun_illuminance, 0.0, wreck), moon_dir, moon_strength, star_strength);
+//!if DEEP_SNOW
+        // A ring of crystals round the sun (sky_sun.wgsl), the sky and it together held under fp16's end.
+        detail = min(detail + crystal_ring(ray_dir, sun_dir, light.sun_above.rgb * view_extinction_rgb(sun_dir.y), snow_params.p5.w),
+            max(vec3<f32>(60000.0) - sky, detail));
+        // A red night's curtains (sky_sun.wgsl), cd/m2: past 2 the same number is theirs. Nothing by day.
+        detail += night_hem(ray_dir, sun_dir, view.time, (snow_params.p5.w - 2.0) * 0.22);
+//!endif
         // The debris ring orbits far nearer than the planet, so it lies in front of it; the stars and the sun behind.
         var ring = vec3<f32>(0.0);
         if wreck {
@@ -2733,9 +2834,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var p0: vec3<f32>;
     var p1: vec3<f32>;
     var p2: vec3<f32>;
+    var r0: vec3<f32>;
+    var r1: vec3<f32>;
+    var r2: vec3<f32>;
+    var exact = false;
     // GPU grass (grass_pool.wgsl): the grass instance's triangle is a blade's, rebuilt as the grass draw built it,
     // in world space with its wind; its colour and root shade are the blade's own.
     let is_grass = grass_material(material);
+    // How much of a cut-out card snow hides (snow_deep.wgsl): it lets no light through there. 0 without DEEP_SNOW.
+    var card_snow = 0.0;
     var grass_tint = vec3<f32>(1.0);
     var grass_root_ao = 0.0;
     // `SOMNIUM_GRASS_REAL` (grass.rs): each blade lit by its own state. The grass material keeps this in the float
@@ -2783,19 +2890,37 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // reconstructing the rest pose would shade a leaf where it is not drawn.
         if material.terrain_index < 0 {
             let pivot = instance.model[3].xyz;
-            p0 += wind_offset(p0, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
-            p1 += wind_offset(p1, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
-            p2 += wind_offset(p2, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
+            let s0 = wind_offset(p0, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
+            let s1 = wind_offset(p1, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
+            let s2 = wind_offset(p2, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
+            p0 += s0;
+            p1 += s1;
+            p2 += s2;
+            if FROM_EYE {
+                let o = pivot - view.camera_pos;
+                r0 = (instance.model * vec4<f32>(m0, 0.0)).xyz + o + s0;
+                r1 = (instance.model * vec4<f32>(m1, 0.0)).xyz + o + s1;
+                r2 = (instance.model * vec4<f32>(m2, 0.0)).xyz + o + s2;
+                exact = true;
+            }
         }
+    }
+    // The corners as everything below takes them: in world metres, or with FROM_EYE from the eye (`seen_from` = zero).
+    let seen_from = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
+    if !exact {
+        let o = view.camera_pos - seen_from;
+        r0 = p0 - o;
+        r1 = p1 - o;
+        r2 = p2 - o;
     }
 
     // Camera-relative, as the visibility pass rasterised them (depth_tie.wgsl `depth_tie_clip`): a world position
     // kilometres from the origin keeps only millimetres in f32, and projecting it whole stepped the barycentrics,
     // and with them everything they interpolate (Sunscar, 31 Oct 2026: blocky ground at the feet 15 km out).
     let eye_clip = view.view_proj * vec4<f32>(view.camera_pos, 1.0);
-    let c0 = view.view_proj * vec4<f32>(p0 - view.camera_pos, 0.0) + eye_clip;
-    let c1 = view.view_proj * vec4<f32>(p1 - view.camera_pos, 0.0) + eye_clip;
-    let c2 = view.view_proj * vec4<f32>(p2 - view.camera_pos, 0.0) + eye_clip;
+    let c0 = view.view_proj * vec4<f32>(r0 - seen_from, 0.0) + eye_clip;
+    let c1 = view.view_proj * vec4<f32>(r1 - seen_from, 0.0) + eye_clip;
+    let c2 = view.view_proj * vec4<f32>(r2 - seen_from, 0.0) + eye_clip;
 
     let ndc0 = c0.xy / c0.w;
     let ndc1 = c1.xy / c1.w;
@@ -2807,7 +2932,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // (`ray_barycentric`). Its neighbours below follow.
     let near_eye = min(c0.w, min(c1.w, c2.w)) < 1.0;
     if near_eye {
-        let rc = ray_barycentric(p0, p1, p2, target_ndc);
+        let rc = ray_barycentric(r0, r1, r2, target_ndc);
         if rc.w > 0.0 {
             bary = rc.xyz;
         }
@@ -2855,8 +2980,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         var bary_x = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
         var bary_y = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
         if near_eye {
-            let rx = ray_barycentric(p0, p1, p2, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
-            let ry = ray_barycentric(p0, p1, p2, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
+            let rx = ray_barycentric(r0, r1, r2, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
+            let ry = ray_barycentric(r0, r1, r2, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
             if rx.w > 0.0 && ry.w > 0.0 {
                 bary_x = rx.xyz;
                 bary_y = ry.xyz;
@@ -2867,9 +2992,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // World-position gradients for the world-projected paint layers,
         // only where a layer can show.
         if paint_slot != 0u {
-            let here = p0 * bary.x + p1 * bary.y + p2 * bary.z;
-            paint_pos_ddx = ((p0 * bary_x.x + p1 * bary_x.y + p2 * bary_x.z) - here) * view.lod_scale;
-            paint_pos_ddy = ((p0 * bary_y.x + p1 * bary_y.y + p2 * bary_y.z) - here) * view.lod_scale;
+            let here = r0 * bary.x + r1 * bary.y + r2 * bary.z;
+            paint_pos_ddx = ((r0 * bary_x.x + r1 * bary_x.y + r2 * bary_x.z) - here) * view.lod_scale;
+            paint_pos_ddy = ((r0 * bary_y.x + r1 * bary_y.y + r2 * bary_y.z) - here) * view.lod_scale;
         }
         // The PS2 picture (`retro`, bit 512): textures two mip levels coarser than the screen asks for (its 128 to 256
         // texel maps), a whole level with no blend to the next (the bands show, as they did: it filtered within one
@@ -2908,7 +3033,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // triangle. Using that discontinuous normal for receiver bias made the
     // shadow term reproduce the topology as large dark triangles. Terrain
     // therefore uses the smooth geometric normal; normal maps remain excluded.
-    let face_cross = cross(p1 - p0, p2 - p0);
+    let face_cross = cross(r1 - r0, r2 - r0);
     var shadow_normal = geo_normal;
     if material.terrain_index < 0 && dot(face_cross, face_cross) > 1.0e-16 {
         shadow_normal = normalize(face_cross);
@@ -2917,7 +3042,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
-    let hit_point = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+    let hit_point = r0 * bary.x + r1 * bary.y + r2 * bary.z + (view.camera_pos - seen_from);
     // The same point in the mesh's own space: a terrain's coordinates come from it (`terrain_xz`, below).
     let local_hit = vec3<f32>(v0.pos_x, v0.pos_y, v0.pos_z) * bary.x
         + vec3<f32>(v1.pos_x, v1.pos_y, v1.pos_z) * bary.y
@@ -2938,12 +3063,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let splats = terrain_fetch_splats(tm, terrain_index, uv,
                 dpdx(hit_point.xz) * tm.inv_world_size,
                 dpdy(hit_point.xz) * tm.inv_world_size);
-            var weights = terrain_unpack_splats_painted(splats, tm, hit_point.xz - tm.terrain_origin);
-            let dominant = terrain_strongest_four(&weights)[0];
-            let map = terrain_layer_albedo_map(tm, terrain_index, dominant);
-            if map >= 0 && weights[dominant] > 0.0 {
+            let pick = terrain_pick_painted(splats, tm, hit_point.xz - tm.terrain_origin);
+            let map = terrain_layer_albedo_map(tm, terrain_index, pick.layer.x);
+            if map >= 0 && pick.weight.x > 0.0 {
                 let dims = vec2<f32>(textureDimensions(textures[map], 0));
-                density = sqrt(dims.x * dims.y) * abs(terrain_layer_tiling(tm, terrain_index, dominant));
+                density = sqrt(dims.x * dims.y) * abs(terrain_layer_tiling(tm, terrain_index, pick.layer.x));
             }
         } else if material.albedo_map >= 0 {
             let world_area = length(face_cross);
@@ -2983,11 +3107,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         geo_normal = -geo_normal;
         shadow_normal = -shadow_normal;
     }
+//!if CASCADE_SUN
     cascade_receiver_thin = (material.flags & 1u) != 0u;
+//!endif
 
     // TBN matrix (derived from edge vectors + UV deltas, no vertex tangents)
-    let edge0 = p1 - p0;
-    let edge1 = p2 - p0;
+    let edge0 = r1 - r0;
+    let edge1 = r2 - r0;
     let duv0  = uv1 - uv0;
     let duv1  = uv2 - uv0;
 
@@ -3033,6 +3159,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         );
         tangent = normalize(cross(up, geo_normal));
     }
+//!if VERTEX_TANGENTS
     // Per-vertex tangents (SOMNIUM_VERTEX_TANGENTS=1, `shading_mode` bit 2048). The frame above is the triangle's
     // own, so it turns at every edge inside a UV island (1 to 4 degrees at the median on the cliff scans, 20 and
     // more at the worst edges) and a grazing sun draws the triangles on the rock; the map was baked against a
@@ -3057,6 +3184,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     }
+//!endif
     // Handedness, from the sign of the UV determinant.
     //
     // A mirrored UV island has the opposite determinant to its neighbours, and
@@ -3284,16 +3412,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Far ground; see `apply_far_ground`.
     if (material.flags & 64u) != 0u {
+//!if TERRAIN_FAR_DETAIL
         let far_base = surface.albedo;
+//!endif
         // The same test as the normal map's own read above: a map that was not read gives no relief.
         apply_far_ground(&surface, hit_point, length(hit_point - view.camera_pos), geo_normal,
             material.normal_map >= 0 && tbn_valid && ((cluster_params.shading_mode >> 16u) & 255u) < 128u);
+//!if TERRAIN_FAR_DETAIL
         if (cluster_params.shading_mode & 4096u) != 0u {
             // In the tiles' own coordinates (`terrain_xz`), so a scan lies where the tile beside it laid it.
             let far_xz = hit_point.xz - terrain_materials[0].terrain_origin;
             apply_far_ground_detail(&surface, far_base, far_xz, dpdx(far_xz), dpdy(far_xz),
                 length(hit_point - view.camera_pos), geo_normal);
         }
+//!endif
     }
 
     // ── Foliage: curved card normals (Phase 17E, re-gated in TSUSHIMA-J) ─────
@@ -3385,8 +3517,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // those digits back (Sunscar, 31 Oct 2026: blocky texels at the feet on every layer).
         let terrain_xz = (instance.model * vec4<f32>(local_hit, 0.0)).xz
             + (instance.model[3].xz - terrain_materials[tm_idx].terrain_origin);
-        let world_ddx = dpdx(terrain_xz);
-        let world_ddy = dpdy(terrain_xz);
+        // Plus the step of the origin: `terrain_xz` starts again at every tile, so a 2x2 quad across a border read a
+        // footprint a kilometre wide and drew the tile's mean colour, a pale line along every border. Inside a tile
+        // the origin's step is exactly zero and costs no digit.
+        let world_ddx = dpdx(terrain_xz) + dpdx(terrain_materials[tm_idx].terrain_origin);
+        let world_ddy = dpdy(terrain_xz) + dpdy(terrain_materials[tm_idx].terrain_origin);
+        let face_ddx_y = dpdx(hit_point.y);
+        let face_ddy_y = dpdy(hit_point.y);
         var terrain: TerrainSurface;
         // `enable_live_terrain` is checked first and is a pipeline override, so
         // when the clipmap owns every queued terrain the live branch is
@@ -3401,6 +3538,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             terrain = evaluate_clipmap_material(
                 terrain_materials[tm_idx], tm_idx, hit_point, geo_normal, uv, world_ddx, world_ddy);
         } else {
+            if CLIFF_TRUE && dot(face_cross, face_cross) > 1.0e-16 {
+                terrain_face = vec4<f32>(normalize(face_cross) * select(-1.0, 1.0, face_cross.y >= 0.0), 1.0);
+                terrain_face_dy = vec2<f32>(face_ddx_y, face_ddy_y);
+            }
             terrain = evaluate_terrain_material(
                 tm_idx, hit_point, terrain_xz, geo_normal, uv, world_ddx, world_ddy);
         }
@@ -3435,12 +3576,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         {
             let tm_e = terrain_materials[tm_idx];
             if tm_e.relief_map >= 0 {
-                let splat_ddx = world_ddx * tm_e.inv_world_size;
-                let splat_ddy = world_ddy * tm_e.inv_world_size;
-                let relief = terrain_relief_normal(tm_e, uv, splat_ddx, splat_ddy);
                 let d = distance(hit_point, view.camera_pos);
                 let w = smoothstep(tm_e.relief_takeover * 0.5, tm_e.relief_takeover, d);
+                // Read only where it shows: near ground has no use for it.
                 if w > 0.0 {
+                    let splat_ddx = world_ddx * tm_e.inv_world_size;
+                    let splat_ddy = world_ddy * tm_e.inv_world_size;
+                    let relief = terrain_relief_normal(tm_e, uv, splat_ddx, splat_ddy);
                     // Blend the *shading* normal only. `resolve_surfgrad` has
                     // already resolved the layer normal maps against
                     // `geo_normal`, and the geometric normal itself still
@@ -3456,12 +3598,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
 
+//!if TERRAIN_FAR_DETAIL
         // The far detail's normal (`terrain_far_detail_band`) rides on whichever normal won above: past
         // `relief_takeover` that is the relief normal, which knows nothing under a metre. Skipped whole with the
         // rail off, so the old path's normal is not even renormalised.
         if terrain_materials[tm_idx].strata.w > 0.0 {
             surface.normal = resolve_surfgrad(surface.normal, terrain.far_grad);
         }
+//!endif
 
         // ── Baked terrain visibility (Phases TSUSHIMA-B, TSUSHIMA-C) ────────
         //
@@ -3481,11 +3625,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // better — they see meshes, and the horizon map only ever sees
         // terrain, so a rock casting onto the ground exists in one and not
         // the other. Past it they see nothing at all.
-        let horizon = terrain_horizon_shadow(
-            tm, uv, normalize(light.direction), light.sun_angular_radius);
         let horizon_takeover = smoothstep(70.0, 100.0, distance(hit_point, view.camera_pos));
-        terrain_parallax_shadow_factor =
-            terrain_parallax_shadow_factor * mix(1.0, horizon, horizon_takeover);
+        if horizon_takeover > 0.0 {
+            let horizon = terrain_horizon_shadow(
+                tm, uv, normalize(light.direction), light.sun_angular_radius);
+            terrain_parallax_shadow_factor =
+                terrain_parallax_shadow_factor * mix(1.0, horizon, horizon_takeover);
+        }
 
         // C. A **product** against the occlusion already accumulated, not a
         // `min`.
@@ -3549,8 +3695,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // made of. Both are true, but stacking two full-strength darkenings on
         // the same pixels would read as a painted-on shadow.
         surface.albedo = surface.albedo * mix(vec3(1.0), vec3(0.88, 0.97, 0.78), sheltered);
+//!if GROUND_BLEND
         ground_blend_debug = vec3<f32>(sheltered,
             log2(max(max(length(world_ddx), length(world_ddy)), 1.0e-5) * 1000.0) / 10.0, f32(tm_idx) / 64.0);
+//!endif
 
         surface.occlusion = surface.occlusion * sky_vis;
         baked_sky_vis = sky_vis;
@@ -3633,6 +3781,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         apply_decals(&surface, hit_point, decal_froxel);
     }
 
+//!if GROUND_BLEND
     // Meshes blending into the ground under them (ground_blend.wgsl; sunscar-photoreal, 11 Nov 2026): after paint and
     // decals, before f0, wetness and snow. Off unless the material or the scene gives a blend height; never for cut-outs,
     // foliage, hair, far ground (flags 2, 4, 16, 32, 64) or skin. The scene's height skips whatever sways: a plant's
@@ -3649,6 +3798,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             surface = apply_ground_blend(surface, hit_point, geo_normal, blend_m);
         }
     }
+//!endif
     surface.f0       = mix(vec3<f32>(0.04), surface.albedo, surface.metallic);
     if material.terrain_index >= 0 {
         surface.f0 = surface.f0 + vec3<f32>(terrain_wet_f0);
@@ -3656,10 +3806,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // CONTROL-N. Meshes only: terrain already has XV-H's own wetness
         // path, driven by the same weather state one level up, and applying
         // both would darken the ground twice.
+//!if GROUND_BLEND
         // A blended band's share is the ground's, whose albedo comes wet from the terrain's own material: the mesh's
         // wetness on top darkened it twice, a third darker than the ground beside it in a dry noon (the looks keep
         // the ground damp: MESH_BLENDING.md, step 0's albedo view).
         apply_wetness(&surface, material.porosity * (1.0 - ground_blend_w));
+//!else
+        apply_wetness(&surface, material.porosity);
+//!endif
     }
 
     // Water standing on level ground, and rain's rings on it (standing_water.wgsl; Sunscar weather, 11 Nov 2026):
@@ -3682,10 +3836,48 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // whitened each upward card edge to edge and a crown read as "solid pale quads" (the developer, 11 Nov,
     // notes/dev_20261111/02_leaf_cards.png). Bark and branches keep it; leaves and grass tips stand out of a snowfall.
     // Far ground keeps its own baked snow (snow.wgsl's `snow_far_ground`).
-    if snow_params.p0.x > 0.5 && material.alpha_cutoff <= 0.0
+//!if DEEP_SNOW
+    // The winter country's snow (snow_deep.wgsl); the same as below wherever that is not.
+    // Never on what a living body is or wears (`MATERIAL_FLAG_WORN`): he moves, and is warm.
+    if snow_params.p0.x > 0.5 && (material.flags & 512u) == 0u {
+        // Fires melt it (`snow_melted`), and what glows itself is too hot for it.
+        snow_pixel = in.clip_pos.xy;
+        snow_glows = select(0.0, 1.0, material.emissive_map < 0 && material.emissive_r > 0.5);
+        if distance(hit_point.xz, view.camera_pos.xz) < snow_params.p5.z {
+            // Nearer than winter's map: what the text without it does, and nothing more.
+            if material.alpha_cutoff <= 0.0 && (snow_far_ground || (material.flags & 64u) == 0u) {
+                surface = apply_snow(surface, hit_point, geo_normal);
+            }
+        } else if is_grass {
+            // What stands out of the snow is winter's straw, rimed.
+            let rime = snow_deep(hit_point);
+            let straw = dot(surface.albedo, vec3<f32>(0.3, 0.6, 0.1)) * vec3<f32>(1.25, 1.06, 0.78);
+            surface.albedo = mix(surface.albedo, mix(mix(straw, surface.albedo, snow_dye), snow_colour() * 0.9, 0.3), rime);
+            card_snow = rime * 0.6;
+        } else if material.alpha_cutoff > 0.0 {
+            card_snow = snow_on_card(hit_point, geo_normal, surface.normal, surface.view_dir,
+                                     dot(surface.albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
+            // The leaves and twigs between are wet and dark.
+            surface.albedo = mix(surface.albedo * mix(1.0, 0.62, snow_deep(hit_point)), snow_colour(), card_snow);
+            surface.roughness = mix(surface.roughness, 0.75, card_snow);
+        } else {
+            snow_water = (material.flags & 256u) != 0u;
+            surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, material.terrain_index >= 0,
+                                      (material.flags & 64u) != 0u,
+                                      select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), material.terrain_index >= 0));
+            // Soot is black felt: at a low sun it has no gloss. (With it the charcoal by the fire mountain was half as bright as
+            // the sand: b12soot.) Nor has any other ground as rough as it.
+            if snow_dye > 0.0 && snow_params.p7.z <= 0.0 && snow_params.p7.w < 0.3 && surface.roughness > 0.85 {
+                brdf_leaf_card = true;
+            }
+        }
+    }
+//!else
+    if snow_params.p0.x > 0.5 && material.alpha_cutoff <= 0.0 && (material.flags & 512u) == 0u
         && (snow_far_ground || (material.flags & 64u) == 0u) {
         surface = apply_snow(surface, hit_point, geo_normal);
     }
+//!endif
     // ── Geometric specular antialiasing (TSUSHIMA-E) ─────────────────────────
     //
     // Tokuyoshi & Kaplanyan, I3D 2019. The filter kernel comes from the
@@ -3748,13 +3940,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var sun_depth = view_depth;
     var sun_pixel = in.clip_pos.xy;
     var traced = textureLoad(restir_vis, pixel_coords, 0);
+    // A far tree's impostor, by the same marks as `brdf_leaf_card`: a one-sided cut-out the wind bends.
+    var crown_light = 1.0;
+    if IMPOSTOR_CROWN_SHADE > 0.0 && (material.flags & 1u) == 0u && material.alpha_cutoff > 0.0 && material.wind_bend > 0.0 {
+        let to_sun = normalize(light.direction);
+        let crown = impostor_crown(hit_point, p0, p1, p2, to_sun);
+        sun_at += to_sun * crown.x;
+        crown_light = exp(-IMPOSTOR_CROWN_SHADE * crown.y);
+    }
+//!if GROUND_BLEND
     if ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
         sun_at = ground_blend_point;
         sun_normal = ground_blend_normal;
         sun_depth = -(view.view * vec4<f32>(ground_blend_point, 1.0)).z;
         sun_pixel = ground_blend_pixel;
-        traced = textureLoad(restir_vis, vec2<i32>(ground_blend_pixel), 0);
+        // Never brighter than the face itself: under a rock's overhang the ground point lies out in the sun, and the
+        // ledge that took its light shone as a pale strip in the shade (26 Dec 2026, the rock over the chapel).
+        traced = min(traced, textureLoad(restir_vis, vec2<i32>(ground_blend_pixel), 0));
     }
+//!endif
     var shadow_factor: f32;
     if (cluster_params.shading_mode & 16u) != 0u {
         // Hybrid (Sunscar, 6 Nov 2026): the traced sun covers opaque casters (TLAS mask 0x1); the cascades hold only
@@ -3768,6 +3972,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         shadow_factor = sample_shadow(sun_at, sun_normal, sun_depth, sun_pixel)
             * terrain_parallax_shadow_factor;
     }
+    shadow_factor *= crown_light;
     // Phase TSUSHIMA-F1: micro-shadowing. Folded in here for the same reason
     // the relief self-shadow is — one definition of how much direct light
     // reaches this point, which every direct term below then reads without
@@ -4074,6 +4279,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // NIGHT_TRACED: the traced ray went to this light (the same test as renderer.rs's restir record).
         if NIGHT_TRACED && (cluster_params.shading_mode & 16u) != 0u && light.direction.y < -0.1045 {
             moonlight *= traced.r;
+            night_fill = 1.0 + NIGHT_FILL * (1.0 - saturate(traced.r));
         }
 
         // Direct sunlight + directional moonlight
@@ -4083,6 +4289,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // something different at noon and at dusk.
         var direct_light = evaluate_brdf_area(surface, light_dir, light.sun_angular_radius)
             * light_color * shadow_factor + moonlight;
+
+//!if DEEP_SNOW
+        // Fallen glass, and snow a little, throws the sun back in sparks (snow_deep.wgsl), held well under fp16's end.
+        direct_light += min(light_color * shadow_factor * snow_glitter(hit_point, geo_normal, surface.view_dir, light_dir),
+            vec3<f32>(30000.0));
+//!endif
 
         // The light ramp (`PostProcessComponent::light_ramp`, the top byte of `shading_mode`; 0 skips it): the sun's
         // N.L times its shadow is replaced by a soft ramp of itself, so a lit face comes up fast and flat and the
@@ -4119,12 +4331,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 var through = shadow_factor;
                 if dot(surface.normal, light_dir) < 0.2 {
                     through = skin_visibility(hit_point, hit_point + light_dir * 400.0, 0.02 * skin);
+                    // A body drawn by its bones is in no traced scene, and there every shadow on its own face glowed: the
+                    // shadow maps hold it, asked from as far along the light as the scatter reaches.
+                    through = min(through, sample_shadow(hit_point + light_dir * (0.02 * skin), sun_normal, sun_depth, sun_pixel) * crown_light);
                 }
                 transmitted += skin_scatter(surface, light_dir, skin) * light_color * through;
+                // Skin shines twice: the broad sheen the map's roughness gives, and a thin film of oil over it, sharper and
+                // weaker. Without the second every face is wax (design/PLAYER_CHARACTER.md, wish 1). By the sun only.
+                var film = surface;
+                film.albedo = vec3<f32>(0.0);
+                film.roughness = max(surface.roughness * 0.55, 0.2);
+                transmitted += evaluate_brdf_area(film, light_dir, light.sun_angular_radius) * light_color * (shadow_factor * 0.3 * skin);
             }
             if (material.flags & 16u) != 0u {
                 transmitted += hair_strand(surface, bitangent, light_dir) * light_color * shadow_factor;
             }
+            transmitted *= 1.0 - card_snow;
         }
 
         // A thin leaf takes the sky's share as traced: in a crown GTAO is dark with the very leaves the rays met, and
@@ -4133,6 +4355,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let thin_leaf = (material.flags & 1u) != 0u && material.alpha_cutoff > 0.0;
         var gi_texel = gi_upsample(in.clip_pos.xy, length(hit_point - view.camera_pos),
             select(screen_occlusion, 1.0, thin_leaf), select(0.0, material.transmission, thin_leaf));
+//!if GROUND_BLEND
         // A blended band gathers what its ground point's own pixel gathered (ground_blend.wgsl): the face's rays saw
         // the sky and the bounce of a wall, not of the ground at its foot.
         if ground_blend_seen > 0.0 {
@@ -4141,6 +4364,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 mix(gi_texel.trust, g.trust, ground_blend_w), mix(gi_texel.contact, g.contact, ground_blend_w),
                 gi_texel.through);
         }
+//!endif
         var ambient = evaluate_ibl(surface, gi_texel);
         if (material.flags & 8u) != 0u {
             ambient += eye_glint(surface, ambient);
@@ -4182,8 +4406,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if (extra_flags & 2u) != 0u {
             let aux_uv = (vec2<f32>(pixel_coords) + 0.5) / vec2<f32>(textureDimensions(vis_buffer));
             let spec_gi = textureSampleLevel(lighting_aux, default_sampler, aux_uv, 0.0);
+//!if GROUND_BLEND
             // A blended band reflects the sky along its own normal, not the face's traced mirror (ground_blend.wgsl).
             let spec_w = spec_gi.a * saturate(1.0 - surface.roughness) * (1.0 - ground_blend_w);
+//!else
+            let spec_w = spec_gi.a * saturate(1.0 - surface.roughness);
+//!endif
             let n_dot_v = max(dot(surface.normal, surface.view_dir), 1e-4);
             let traced_spec = spec_gi.rgb
                 * env_brdf_approx(surface.f0, surface.roughness, n_dot_v)
@@ -4275,6 +4503,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         emissive *= interior_shade;
 
+        if volumetric_range.b.w > 0.0 {
+            // In a dust storm there is no sun and no clear sky over the ground, only dust that glows from all sides: what
+            // sees the sky is lit by that, evenly and in its colour. (By the captured sky the sand at one's feet lay
+            // white and clean in brown air: the lead, 25 Dec 2026.) A room keeps its lamps and its bounced light.
+            let last = textureSampleLevel(volumetrics, volumetric_sampler,
+                vec3<f32>(screen_uv, 1.0 - 0.5 / f32(textureDimensions(volumetrics).z)), 0.0);
+            let glow = exp(last.rgb) / max(1.0 - last.a, 0.05);
+            let w = 0.85 * volumetric_range.b.w * gi_sky_seen;
+            ambient = mix(ambient, 1.35 * glow * surface.albedo * surface.occlusion * (0.85 + 0.15 * surface.normal.y), w);
+            direct_light *= 1.0 - w;
+            transmitted *= 1.0 - w;
+        }
         result = direct_light + transmitted + local_light_contrib + ambient + emissive;
         if baked {
             // The PS2's way: the light baked into the vertices, the lamps that move (a lighter), what glows; no sun,
@@ -4365,6 +4605,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let inscatter = exp(sample.rgb) * fade;
         let transmittance = mix(1.0, sample.a, fade);
 
+        let dust = volumetric_range.b.w;
+        var dust_light = vec3<f32>(0.0);
+        if dust > 0.0 {
+            // A dust storm lies on near things too: what the wind lifts off the ground stands thickest round the eye, and
+            // the volume's even air left a rock at eight metres clear while the town behind it drowned.
+            let last = textureSampleLevel(volumetrics, volumetric_sampler, vec3<f32>(screen_uv, 1.0 - 0.5 / slices), 0.0);
+            dust_light = exp(last.rgb) / max(1.0 - last.a, 0.05);
+            result = mix(dust_light, result, exp(-0.34 * dust * (1.0 - exp(-dist / 6.0))));
+        }
         result = result * transmittance + inscatter;
         fog_transmittance = transmittance;
 
@@ -4393,6 +4642,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 // light over what it hid), by the fog's share of the depth; the air's share still goes to the sky.
                 let source = exp(sample.rgb) / max(1.0 - sample.a, 0.05);
                 sky = mix(sky, source, saturate(fog_depth / max(dot(depth, vec3<f32>(1.0 / 3.0)), 1e-6)));
+                // In a dust storm the air's share is lit by the dust as well. The sky captured over the storm is so
+                // much brighter that its one part in a hundred drew every far hill as a pale shape in the dust.
+                sky = mix(sky, dust_light, dust * (1.0 - exp(-fog_depth)));
             }
             result = result * air_t + sky * (vec3<f32>(1.0) - air_t);
             fog_transmittance *= dot(air_t, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -4429,6 +4681,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(material.transmission, select(0.0, 1.0, leaf), gi.through, 1.0);
     }
 
+//!if GROUND_BLEND
     // 58 (38 until e85, where 38 and 39 became the traced sun's ray modes): the blended band, as numbers for a linear capture (`.somcap`): red its weight w, green how far its sky and
     // occlusion opened toward the ground's (ground_blend.wgsl; 0 off the band, and 0 where the ground point is seen),
     // blue 1 where its ground point shows on screen and lends it its light.
@@ -4440,6 +4693,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if dbg > 58.5 && dbg < 59.5 {
         return vec4<f32>(ground_blend_debug, 1.0);
     }
+//!else
+    if dbg > 57.5 && dbg < 59.5 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+//!endif
     // 47: the tree renderer's levels (pass/tree.rs with SOMNIUM_TREE_DEBUG=1; the tag is bits 1..3 of the instance's
     // share word): stored levels red (the coarsest), orange, yellow, green, cyan, blue; a walked tree's far-mesh
     // pieces magenta, its full mesh white. Everything the tree pass did not draw stays as lit.

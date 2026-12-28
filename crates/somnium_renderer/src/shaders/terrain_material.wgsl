@@ -196,87 +196,65 @@ fn terrain_weight_noise(world_xz: vec2<f32>, layer: u32, scale: f32) -> f32 {
     return (n0 - 0.5) + (n1 - 0.5) * 0.5;
 }
 
-/// Perturb normalised splat weights, in place, before strongest-four runs.
-///
-/// **Before** selection is the whole point: a perturbation applied afterwards
-/// can only wobble an edge the four winners already drew, where one applied
-/// beforehand can change *which* four win. That is the difference between a
-/// wobbly oval and an interlocked one.
-///
-/// Scaled by `4·w·(1−w)`, which is zero at both ends and one at w = 0.5, so a
-/// fully-painted area and a bare area both stay exactly put and only the
-/// transition band moves. Without the envelope, noise punches holes in the
-/// middle of solid ground: an author who painted a road gets gravel in it.
-///
-/// Renormalises afterwards. The envelope is symmetric but the noise sample is
-/// not, so the perturbed weights do not sum to one on their own, and
-/// `discarded` downstream is defined as the weight the strongest-four
-/// selection threw away. Letting that drift makes a debug channel lie about
-/// the selection it exists to report.
-fn terrain_perturb_weights(
-    tm: TerrainMaterial,
-    weight: ptr<function, array<f32, 32>>,
-    local_xz: vec2<f32>,
-) {
-    let amount = tm.weight_noise_strength;
-    let scale = max(tm.weight_noise_scale, 1.0e-4);
-    var total = 0.0;
-    for (var i = 0u; i < terrain_scan; i = i + 1u) {
-        if !terrain_layer_is_active(i) { continue; }
-        var w = (*weight)[i];
-        // Splat weights are sparse — two or three layers meet at any texel and
-        // the rest are exactly zero. Skipping those is what keeps this from
-        // costing 32 two-octave evaluations a pixel, and the branch is coherent
-        // across a warp because neighbouring texels agree about which layers
-        // are painted there.
-        if w > 0.0 && w < 1.0 {
-            w = saturate(
-                w + terrain_weight_noise(local_xz, i, scale) * amount * w * (1.0 - w) * 4.0);
-            (*weight)[i] = w;
-        }
-        total += w;
-    }
-    let inv = 1.0 / max(total, 0.0001);
-    for (var i = 0u; i < terrain_scan; i = i + 1u) {
-        if !terrain_layer_is_active(i) { continue; }
-        (*weight)[i] = (*weight)[i] * inv;
-    }
+/// The four strongest layers at a point and their weights, strongest first; the weights of all layers sum to one.
+struct TerrainPick {
+    layer: vec4<u32>,
+    weight: vec4<f32>,
 }
 
-/// The same weights with TSUSHIMA-G's boundary perturbation applied.
+/// Splat samples to the four strongest layers, each weight moved by the painted-edge noise **before** it competes.
 ///
-/// # Why this is a separate function and not a flag
+/// Before the choice is the whole point: a perturbation applied afterwards can only wobble an edge the four winners
+/// already drew, where one applied beforehand can change *which* four win. That is the difference between a wobbly
+/// oval and an interlocked one.
 ///
-/// `terrain_perturb_weights` is a `terrain_scan`-iteration loop containing two
-/// value-noise evaluations, and `terrain_scan` is an `override` — a
-/// compile-time constant. A backend can therefore fully unroll it: 32
-/// iterations times two octaves times four lattice hashes permits 256 inlined
-/// hash bodies in whatever calls this.
+/// Scaled by `4·w·(1−w)`, which is zero at both ends and one at w = 0.5, so a fully-painted area and a bare area both
+/// stay exactly put and only the transition band moves. Without the envelope, noise punches holes in the middle of
+/// solid ground: an author who painted a road gets gravel in it. Strength 0 is the exact identity.
 ///
-/// In the raster shading pass that is affordable and was measured to be.
-/// Inlined into a **ray-query** pipeline it is not: `rt_hit.wgsl` is composed
-/// into `restir_gi.wgsl`, `lighting_extra.wgsl` and `water_reflection.wgsl`, and
-/// NVIDIA's Vulkan driver compiling ReSTIR-GI's `initial_and_temporal` with
-/// this in the hit path reached **47 GB of private memory** and never finished
-/// startup. Guarding one pipeline just moved the explosion to the next
-/// ray-query root that composes this file.
+/// The weights are divided by their sum afterwards: the envelope is symmetric but the noise is not, and `discarded`
+/// downstream is the weight the choice threw away.
 ///
-/// So the split is not stylistic. The traced paths call the plain unpack. This
-/// can make a painted boundary slightly less irregular in secondary lighting,
-/// but the raster path keeps the authored perturbation and startup compilation
-/// remains bounded.
-fn terrain_unpack_splats_painted(
-    s: array<vec4<f32>, 8>,
-    tm: TerrainMaterial,
-    local_xz: vec2<f32>,
-) -> array<f32, 32> {
-    var w = terrain_unpack_splats(s);
-    // Strength 0 is the exact identity — not "noise scaled to nothing", the
-    // original weights untouched and two loops not run.
-    if tm.weight_noise_strength > 0.0 {
-        terrain_perturb_weights(tm, &w, local_xz);
+/// Four or five layers meet at a texel, so only those are visited, one a turn, and nothing is kept but the best four.
+/// The version before wrote, rescaled and scanned a 32-slot array for every pixel (about 30% of the ground's shading,
+/// 22 Dec 2026, noise2). The loop's length is data, so no backend can unroll it. Raster paths only all the same: the
+/// ray-query roots compose `terrain_splat_core.wgsl` and its plain unpack (`rt_hit.wgsl`), because the unrolled noise
+/// once took NVIDIA's compiler to 47 GB there.
+fn terrain_pick_painted(splats: array<vec4<f32>, 8>, tm: TerrainMaterial, local_xz: vec2<f32>) -> TerrainPick {
+    var s = splats;
+    var present = 0u;
+    var sum = 0.0;
+    for (var g = 0u; g < terrain_splat_groups(); g = g + 1u) {
+        let v = s[g];
+        let bits = select(vec4<u32>(0u), vec4<u32>(1u, 2u, 4u, 8u), v > vec4<f32>(0.0));
+        present |= (bits.x | bits.y | bits.z | bits.w) << (g * 4u);
+        sum += v.x + v.y + v.z + v.w;
     }
-    return w;
+    present &= terrain_active_layers;
+    let inv = 1.0 / max(sum, 0.0001);
+    let amount = tm.weight_noise_strength;
+    let scale = max(tm.weight_noise_scale, 1.0e-4);
+
+    var pick: TerrainPick;
+    pick.layer = vec4<u32>(0u);
+    pick.weight = vec4<f32>(0.0);
+    var total = 0.0;
+    while present != 0u {
+        let i = firstTrailingBit(present);
+        present &= present - 1u;
+        var w = s[i / 4u][i % 4u] * inv;
+        if amount > 0.0 && w < 1.0 {
+            w = saturate(w + terrain_weight_noise(local_xz, i, scale) * amount * w * (1.0 - w) * 4.0);
+        }
+        total += w;
+        // Into its place among the four; the lower index keeps a tie.
+        let enters = vec4<f32>(w) > pick.weight;
+        let shifts = vec4<bool>(false, enters.x, enters.y, enters.z);
+        pick.weight = select(pick.weight, select(vec4<f32>(w), vec4<f32>(0.0, pick.weight.xyz), shifts), enters);
+        pick.layer = select(pick.layer, select(vec4<u32>(i), vec4<u32>(0u, pick.layer.xyz), shifts), enters);
+    }
+    pick.weight = pick.weight / max(total, 0.0001);
+    return pick;
 }
 
 fn ts_to_surfgrad(n_ts: vec3<f32>, tangent: vec3<f32>, bitangent: vec3<f32>) -> vec3<f32> {
@@ -614,6 +592,17 @@ var<private> terrain_selected_rgb: vec3<f32> = vec3<f32>(0.0);
 var<private> terrain_weight_rgb: vec3<f32> = vec3<f32>(0.0);
 var<private> terrain_wetness_factor: f32 = 0.0;
 var<private> terrain_cliff_blend_dbg: f32 = 0.0;
+/// The painted layers' blended relief at the last point read (0..1), for ground_blend.wgsl's edge.
+var<private> terrain_relief_seen: f32 = 0.5;
+/// `SOMNIUM_CLIFF_TRUE=1` (light_switches.rs; lane engine, 25 Dec 2026): steep ground chooses its projection by the
+/// triangle drawn, not only by the smoothed normal of the 2 m grid. In a gully or on a ridge the two part by up to a
+/// right angle, so the scan was laid on a face edge-on and smeared into streaks that ended at triangle edges
+/// (Darishab's mountain, world-land). The smoothed normal still leads wherever it stretches nothing, so no seam shows.
+const CLIFF_TRUE: bool = false;
+/// The drawn triangle's normal and 1, and its height's screen derivatives; the shading pass sets them on ground. Zero
+/// (the clipmap's bake, ground_blend's far read) keeps the smoothed normal alone.
+var<private> terrain_face: vec4<f32> = vec4<f32>(0.0);
+var<private> terrain_face_dy: vec2<f32> = vec2<f32>(0.0);
 var<private> terrain_dominant_albedo: vec3<f32> = vec3<f32>(0.0);
 var<private> terrain_wet_f0: f32 = 0.0;
 /// Phase DF: which detail ring the clipmap path picked (debug mode 33).
@@ -713,8 +702,12 @@ fn terrain_horizon_shadow(
     // Bindless *indices* cross the function boundary, never the textures:
     // pulling a texture out of a binding array and passing it segfaults naga's
     // SPIR-V backend during pipeline creation, with no diagnostic.
-    let lo = textureSampleLevel(textures[tm.horizon_map_a], default_sampler, splat_uv, 0.0);
-    let hi = textureSampleLevel(textures[tm.horizon_map_b], default_sampler, splat_uv, 0.0);
+    let lo = textureSampleLevel(
+        textures[tm.horizon_map_a], default_sampler,
+        terrain_tile_uv(tm.horizon_map_a, splat_uv, vec2<f32>(0.0), vec2<f32>(0.0)), 0.0);
+    let hi = textureSampleLevel(
+        textures[tm.horizon_map_b], default_sampler,
+        terrain_tile_uv(tm.horizon_map_b, splat_uv, vec2<f32>(0.0), vec2<f32>(0.0)), 0.0);
     let packed = array<f32, 8>(lo.r, lo.g, lo.b, lo.a, hi.r, hi.g, hi.b, hi.a);
     let angle = mix(packed[b0], packed[b1], f) * (TERRAIN_PI * 0.5);
 
@@ -748,7 +741,8 @@ fn terrain_relief_normal(
         return vec4<f32>(0.0, 1.0, 0.0, 1.0);
     }
     let s = textureSampleGrad(
-        textures[tm.relief_map], default_sampler, splat_uv, splat_ddx, splat_ddy);
+        textures[tm.relief_map], default_sampler,
+        terrain_tile_uv(tm.relief_map, splat_uv, splat_ddx, splat_ddy), splat_ddx, splat_ddy);
     let xz = s.rg * 2.0 - 1.0;
     // Y is reconstructed rather than stored. On a heightfield the normal's Y
     // is always positive, so the sign is never in question and the channel is
@@ -794,7 +788,9 @@ fn terrain_sky_visibility(tm: TerrainMaterial, splat_uv: vec2<f32>) -> f32 {
     if tm.skyvis_map < 0 {
         return 1.0;
     }
-    let sv = textureSampleLevel(textures[tm.skyvis_map], default_sampler, splat_uv, 0.0);
+    let sv = textureSampleLevel(
+        textures[tm.skyvis_map], default_sampler,
+        terrain_tile_uv(tm.skyvis_map, splat_uv, vec2<f32>(0.0), vec2<f32>(0.0)), 0.0);
     let bent = sv.rgb * 2.0 - 1.0;
     if dot(bent, bent) > 1e-4 {
         terrain_sky_bent = normalize(bent);
@@ -831,10 +827,12 @@ struct TerrainSurface {
     /// Phase 25K: real per-material ambient occlusion, packed alongside the
     /// normal. Terrain has never had this — it hardcoded a fully-open 1.0.
     occlusion: f32,
+//!if TERRAIN_FAR_DETAIL
     /// The far detail's surface gradient (`terrain_far_detail_band`), already weighted; zero with the rail off.
     /// Apart from `normal` because the relief normal replaces that one past `relief_takeover`, and this rides on
     /// whichever won.
     far_grad: vec3<f32>,
+//!endif
 }
 
 struct TerrainLayerSample {
@@ -1280,6 +1278,22 @@ fn terrain_macro_weight(tm: TerrainMaterial, alpha: f32, world_pos: vec3<f32>) -
     return alpha * top * terrain_macro_fade(world_pos);
 }
 
+/// A tile's own UV, kept off its rim so a whole-tile map never reads across it.
+///
+/// The splat, macro, relief, horizon and sky maps each span one terrain tile,
+/// and `default_sampler` repeats (the layer textures need that). At the rim the
+/// filter therefore took half its weight from the opposite side of the tile, a
+/// kilometre off, over the last half texel (about half a metre). The margin is
+/// half the sampled footprint, long axis plus the trilinear texel, so it holds
+/// at every mip and is never wider on screen than the pixel it serves.
+fn terrain_tile_uv(map: i32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec2<f32> {
+    let dims = vec2<f32>(textureDimensions(textures[map]));
+    let a = length(ddx * dims);
+    let b = length(ddy * dims);
+    let margin = min(vec2<f32>(0.5 * max(a, b) + max(0.5, min(a, b))) / dims, vec2<f32>(0.5));
+    return clamp(uv, margin, 1.0 - margin);
+}
+
 /// Sample the macro map at a terrain-global UV, returning colour and the
 /// per-texel strength its alpha carries.
 ///
@@ -1295,7 +1309,9 @@ fn terrain_macro_sample(
         return vec4<f32>(0.5, 0.5, 0.5, 0.0);
     }
     // The texel's own alpha: callers weigh it (`terrain_macro_weight`).
-    return textureSampleGrad(textures[tm.macro_map], default_sampler, splat_uv, splat_ddx, splat_ddy);
+    return textureSampleGrad(
+        textures[tm.macro_map], default_sampler,
+        terrain_tile_uv(tm.macro_map, splat_uv, splat_ddx, splat_ddy), splat_ddx, splat_ddy);
 }
 
 /// Low-frequency value variance at the scales between the tile and the terrain
@@ -1406,10 +1422,18 @@ fn terrain_projected_pbr(
     world_ddy: vec2<f32>,
 ) -> TerrainLayerSample {
     let p = world_pos * tiling;
-    let dpdx = vec3<f32>(world_ddx.x, 0.0, world_ddx.y) * tiling;
-    let dpdy = vec3<f32>(world_ddy.x, 0.0, world_ddy.y) * tiling;
+    let dpdx = vec3<f32>(world_ddx.x, terrain_face_dy.x, world_ddx.y) * tiling;
+    let dpdy = vec3<f32>(world_ddy.x, terrain_face_dy.y, world_ddy.y) * tiling;
     let k = max(tm.projection_sharpness, 1.0);
     var w = pow(abs(n), vec3(k));
+    var side = sign(n);
+    if CLIFF_TRUE && terrain_face.w > 0.0 {
+        // An axis stretches the scan by 1 / |face along it|: out from 1.7 times, gone by 2.9. A unit vector's largest
+        // part is at least 0.577, so one axis always stays; the face's own share gives it weight.
+        let f = abs(terrain_face.xyz);
+        w = (w + 0.25 * pow(f, vec3(k))) * smoothstep(vec3(0.35), vec3(0.6), f);
+        side = sign(terrain_face.xyz);
+    }
     // Drop the weakest axis for biplanar; keep all three for the debug path.
     if tm.projection_mode == 0u {
         if w.x <= w.y && w.x <= w.z {
@@ -1454,7 +1478,7 @@ fn terrain_projected_pbr(
         var uv_x = p.zy;
         if pom_steps >= 4.0 && w.x > pom_min_weight && pom_depth > 0.0 {
             uv_x += terrain_projected_offset(
-                tm, terrain_index, layer, uv_x, dpdx.zy, dpdy.zy, vec3<f32>(v.z, v.y, v.x * sign(n.x)), pom_depth, pom_steps);
+                tm, terrain_index, layer, uv_x, dpdx.zy, dpdy.zy, vec3<f32>(v.z, v.y, v.x * side.x), pom_depth, pom_steps);
         }
         let s = terrain_sample_projected_maps(
             tm, terrain_index, layer, uv_x, dpdx.zy, dpdy.zy);
@@ -1463,14 +1487,14 @@ fn terrain_projected_pbr(
         out.roughness += s.roughness * w.x;
         out.occlusion += s.occlusion * w.x;
         let t = vec3(0.0, 1.0, 0.0);
-        let b = vec3(0.0, 0.0, 1.0) * sign(n.x);
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(sign(n.x), 0.0, 0.0) * s.normal_ts.z) * w.x;
+        let b = vec3(0.0, 0.0, 1.0) * side.x;
+        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(side.x, 0.0, 0.0) * s.normal_ts.z) * w.x;
     }
     if w.y > 0.001 {
         var uv_y = p.xz;
         if pom_steps >= 4.0 && w.y > pom_min_weight && pom_depth > 0.0 {
             uv_y += terrain_projected_offset(
-                tm, terrain_index, layer, uv_y, dpdx.xz, dpdy.xz, vec3<f32>(v.x, v.z, v.y * sign(n.y)), pom_depth, pom_steps);
+                tm, terrain_index, layer, uv_y, dpdx.xz, dpdy.xz, vec3<f32>(v.x, v.z, v.y * side.y), pom_depth, pom_steps);
         }
         let s = terrain_sample_projected_maps(
             tm, terrain_index, layer, uv_y, dpdx.xz, dpdy.xz);
@@ -1479,14 +1503,14 @@ fn terrain_projected_pbr(
         out.roughness += s.roughness * w.y;
         out.occlusion += s.occlusion * w.y;
         let t = vec3(1.0, 0.0, 0.0);
-        let b = vec3(0.0, 0.0, 1.0) * sign(n.y);
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, sign(n.y), 0.0) * s.normal_ts.z) * w.y;
+        let b = vec3(0.0, 0.0, 1.0) * side.y;
+        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, side.y, 0.0) * s.normal_ts.z) * w.y;
     }
     if w.z > 0.001 {
         var uv_z = p.xy;
         if pom_steps >= 4.0 && w.z > pom_min_weight && pom_depth > 0.0 {
             uv_z += terrain_projected_offset(
-                tm, terrain_index, layer, uv_z, dpdx.xy, dpdy.xy, vec3<f32>(v.x, v.y, v.z * sign(n.z)), pom_depth, pom_steps);
+                tm, terrain_index, layer, uv_z, dpdx.xy, dpdy.xy, vec3<f32>(v.x, v.y, v.z * side.z), pom_depth, pom_steps);
         }
         let s = terrain_sample_projected_maps(
             tm, terrain_index, layer, uv_z, dpdx.xy, dpdy.xy);
@@ -1495,8 +1519,8 @@ fn terrain_projected_pbr(
         out.roughness += s.roughness * w.z;
         out.occlusion += s.occlusion * w.z;
         let t = vec3(1.0, 0.0, 0.0);
-        let b = vec3(0.0, 1.0, 0.0) * sign(n.z);
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, 0.0, sign(n.z)) * s.normal_ts.z) * w.z;
+        let b = vec3(0.0, 1.0, 0.0) * side.z;
+        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, 0.0, side.z) * s.normal_ts.z) * w.z;
     }
     n_world = normalize(n_world);
     // Store as a tangent-space perturbation against +Y so the caller can
@@ -1536,7 +1560,8 @@ fn terrain_fetch_splats(
         let id = terrain_splat_map(tm, terrain_index, g);
         if id >= 0 {
             splat_s[g] = textureSampleGrad(
-                textures[id], default_sampler, splat_uv, splat_ddx, splat_ddy);
+                textures[id], default_sampler,
+                terrain_tile_uv(id, splat_uv, splat_ddx, splat_ddy), splat_ddx, splat_ddy);
         }
     }
     return splat_s;
@@ -1555,22 +1580,15 @@ fn terrain_generate_texel(
     let splat_ddy = world_ddy * tm.inv_world_size;
     let local_xz = world_xz - tm.terrain_origin;
     var splat_s = terrain_fetch_splats(tm, terrain_index, splat_uv, splat_ddx, splat_ddy);
-    var weight = terrain_unpack_splats_painted(splat_s, tm, local_xz);
-    let selected = terrain_strongest_four(&weight);
-    var kept = 0.0;
-    for (var s = 0u; s < 4u; s = s + 1u) {
-        kept += weight[selected[s]];
-    }
+    let pick = terrain_pick_painted(splat_s, tm, local_xz);
+    var selected = array<u32, 4>(pick.layer.x, pick.layer.y, pick.layer.z, pick.layer.w);
+    var kept = pick.weight.x + pick.weight.y + pick.weight.z + pick.weight.w;
     kept = max(kept, 0.0001);
     // Renormalise the four survivors and nothing else. The old form built a
     // second `array<f32, 32>`, wrote all 32 slots, and then only ever read the
     // four selected indices back out.
     var sel_w = array<f32, 4>(
-        weight[selected[0]] / kept,
-        weight[selected[1]] / kept,
-        weight[selected[2]] / kept,
-        weight[selected[3]] / kept,
-    );
+        pick.weight.x / kept, pick.weight.y / kept, pick.weight.z / kept, pick.weight.w / kept);
     let geo_normal = vec3<f32>(0.0, 1.0, 0.0);
     let tangent = vec3<f32>(1.0, 0.0, 0.0);
     let bitangent = vec3<f32>(0.0, 0.0, 1.0);
@@ -1676,6 +1694,7 @@ fn terrain_generate_texel(
 // skips the reads; up to 1 scales the first band; 1 to 2 brings in the second.
 
 /// Each band's UV scale against the layer's own tiling: a scan that repeats every 4 m repeats every 15 m, then 55 m.
+//!if TERRAIN_FAR_DETAIL
 const FAR_DETAIL_SCALE: vec2<f32> = vec2<f32>(0.27, 0.073);
 /// Metres from the eye where each band starts and where it is whole.
 const FAR_DETAIL_START: vec2<f32> = vec2<f32>(40.0, 350.0);
@@ -1725,6 +1744,7 @@ fn terrain_far_detail_band(
     out.grad = ts_to_surfgrad(s.normal_ts, tangent, bitangent) * weight;
     return out;
 }
+//!endif
 
 fn evaluate_terrain_material(
     terrain_index: u32,
@@ -1744,28 +1764,20 @@ fn evaluate_terrain_material(
     // world position and runs inside it.
     let local_xz = terrain_xz;
     var splat_s = terrain_fetch_splats(tm, terrain_index, splat_uv, splat_ddx, splat_ddy);
-    var weight = terrain_unpack_splats_painted(splat_s, tm, local_xz);
-    let selected = terrain_strongest_four(&weight);
-    var kept = 0.0;
-    for (var s = 0u; s < 4u; s = s + 1u) {
-        kept += weight[selected[s]];
-    }
+    let pick = terrain_pick_painted(splat_s, tm, local_xz);
+    var selected = array<u32, 4>(pick.layer.x, pick.layer.y, pick.layer.z, pick.layer.w);
+    var kept = pick.weight.x + pick.weight.y + pick.weight.z + pick.weight.w;
     let discarded = 1.0 - kept;
     let selected_rgb = vec3<f32>(
         f32(selected[0]), f32(selected[1]), f32(selected[2])) / 31.0;
-    let weight_rgb = vec3<f32>(
-        weight[selected[0]], weight[selected[1]], weight[selected[2]]);
+    let weight_rgb = pick.weight.xyz;
     kept = max(kept, 0.0001);
     // Renormalise the four survivors and nothing else — see the same change in
     // `terrain_generate_texel`. Everything below reads `weight` only at the
     // selected indices, so the 32-slot `gated` array and its 32-iteration
     // rewrite were pure scratch traffic on every terrain pixel.
     var sel_w = array<f32, 4>(
-        weight[selected[0]] / kept,
-        weight[selected[1]] / kept,
-        weight[selected[2]] / kept,
-        weight[selected[3]] / kept,
-    );
+        pick.weight.x / kept, pick.weight.y / kept, pick.weight.z / kept, pick.weight.w / kept);
 
     let view_distance = distance(world_pos, view.camera_pos);
     let fade = terrain_detail_fade(tm, view_distance);
@@ -1782,7 +1794,11 @@ fn evaluate_terrain_material(
     let bitangent = cross(geo_normal, tangent);
 
     let steepness = 1.0 - abs(geo_normal.y);
-    let cliff_blend = smoothstep(tm.cliff_band.x, tm.cliff_band.y, steepness);
+    var cliff_blend = smoothstep(tm.cliff_band.x, tm.cliff_band.y, steepness);
+    if CLIFF_TRUE && terrain_face.w > 0.0 {
+        // A crest's smoothed normal looks up while both its faces drop away: from 53 to 70 degrees the face decides.
+        cliff_blend = max(cliff_blend, smoothstep(0.4, 0.66, 1.0 - abs(terrain_face.y)));
+    }
     // Projected cliffs cannot POM — the march is UV-space and the projection
     // is world-space. Godot makes the same exclusion.
     let allow_pom = cliff_blend < 0.05;
@@ -1885,11 +1901,13 @@ fn evaluate_terrain_material(
     var surfgrad = vec3<f32>(0.0);
     var roughness = 0.0;
     var occlusion = 0.0;
+    terrain_relief_seen = 0.0;
     for (var s = 0u; s < 4u; s = s + 1u) {
         let b = blend[s] / blend_sum;
         if b <= 0.0 {
             continue;
         }
+        terrain_relief_seen += samples[s].height * b;
         albedo += sqrt(samples[s].albedo) * b;
         surfgrad += ts_to_surfgrad(samples[s].normal_ts, tangent, bitangent) * b;
         roughness += samples[s].roughness * b;
@@ -1907,6 +1925,7 @@ fn evaluate_terrain_material(
     albedo = albedo * terrain_macro_octaves(local_xz, tm.macro_octave_strength.xyz);
     // Far detail, in the same space and after the far colour, so it is the far colour that keeps its grain. The rail
     // is tested first and is uniform, as hex and POM are: off skips the reads.
+//!if TERRAIN_FAR_DETAIL
     var far_grad = vec3<f32>(0.0);
     if tm.strata.w > 0.0 {
         let far_level = far_detail_level(geo_normal);
@@ -1930,6 +1949,7 @@ fn evaluate_terrain_material(
             far_grad += far_band.grad;
         }
     }
+//!endif
     albedo = albedo * albedo;
 
     // The wall's two strongest beds by the splat's own weights (`terrain_wall_pbr`).
@@ -2005,7 +2025,9 @@ fn evaluate_terrain_material(
     out.occlusion = occlusion;
     out.normal = resolve_surfgrad(geo_normal, surfgrad);
     // A wall wears its own projected rock, which the far colour never replaced.
+//!if TERRAIN_FAR_DETAIL
     out.far_grad = far_grad * (1.0 - cliff_blend);
+//!endif
     return out;
 }
 

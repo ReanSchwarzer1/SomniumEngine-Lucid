@@ -67,6 +67,8 @@ pub struct RaytracePass {
     /// traced sun (restir_di, mask 0x1) leaves them to the shadow cascades, which alpha-test them cheaply; GI and
     /// lamp rays ask for 0x5 and test or block on them as before (Sunscar, 6 Nov 2026).
     cutout: crate::fast_hash::FastSet<u32>,
+    /// The terrain's own meshes, on mask 0x8 as well: a ray for the ground alone (restir_gi.wgsl `gi_under_ground`).
+    ground: crate::fast_hash::FastSet<u32>,
 }
 
 /// FNV-1a over the words that decide a TLAS, including shadow participation.
@@ -110,6 +112,7 @@ impl RaytracePass {
                 wanted: 0,
                 built: None,
                 cutout: Default::default(),
+                ground: Default::default(),
             };
         }
 
@@ -151,6 +154,7 @@ impl RaytracePass {
             wanted: 0,
             built: None,
                 cutout: Default::default(),
+                ground: Default::default(),
         }
     }
 
@@ -270,8 +274,16 @@ impl RaytracePass {
         }
     }
 
+    /// The mesh at `vertex_offset` is the terrain's (see `ground`).
+    pub fn mark_ground(&mut self, vertex_offset: u32) {
+        if self.supported && self.ground.insert(vertex_offset) {
+            self.built = None;
+        }
+    }
+
     pub fn unregister_mesh(&mut self, vertex_offset: u32) {
         self.cutout.remove(&vertex_offset);
+        self.ground.remove(&vertex_offset);
         if self.blas.remove(&vertex_offset).is_some() {
             // The TLAS may still name this BLAS; force the next build to
             // re-encode even if the new scene's instance words happen to match.
@@ -410,7 +422,10 @@ impl RaytracePass {
                 *instance_index,
                 // Keep non-casters visible to GI and reflection intersections.
                 // Shadow-only queries use mask 0x1 (opaque casters) or 0x5 (and cut-out cards); general queries 0xff.
-                0x2 | if !*casts_shadow { 0 } else if self.cutout.contains(vertex_offset) { 0x4 } else { 0x1 },
+                // 0x8: the terrain alone.
+                (if self.ground.contains(vertex_offset) { 0x8 } else { 0 })
+                    | 0x2
+                    | if !*casts_shadow { 0 } else if self.cutout.contains(vertex_offset) { 0x4 } else { 0x1 },
             ));
             count += 1;
         }

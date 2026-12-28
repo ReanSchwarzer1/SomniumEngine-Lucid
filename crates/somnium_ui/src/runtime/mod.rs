@@ -52,6 +52,8 @@ pub struct UiCanvas {
     world_pixels_per_unit: f32,
     /// A game's own pictures the GPU has not had yet: slot, width, height, sRGB RGBA8 rows.
     images: Vec<(u32, u32, u32, Vec<u8>)>,
+    /// Pictures the GPU draws itself, given by [`Self::add_view`] and not bound yet.
+    views: Vec<(u32, wgpu::TextureView)>,
 }
 
 impl UiCanvas {
@@ -71,6 +73,7 @@ impl UiCanvas {
             world_pixels_per_unit: 100.0,
             last_frame_at: None,
             images: Vec::new(),
+            views: Vec::new(),
         }
     }
 
@@ -88,6 +91,16 @@ impl UiCanvas {
         }
         let slot = self.ui.draw_ctx.register_texture()?;
         self.images.push((slot, width, height, rgba));
+        Some(slot)
+    }
+
+    /// Bind a texture that lives on the GPU and may be drawn anew every frame (a turning model from the preview studio:
+    /// `SomniumRenderer::studio_view_srgb`), and get the slot to draw it with, as [`Self::add_image`] does. Call it once
+    /// per texture. On an sRGB window the view must be an sRGB one: a sample is multiplied in as it comes.
+    /// `None` when no slot is left.
+    pub fn add_view(&mut self, view: wgpu::TextureView) -> Option<u32> {
+        let slot = self.ui.draw_ctx.register_texture()?;
+        self.views.push((slot, view));
         Some(slot)
     }
 
@@ -338,6 +351,9 @@ impl UiCanvas {
                 size,
             );
             pass.set_texture(slot, texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        }
+        for (slot, view) in self.views.drain(..) {
+            pass.set_texture(slot, view);
         }
         pass.prepare(
             device,

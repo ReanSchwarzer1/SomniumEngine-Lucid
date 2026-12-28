@@ -136,6 +136,14 @@ pub struct SceneTarget<'a> {
 /// The slot the editor overlays read from, after every view has been recorded.
 const OVERLAY_VIEW_SLOT: u64 = VIEW_SLOTS - 1;
 
+/// Whether the scene draws with FSR's sub-pixel offset. `SOMNIUM_SCENE_JITTER=0` puts back the frame before
+/// 24 Dec 2026 (never jittered, FSR told that it was), to compare the two in one program.
+fn scene_jitter() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_SCENE_JITTER").as_deref() != Ok("0"));
+    *ON
+}
+
 /// What a frame's per-view overrides are overriding.
 ///
 /// MORROWIND-J step 3. A view may turn TAA off or select a debug
@@ -205,6 +213,20 @@ fn surfaces_ab_off(frame: u64) -> bool {
         _ => false,
     }
 }
+
+/// Whether an effect is off now for its before-and-after, `mode` the text of its `_AB` variable, as `SOMNIUM_SURFACES_AB`.
+fn compared_off(mode: Option<&str>, frame: u64) -> bool {
+    match mode {
+        Some("1") => (frame + 60) / 120 % 2 == 1,
+        Some("captures") => crate::capture::captures_written() % 2 == 0,
+        _ => false,
+    }
+}
+
+/// `SOMNIUM_SHORE_AB`: the water's banks and nets. `SOMNIUM_MESH_BLEND_AB`: the seams between models.
+static SHORE_AB: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("SOMNIUM_SHORE_AB").ok());
+static MESH_BLEND_AB: std::sync::LazyLock<Option<String>> =
+    std::sync::LazyLock::new(|| std::env::var("SOMNIUM_MESH_BLEND_AB").ok());
 
 pub struct SomniumRenderer {
     /// Global descriptor pool (bindless arrays, includes light buffer at binding 6).
@@ -402,6 +424,8 @@ pub struct SomniumRenderer {
     pub motion_blur_pass: crate::pass::motion_blur::MotionBlurPass,
     /// Gathers the light on skin after the shading pass. See its module.
     pub skin_scatter_pass: crate::pass::skin_scatter::SkinScatterPass,
+    /// Seams between two models (`SOMNIUM_MESH_BLEND`); `None` without the switch.
+    mesh_blend_pass: Option<crate::pass::mesh_blend::MeshBlendPass>,
     /// Phase 24AE: minimum projected screen radius for a shadow caster.
     ///
     /// Unreal ships 0.01 as `r.Shadow.RadiusThreshold`. Zero disables the test,
@@ -557,6 +581,11 @@ pub struct SomniumRenderer {
     particle_pass: ParticlePass,
     /// Particle instances to render this frame (uploaded in render()).
     pending_particles: Vec<GpuParticle>,
+    /// Sprites and sheets the game makes itself, given each frame in `GameApp::on_render` and drawn once with the
+    /// emitters' (Sunscar, lane vfx, 28 Dec 2026).
+    pub game_sprites: Vec<GpuParticle>,
+    /// The game's bent air, in the world; kept until it is changed.
+    pub haze: Vec<crate::pass::postprocess::Haze>,
 
     /// Phase 13: Water pass.
     pub water_pass: crate::pass::water::WaterPass,
@@ -700,12 +729,15 @@ pub struct SomniumRenderer {
     /// is one it takes the moon's slot: its direction, its light, its disc's size.
     pub planet: crate::PlanetParams,
     /// The sun seen through the Lid's wreck (Sunscar): `Some((form, latitude, north_offset))` draws it in place of the
-    /// whole disc (0 the cut sun, 1 five shards, 2 the true-size sun with bars: `sky_sun.wgsl`) with the debris ring;
+    /// whole disc (0 the cut sun, 1 five shards, 2 the true-size sun with bars, 3 the broken disc: `sky_sun.wgsl`; 4 the star, `pass/star.rs`) with the debris ring;
     /// `None`, the default, draws the disc as always. The clock's latitude and north offset (degrees) place the
     /// celestial pole.
     pub sun_wreck: Option<(u32, f32, f32)>,
     /// The five shards' span on the sky, degrees (`TimeOfDay.sun_wreck_span_deg`; 2 the 12 Nov design).
     pub sun_wreck_span_deg: f32,
+    /// The broken star's shape (form 4), and its pass, made the first time a clock asks for that form.
+    pub sun_star: crate::pass::star::StarShape,
+    star_pass: Option<crate::pass::star::StarPass>,
     /// Phase CONTROL-O: deferred decals, binned through the same froxel grid
     /// as the local lights.
     pub decal_grid: crate::pass::decal::DecalGrid,
@@ -725,6 +757,8 @@ pub struct SomniumRenderer {
     hiz_ready: bool,
     /// GPU grass (`pass/grass.rs`), built once from the project's habitat table (`ensure_grass`).
     pub grass: Option<crate::pass::grass::GrassPass>,
+    /// The snowline map, kept for the grass while SOMNIUM_DEEP_SNOW is on; none otherwise.
+    deep_snow: Option<crate::snow_map::SnowMap>,
     grass_tried: bool,
     /// The tree renderer (`pass/tree.rs`), made in the first frame when `SOMNIUM_TREE_HIER=1`.
     tree_pass: Option<crate::pass::tree::TreePass>,
@@ -1136,6 +1170,8 @@ impl SomniumRenderer {
 
     /// The local snowline map snow.wgsl reads where it covers (`snow_map::parse`), or none.
     pub fn set_snow_map(&mut self, ctx: &RenderContext, map: Option<&crate::snow_map::SnowMap>) {
+        // The blades stand in deep winter's snow (SOMNIUM_DEEP_SNOW).
+        self.deep_snow = map.filter(|_| crate::snow_map::deep_on()).cloned();
         match map {
             Some(m) => {
                 self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, m.width, m.height, &m.metres);
@@ -1145,6 +1181,14 @@ impl SomniumRenderer {
                 self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, 1, 1, &[0.0]);
                 self.snow_map_params = [0.0; 8];
             }
+        }
+    }
+
+    /// What the weather has laid on the land by itself (`snow_map::Fallen`), each frame it changes. It needs a snowline
+    /// map and SOMNIUM_DEEP_SNOW; without them it does nothing.
+    pub fn set_snow_fallen(&mut self, fallen: crate::snow_map::Fallen) {
+        if let Some(map) = &mut self.deep_snow {
+            map.fallen = fallen;
         }
     }
 
@@ -1344,6 +1388,8 @@ impl SomniumRenderer {
             ctx.config.width,
             ctx.config.height,
         );
+        let mesh_blend_pass =
+            crate::pass::mesh_blend::MeshBlendPass::new(&ctx.device, &shaders, &global_pool.layout, HDR_FORMAT);
 
         // Phase 11.5H: Editor infinite-grid overlay (renders to HDR target).
         let grid_pass = GridPass::new(
@@ -1482,7 +1528,12 @@ impl SomniumRenderer {
         );
 
         // Phase 11.5J: GPU billboard particle pass.
-        let particle_pass = ParticlePass::new(&ctx.device, &shaders, &global_pool.layout);
+        let particle_pass = ParticlePass::new(
+            &ctx.device,
+            &shaders,
+            &global_pool.layout,
+            raytrace_pass.tlas().filter(|_| crate::light_switches::get().smoke_roofed),
+        );
 
         // Phase 11.5I: Selection outline (stencil-based, renders to swapchain).
         let outline_pass = OutlinePass::new(
@@ -1641,6 +1692,22 @@ impl SomniumRenderer {
         let default_dir = glam::Vec3::new(1.0, 2.0, -1.0).normalize();
         let default_color = glam::Vec3::splat(5.0);
 
+        // SOMNIUM_WATER_CLOUD_SUN=1 (lane engine, 25 Dec 2026): the sun on the water, in it and on what it mirrors comes
+        // through the clouds, as it does on land. Without it the water gets a field of strength 0: full sun under a
+        // closed deck, a white band along the far shore (sky, the Jasmine Water).
+        let water_cloud = (
+            cloud_pass.shadow_view.clone(),
+            if std::env::var("SOMNIUM_WATER_CLOUD_SUN").as_deref() == Ok("1") {
+                cloud_pass.shadow_params.clone()
+            } else {
+                ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Water: no cloud shadow"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                    mapped_at_creation: false,
+                })
+            },
+        );
         let water_pass = crate::pass::water::WaterPass::new(
             &ctx.device,
             &shaders,
@@ -1650,6 +1717,7 @@ impl SomniumRenderer {
             &volumetric_pass.view,
             &volumetric_pass.sampler,
             shading_pass.volumetric_range_buffer(),
+            water_cloud.clone(),
         );
         let water_reflection_pass = crate::pass::water_reflection::WaterReflectionPass::new(
             &ctx.device,
@@ -1658,6 +1726,7 @@ impl SomniumRenderer {
             raytrace_pass.supported(),
             ctx.config.width,
             ctx.config.height,
+            water_cloud,
         );
         let water_textures_bind_group =
             Some(crate::pass::water::create_default_texture_bind_group(
@@ -1770,6 +1839,7 @@ impl SomniumRenderer {
                 ctx.config.height,
             ),
             skin_scatter_pass,
+            mesh_blend_pass,
             cas_pass: crate::pass::cas::CasPass::new(
                 &ctx.device,
                 &shaders,
@@ -1882,6 +1952,8 @@ impl SomniumRenderer {
             editor_glow_style: Default::default(),
             particle_pass,
             pending_particles: Vec::new(),
+            game_sprites: Vec::new(),
+            haze: Vec::new(),
             indirect: crate::indirect::IndirectDrawBuffer::new(&ctx.device),
             transparent_pass,
             scene_capture,
@@ -1899,11 +1971,14 @@ impl SomniumRenderer {
             planet: crate::PlanetParams::default(),
             sun_wreck: None,
             sun_wreck_span_deg: 2.0,
+            sun_star: crate::pass::star::StarShape::default(),
+            star_pass: None,
             decal_grid,
             decals: Vec::new(),
             hiz_pass,
             hiz_ready: false,
             grass: None,
+            deep_snow: None,
             grass_tried: false,
             tree_pass: None,
             cull_stats: std::env::var("SOMNIUM_CULL_STATS").is_ok_and(|v| v == "1"),
@@ -2095,6 +2170,12 @@ impl SomniumRenderer {
     #[must_use]
     pub fn studio_view(&self, id: crate::pass::preview_studio::StudioTargetId) -> Option<wgpu::TextureView> {
         self.preview_studio.view(id)
+    }
+
+    /// The same picture as a game's canvas binds it on an sRGB window (`UiCanvas::add_view`).
+    #[must_use]
+    pub fn studio_view_srgb(&self, id: crate::pass::preview_studio::StudioTargetId) -> Option<wgpu::TextureView> {
+        self.preview_studio.view_srgb(id)
     }
 
     /// A studio target's resolved texture, for a copy out.
@@ -2503,7 +2584,8 @@ impl SomniumRenderer {
                             crate::material::pool::MATERIAL_FLAG_FAR_GROUND
                         } else {
                             0
-                        },
+                        } | crate::material::pool::water_flag(&mat.name)
+                            | crate::material::pool::worn_flag(&mat.name),
                         // Linear, not colour: listed with the data maps above.
                         height_map: resolve_tex(mat.height_map),
                         height_depth: mat.height_depth,
@@ -2863,6 +2945,10 @@ impl SomniumRenderer {
                 let alloc = self
                     .geometry
                     .upload_prepared(&ctx.queue, &mesh.vertices, &mesh.indices, 0, prepared);
+                // A freed skinned copy's bottom level, still kept under this offset until the next render's cleanup
+                // (`rt_posed`), would make `register_mesh` keep it and that cleanup then drop it: the mesh had no
+                // traced shadow for the level (release101 REVIEW_MEMORY_2.md, A7). Drop it first.
+                if self.rt_posed.remove(&alloc.vertex_offset) { self.raytrace_pass.unregister_mesh(alloc.vertex_offset); }
                 // Phase 24J: a BLAS describes geometry in object space, so it
                 // is built once here and then referenced by however many
                 // instances place it in the world. Not for an ordered mesh (a tree hierarchy holds every level of
@@ -2953,6 +3039,9 @@ impl SomniumRenderer {
         jittered.z_axis.x += jitter.x;
         jittered.z_axis.y += jitter.y;
 
+        if !scene_jitter() {
+            jittered = proj;
+        }
         self.view_proj = jittered * view;
         // Built from small numbers only: `jittered * view` holds a translation of camera x 10^1..10^5, and taking
         // it back out in f32 cancels to the same 2^-6 steps this exists to avoid (Sunscar, 5 Nov 2026).
@@ -3031,12 +3120,17 @@ impl SomniumRenderer {
         queue.write_buffer(&self.global_pool.view_proj_buffer, 0, &view_data);
         // Snow lying on surfaces (snow.wgsl, shading group 1 binding 34): the direction toward the sun goes in its third
         // vector each frame.
-        let mut snow = [0.0f32; 24];
+        let mut snow = [0.0f32; 32];
         snow[..16].copy_from_slice(&self.snow);
-        snow[16..].copy_from_slice(&self.snow_map_params);
+        snow[16..24].copy_from_slice(&self.snow_map_params);
+        snow[24..].copy_from_slice(&self.deep_snow.as_ref().map_or([0.0; 8], |m| m.fallen.words()));
         snow[8..11].copy_from_slice(&self.snow_sun.unwrap_or(self.light_direction).normalize_or_zero().to_array());
         // Metres per pixel per metre of distance: the snow's finer patterns fade where a pixel cannot hold them.
         snow[11] = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1e-6) * self.render_height.max(1) as f32);
+        // Crystals in the air round the sun (sky_sun.wgsl).
+        snow[23] = self.deep_snow.as_ref().map_or(0.0, |m| m.fallen.ring);
+        // Metres from the eye to the winter country's map: nearer than that shading.wgsl does none of its work.
+        snow[22] = self.deep_snow.as_ref().map_or(f32::MAX, |m| m.away(self.camera_pos.x, self.camera_pos.z));
         // SOMNIUM_SNOW_AB=1 (measuring its cost): the layer is off for alternate 120-frame stretches, offset by 60, so a
         // run with SOMNIUM_PROFILE_EVERY=120 logs blocks without it (frame=120, 360, ...) and with it (240, 480, ...)
         // under the same clocks.
@@ -3465,6 +3559,7 @@ impl SomniumRenderer {
     /// uploads the data and draws instanced billboards in `render()`.
     pub fn set_particles(&mut self, particles: Vec<GpuParticle>) {
         self.pending_particles = particles;
+        self.pending_particles.append(&mut self.game_sprites);
     }
 
     /// Resize all internal renderer targets.
@@ -5150,9 +5245,11 @@ impl SomniumRenderer {
         // Overlays draw onto the reconstructed image. The scene used a jittered
         // view_proj; FSR/TAA already undid that. Feeding the jittered matrix
         // here makes gizmos and outlines swim by a pixel every frame.
-        // The same rule as the scene's upload above: one view keeps the plain
-        // write it has always used.
-        if self.views.len() > 1 {
+        // Through the encoder whenever the scene is jittered (24 Dec 2026): a
+        // plain write here lands at the top of the submit and wins over the
+        // scene's own, so every frame drew unjittered while FSR was told of an
+        // offset, and thin edges never got their anti-aliasing.
+        if self.views.len() > 1 || scene_jitter() {
             self.stage_view_buffer(
                 &ctx.queue,
                 &mut encoder,
@@ -5718,6 +5815,8 @@ impl SomniumRenderer {
         //
         // Through the encoder, not `write_buffer`: see `stage_view_buffer`.
         //
+        // (24 Dec 2026: one view now draws jittered, see the overlays' upload and
+        // `scene_jitter`; what follows is why it did not before.)
         // **Unjittered, and deliberately.** `self.view_proj` carries the TAA /
         // FSR sub-pixel offset, and before the staging fix below it never
         // reached a shader: the editor overlays upload the unjittered matrix
@@ -5884,7 +5983,7 @@ impl SomniumRenderer {
             ],
             sun_above: self.sun_above_air.extend(self.sun_wreck.map_or(0.0, |(_, latitude, _)| latitude)).to_array(),
             sun_form: [
-                self.sun_wreck.map_or(0.0, |(form, ..)| form.min(3) as f32),
+                self.sun_wreck.map_or(0.0, |(form, ..)| form.min(4) as f32),
                 f32::from(u8::from(self.sun_wreck.is_some())),
                 self.sun_wreck.map_or(0.0, |(_, _, north)| north.to_radians()),
                 self.sun_wreck_span_deg,
@@ -5979,6 +6078,7 @@ impl SomniumRenderer {
                             rt_index_count,
                         );
                         self.raytrace_pass.mark_geometry_dirty(vertex_offset);
+                        self.raytrace_pass.mark_ground(vertex_offset);
                     }
                 }
             }
@@ -6005,18 +6105,7 @@ impl SomniumRenderer {
                 // and its terrain are both in hand, rather than recovering it
                 // by search once per draw command later.
                 {
-                    let verts = terrain.desc.chunk_cells + 1;
-                    let lod_base = terrain.desc.lod_base_range.round().clamp(1.0, 255.0) as u32;
-                    let start = (terrain.lod_morph_start.clamp(0.0, 1.0) * 1023.0) as u32;
-                    let morph_on = u32::from(terrain.lod_morph);
-                    self.terrain_lod_by_vertex.insert(
-                        chunk.vertex_offset,
-                        (u32::from(chunk.lod) & 15)
-                            | ((verts & 511) << 4)
-                            | (morph_on << 13)
-                            | ((lod_base & 255) << 14)
-                            | ((start & 1023) << 22),
-                    );
+                    self.terrain_lod_by_vertex.insert(chunk.vertex_offset, terrain.morph_word(chunk));
                 }
                 let cmd = DrawCommand {
                     paint: 0,
@@ -6164,9 +6253,7 @@ impl SomniumRenderer {
         // SOMNIUM_GROUND_BLEND=1 turns the blend on. Unset, the list is empty and every mesh shades as it did without
         // it, whatever its material or the scene asks: 668 of Sunscar's rock models carry a blend height already, so
         // the blend stays out of a world until its pairs are won there.
-        static GROUND_ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("SOMNIUM_GROUND_BLEND").as_deref() == Ok("1"));
-        ground[0] = if ab_off || surfaces_off || !*GROUND_ON { 0.0 } else { count as f32 };
+        ground[0] = if ab_off || surfaces_off || !ground_blend_on() { 0.0 } else { count as f32 };
         ground[1] = self.ground_blend_default;
         // SOMNIUM_GROUND_BLEND_SCALE=0.5 (tuning stills): every blend height, the materials' own and the scene's, times
         // this, so a proof can show 0.3 m against 0.6 m without anyone's assets changing. 1 by default.
@@ -6205,6 +6292,16 @@ impl SomniumRenderer {
         static SIDES: std::sync::LazyLock<Vec<f32>> =
             std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_SIDES").unwrap_or_else(|| vec![GROUND_BLEND_SIDE]));
         ground[9] = SIDES[pair % SIDES.len()];
+        // SOMNIUM_GROUND_BLEND_STAINS=0.4 (25 Dec 2026): how much of the ground's hue the rain splashes on an upright
+        // face's foot (ground_blend.wgsl); 0, the default, none. A list goes by pair of captures.
+        static STAINS: std::sync::LazyLock<Vec<f32>> =
+            std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_STAINS").unwrap_or_else(|| vec![0.0]));
+        ground[10] = STAINS[pair % STAINS.len()];
+        // SOMNIUM_GROUND_BLEND_HEIGHTS=0.8: how many reaches the ground's own relief moves the band's line; 0, the
+        // default, none. A list goes by pair of captures.
+        static HEIGHTS: std::sync::LazyLock<Vec<f32>> =
+            std::sync::LazyLock::new(|| env_floats("SOMNIUM_GROUND_BLEND_HEIGHTS").unwrap_or_else(|| vec![0.0]));
+        ground[11] = HEIGHTS[pair % HEIGHTS.len()].max(0.0);
         self.shading_pass.set_ground_blend(&ctx.queue, &ground);
 
         self.profiler.cpu_end();
@@ -6317,7 +6414,7 @@ impl SomniumRenderer {
                 // kinds they replace draw again, as the A/B does.
                 let on = self.debug_toggles.is_on("gpu_grass") && !crate::pass::grass::ab_off(self.profiler.frame_index());
                 grass.prepare(&ctx.device, &ctx.queue, &self.terrains, self.camera_pos, self.view_proj_rel,
-                              pixel_angle, hiz, on);
+                              pixel_angle, hiz, on, self.deep_snow.as_ref().filter(|_| self.snow[0] > 0.5));
                 grass.instance()
             }
             None => None,
@@ -7052,6 +7149,10 @@ impl SomniumRenderer {
                 // Phase 24L. After the DI pass, and for the same reasons: the
                 // TLAS is built and the visibility pass has filled depth and
                 // the id buffer this reads its primary normals from.
+                self.restir_gi_pass.snow = self.deep_snow.as_ref().filter(|_| self.snow[0] > 0.5).map_or(0.0, |m| {
+                    let p = self.camera_pos;
+                    m.bright(p.x, p.y, p.z)
+                });
                 self.profiler.begin(&mut encoder, "ReSTIR GI");
                 self.restir_gi_pass.record(
                     &ctx.device,
@@ -7310,6 +7411,7 @@ impl SomniumRenderer {
             self.volumetric_pass.fog.top_height,
             self.volumetric_pass.fog.top_softness,
             self.aerosol_held,
+            self.volumetric_pass.fog_drift[3].clamp(0.0, 1.0),
         );
 
         // ── 6.9 Volumetric clouds (Phase CONTROL-M) ──────────────────────────
@@ -7333,6 +7435,12 @@ impl SomniumRenderer {
         self.cloud_pass.sun_moving = self.sun_moving;
         self.cloud_pass.above_air = self.sky_above_air;
         self.cloud_pass.planet = self.planet_march_params();
+        // The air and the fog past the froxel volume, as the ground takes them (`set_volumetric_range`, `set_fog_top`).
+        let fog = &self.volumetric_pass.fog;
+        self.cloud_pass.haze = [
+            [fog.density, fog.height_falloff, fog.base_height, self.aerosol_held],
+            [fog.top_height, fog.top_softness, 0.0, 0.0],
+        ];
         self.cloud_pass.record(
             &mut encoder,
             &ctx.queue,
@@ -7720,6 +7828,31 @@ impl SomniumRenderer {
             self.profiler.end(&mut encoder);
         }
 
+        // ── 7.15 Seams between two models, mixed away (mesh_blend.wgsl) ──────
+        if let Some(pass) = self.mesh_blend_pass.as_mut()
+            && !compared_off(MESH_BLEND_AB.as_deref(), self.profiler.frame_index())
+        {
+            self.profiler.begin(&mut encoder, "Mesh blend");
+            encoder.copy_texture_to_texture(
+                self.postprocess_pass.hdr_texture.as_image_copy(),
+                self.postprocess_pass.scene_copy_texture.as_image_copy(),
+                self.postprocess_pass.hdr_texture.size(),
+            );
+            pass.record(
+                &ctx.device,
+                &ctx.queue,
+                &mut encoder,
+                &self.global_pool.lean_bind_group,
+                &self.postprocess_pass.hdr_view,
+                &self.postprocess_pass.scene_copy_view,
+                &self.vis_pass.depth_view,
+                &self.vis_pass.view,
+                self.proj_matrix.y_axis.y,
+                self.render_height,
+            );
+            self.profiler.end(&mut encoder);
+        }
+
         // ── 7.2 Skin: gather the light the shading pass left on it ───────────
         // Straight after shading, while the HDR target holds nothing else and
         // the visibility buffer still says whose pixel each one is.
@@ -7809,6 +7942,32 @@ impl SomniumRenderer {
         // clouds are. Before TAA too: the clouds land in the buffer TAA already
         // resolves, so they inherit 24F's jittered-matrix reprojection instead
         // of growing a second, naive history.
+        // The broken star (form 4) on the sky shading drew, under the clouds.
+        if matches!(self.sun_wreck, Some((4, ..))) {
+            self.profiler.begin(&mut encoder, "Broken star");
+            let pass = self
+                .star_pass
+                .get_or_insert_with(|| crate::pass::star::StarPass::new(&ctx.device, &self.shaders, HDR_FORMAT));
+            pass.record(
+                &ctx.device,
+                &ctx.queue,
+                &mut encoder,
+                &self.postprocess_pass.hdr_view,
+                self.sun_star,
+                &crate::pass::star::StarFrame {
+                    view_proj: self.view_proj_rel,
+                    camera_pos: self.camera_pos,
+                    time: self.time,
+                    sun_dir: self.light_direction,
+                    light: self.light_color,
+                    exposure: (self.exposure, self.auto_exposure, self.auto_exposure_pass.exposure_buffer()),
+                    depth: &self.vis_pass.depth_view,
+                    env: (&self.ibl_pass.cube_view, &self.ibl_pass.sampler),
+                    fog: (&self.volumetric_pass.view, &self.volumetric_pass.sampler, self.shading_pass.volumetric_range_buffer()),
+                },
+            );
+            self.profiler.end(&mut encoder);
+        }
         self.profiler.begin(&mut encoder, "Cloud composite");
         self.cloud_pass
             .composite(&mut encoder, &self.postprocess_pass.hdr_view);
@@ -7829,6 +7988,32 @@ impl SomniumRenderer {
         // ── 7.5 Water Pass → HDR texture ─────────────────────────────────────
         self.water_pass.clear_surface(&mut encoder);
         if !self.water_queue.is_empty() {
+            // The banks, wet, and the sun's nets on the bed: into the scene before it is copied, so the water refracts them.
+            if crate::light_switches::get().shore() && !compared_off(SHORE_AB.as_deref(), self.profiler.frame_index()) {
+                self.profiler.begin(&mut encoder, "Water shore");
+                self.water_pass.record_shore(
+                    &ctx.device,
+                    &ctx.queue,
+                    &mut encoder,
+                    &self.postprocess_pass.hdr_view,
+                    &self.global_pool.view_proj_buffer,
+                    &self.vis_pass.depth_view,
+                    &self.global_pool.light_buffer,
+                    &self.shadow_resources.atlas_depth_view,
+                    &self.shadow_resources.comparison_sampler,
+                    &self.ibl_pass.cube_view,
+                    &self.ibl_pass.sampler,
+                    &self.postprocess_pass.scene_copy_view,
+                    self.restir_pass
+                        .visibility_view()
+                        .expect("ReSTIR always allocates its visibility target"),
+                    &self.geometry.vertex_buffer,
+                    &self.geometry.index_buffer,
+                    &self.water_bodies,
+                    &self.water_queue,
+                );
+                self.profiler.end(&mut encoder);
+            }
             // Phase 22: water refracts what is behind it, so it needs the scene
             // colour as a texture. A pass cannot sample its own render target,
             // hence the copy — taken here so it holds opaque geometry, terrain
@@ -7920,6 +8105,12 @@ impl SomniumRenderer {
                 self.water_textures_bind_group.as_ref(),
                 &self.water_bodies,
                 &self.water_queue,
+            );
+            self.cloud_pass.composite_over_water(
+                &ctx.device,
+                &mut encoder,
+                &self.postprocess_pass.hdr_view,
+                self.water_pass.surface_view(),
             );
             self.profiler.end(&mut encoder);
         }
@@ -8091,6 +8282,8 @@ impl SomniumRenderer {
             &self.ibl_pass.sampler,
             &self.cloud_pass.shadow_view,
             &self.cloud_pass.shadow_params,
+            &self.vis_pass.depth_view,
+            self.auto_exposure_pass.exposure_buffer(),
         );
         self.particle_pass.record(
             &ctx.device,
@@ -8305,6 +8498,13 @@ impl SomniumRenderer {
         // very values being inspected.
         let debugging =
             self.taa_pass.debugging() || (self.shading_debug > 34.5 && self.shading_debug < 35.5);
+        self.postprocess_pass.haze = Default::default();
+        if !debugging {
+            for (h, to) in self.haze.iter().zip(self.postprocess_pass.haze.chunks_exact_mut(2)) {
+                to[0] = (h.at - self.camera_pos).extend(h.radius).to_array();
+                to[1] = [h.strength, h.ring, 0.0, 0.0];
+            }
+        }
         self.postprocess_pass.set_params(
             &ctx.queue,
             if debugging { 1.0 } else { self.exposure },
@@ -8812,7 +9012,12 @@ impl SomniumRenderer {
             crate::shadow::NUM_CASCADES];
         let frame_layout =
             frame_instance_layout(self.draw_queue.len(), self.shadow_only_queue.len());
-        self.shadow_pose_frame = self.shadow_pose_frame.wrapping_add(1);
+        // `SOMNIUM_SHADOW_POSE_SLACK=0.02`: a figure that only breathes does not have the sun's map drawn anew; one that
+        // moved by more than these metres since it was drawn does. Unset or 0: every frame (Sunscar, 27 Dec 2026).
+        static POSE_SLACK: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+            std::env::var("SOMNIUM_SHADOW_POSE_SLACK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
+        });
+        self.shadow_pose_frame = self.shadow_pose_frame.wrapping_add(u64::from(self.animated_geometry.moved_for_shadows(*POSE_SLACK)));
         let posed: std::collections::HashSet<u32> = self.animated_geometry.posed_offsets().collect();
         // How far a shadow runs per metre of caster height, from the sun's elevation (a low sun throws long ones).
         let flat = glam::Vec2::new(self.light_direction.x, self.light_direction.z).length();
@@ -9476,10 +9681,17 @@ fn flat_caster_m() -> f32 {
     if bias > 0.0 { bias.min(FLAT_CASTER_M) } else { FLAT_CASTER_M }
 }
 
+/// `SOMNIUM_GROUND_BLEND=1`: meshes blend into the ground (ground_blend.wgsl). Off unless set.
+pub(crate) fn ground_blend_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_GROUND_BLEND").as_deref() == Ok("1"));
+    *ON
+}
+
 /// `SOMNIUM_CASCADE_PENUMBRA=1` (17 Dec 2026): under the traced sun, the shadows the cascades still draw (cut-out
 /// cards, casters under a metre, posed bodies) take the sun's penumbra, as the traced ones beside them do. Off unless
 /// set, until it wins its blind pair.
-fn cascade_penumbra() -> bool {
+pub(crate) fn cascade_penumbra() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("SOMNIUM_CASCADE_PENUMBRA").as_deref() == Ok("1"));
     *ON
@@ -9488,7 +9700,7 @@ fn cascade_penumbra() -> bool {
 /// `SOMNIUM_FAR_GROUND_DETAIL=1` (17 Dec 2026): the stand-ins and backdrop past the tiles wear the tiles' far detail
 /// (shading.wgsl `apply_far_ground_detail`), so its grain does not stop at the tiles' edge. It needs the terrain's
 /// own rail at 2 (`SOMNIUM_TERRAIN_FAR_DETAIL=2`). Off unless set, until it wins its blind pair.
-fn far_ground_detail() -> bool {
+pub(crate) fn far_ground_detail() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("SOMNIUM_FAR_GROUND_DETAIL").as_deref() == Ok("1"));
     *ON
@@ -9497,7 +9709,7 @@ fn far_ground_detail() -> bool {
 /// `SOMNIUM_CASCADE_BIAS_M=<metres>` (17 Dec 2026): the cascades' depth epsilon under the traced sun, in metres (0.05
 /// is the value to try). Unset or 0 keeps the constant, 0.0002 of a box two kilometres deep and more: 0.4 m at the
 /// least, within which nothing in a cascade shadows its receiver.
-fn cascade_bias_m() -> f32 {
+pub(crate) fn cascade_bias_m() -> f32 {
     static BIAS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| parse_cascade_bias(std::env::var("SOMNIUM_CASCADE_BIAS_M").ok().as_deref()));
     *BIAS
 }

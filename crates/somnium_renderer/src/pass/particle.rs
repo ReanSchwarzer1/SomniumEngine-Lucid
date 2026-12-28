@@ -12,10 +12,51 @@ pub struct GpuParticle {
     pub rotation: f32,
     pub texture_index: i32,
     /// Bit 0 additive; bit 1 world-up billboard; bit 2 mirrored sprite UV; bit 3 lit by the sun and sky
-    /// (`colour` is then an albedo); bit 4 an untextured sprite drawn as a flame's tongue.
+    /// (`colour` is then an albedo); bit 4 an untextured sprite drawn as a flame's tongue; bit 10 one length of a
+    /// smoke drawn as one body (particle.wgsl `PLUME` gives what each field then holds). A fire's (somnium_core
+    /// `FlameCard`, `CoalBed`): bit 5 a flame's card from its simulated book, bit 9 a small one; bit 6 a bed of coals
+    /// lying flat; bit 7 a spark drawn as its streak.
+    /// Bit 11 a sheet of the game's own with four free corners ([`GpuParticle::sheet`]), its pattern in bits 12 to 14.
     pub flags: u32,
     /// Tip displacement in sprite-width units; its base stays pinned.
     pub flutter: f32,
+}
+/// What a sheet shows (particle.wgsl `sheet`). `u` runs from its first two corners to its last two, `v` across.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    /// Light or smoke along a way: soft across. `a` the share of its strength left at its old end, `b` how narrow (2 to 8).
+    Ribbon = 0,
+    /// The blur a blade leaves, hilt to tip across: `a` as the ribbon's, `b` its gloss. With the lit bit it shows the sky
+    /// and the sun, as steel does.
+    Sweep = 1,
+    /// A ring, or with `a` 0 a soft disc: `a` its place out from the middle, `b` its width, both 0 to 1.
+    Ring = 2,
+    /// A ward: a bright broken rim, a clear middle; `a` its clock, `b` seconds since it was last struck (at the middle).
+    Ward = 3,
+    /// A billow of fire: `a` its hottest, kelvin, `b` its seed and age; colour: luminance, unused, how torn, density.
+    Fire = 4,
+    /// A solid chip (splinter, straw, stone, ice): `a` how ragged, `b` its gloss. Give it the lit bit.
+    Chip = 5,
+}
+impl GpuParticle {
+    /// A sheet between four corners in the world: `corners` old end side 0 and 1, then new end side 0 and 1. `flags`: 1
+    /// adds its light, 8 is lit by the sun and sky; without 8 its colour is its own light, cd/m2, seen as a fire is.
+    #[must_use]
+    pub fn sheet(kind: Sheet, corners: [glam::Vec3; 4], color: [f32; 4], a: f32, b: f32, flags: u32) -> Self {
+        let [p, q, r, s] = corners;
+        Self {
+            position: p.to_array(),
+            size: a,
+            color,
+            tip_tint: q.to_array(),
+            aspect: b,
+            uv_rect: [r.x, r.y, r.z, s.x],
+            rotation: s.y,
+            texture_index: -1,
+            flags: (flags & 9) | 1 << 11 | (kind as u32) << 12,
+            flutter: s.z,
+        }
+    }
 }
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -29,6 +70,20 @@ struct ParticleView {
     _pad2: f32,
 }
 const MAX_PARTICLES: usize = 10_000;
+/// The sound sprites, and of more than `most` the ones nearest to `eye`: cut in the order they came, a hearth before the
+/// player lost its flame to a chimney a street away (town-rooms, 27 Dec 2026).
+fn nearest(particles: &[GpuParticle], eye: glam::Vec3, most: usize) -> Vec<GpuParticle> {
+    let sound = |p: &&GpuParticle| {
+        p.position.iter().all(|x| x.is_finite()) && p.size.is_finite() && p.color.iter().all(|x| x.is_finite())
+    };
+    let mut kept: Vec<_> = particles.iter().filter(sound).copied().collect();
+    if kept.len() > most {
+        let far = |p: &GpuParticle| glam::Vec3::from(p.position).distance_squared(eye);
+        kept.select_nth_unstable_by(most, |a, b| far(a).total_cmp(&far(b)));
+        kept.truncate(most);
+    }
+    kept
+}
 struct ViewBuffers {
     view: wgpu::Buffer,
     instances: wgpu::Buffer,
@@ -45,23 +100,29 @@ pub struct ParticlePass {
     sky_layout: wgpu::BindGroupLayout,
     sky_group: wgpu::BindGroup,
     sky_on: wgpu::Buffer,
+    tlas: Option<wgpu::Tlas>,
 }
 impl ParticlePass {
     pub fn new(
         device: &wgpu::Device,
         shaders: &crate::shaders::Shaders,
         global: &wgpu::BindGroupLayout,
+        // The scene's rays, for smoke under a roof (`SOMNIUM_SMOKE_ROOFED`); None: as before.
+        tlas: Option<&wgpu::Tlas>,
     ) -> Self {
+        let defines = if tlas.is_some() { crate::shaders::define::LOCAL_SHADOWS } else { somnium_shader::Defines::NONE };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Textured particles"),
-            source: wgpu::ShaderSource::Wgsl(shaders.source_or_panic("particle.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                shaders.source("particle.wgsl", defines).unwrap_or_else(|e| panic!("shader composition failed: {e}")).into(),
+            ),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Particle view and instances"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -71,7 +132,7 @@ impl ParticlePass {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -87,7 +148,7 @@ impl ParticlePass {
                 },
             ],
         });
-        let sky_layout = sky_layout(device);
+        let sky_layout = sky_layout(device, tlas.is_some());
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Particle pipeline layout"),
             bind_group_layouts: &[Some(&layout), Some(global), Some(&sky_layout)],
@@ -150,11 +211,12 @@ impl ParticlePass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let (sky_group, sky_on) = stand_in_sky(device, &sky_layout);
+        let (sky_group, sky_on) = stand_in_sky(device, &sky_layout, tlas);
         Self {
             sky_layout,
             sky_group,
             sky_on,
+            tlas: tlas.cloned(),
             pipeline,
             layout,
             sampler,
@@ -222,11 +284,12 @@ impl ParticlePass {
         env_sampler: &wgpu::Sampler,
         cloud_shadow: &wgpu::TextureView,
         cloud_shadow_params: &wgpu::Buffer,
+        // The scene's depth, for smoke that fades where it meets a wall.
+        depth: &wgpu::TextureView,
+        // The auto exposure's result, by which a fire's own light is seen.
+        exposure: &wgpu::Buffer,
     ) {
-        self.sky_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Particle sky light"),
-            layout: &self.sky_layout,
-            entries: &[
+        let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(shadow_atlas) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(env_cube) },
@@ -234,7 +297,14 @@ impl ParticlePass {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(cloud_shadow) },
                 wgpu::BindGroupEntry { binding: 5, resource: cloud_shadow_params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: self.sky_on.as_entire_binding() },
-            ],
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 9, resource: exposure.as_entire_binding() },
+        ];
+        entries.extend(self.tlas.as_ref().map(rays));
+        self.sky_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Particle sky light"),
+            layout: &self.sky_layout,
+            entries: &entries,
         });
     }
     /// This frame's depth-tested sprite coverage; cleared even when emission stops.
@@ -276,20 +346,13 @@ impl ParticlePass {
                 _pad2: 0.0,
             }),
         );
-        let mut sorted: Vec<_> = particles
-            .iter()
-            .copied()
-            .filter(|p| {
-                p.position.iter().all(|x| x.is_finite())
-                    && p.size.is_finite()
-                    && p.color.iter().all(|x| x.is_finite())
-            })
-            .take(MAX_PARTICLES)
-            .collect();
+        let mut sorted = nearest(particles, view.inverse().w_axis.truncate(), MAX_PARTICLES);
+        // Back to front; a bed of coals as if a metre farther, so it is drawn before the flames standing on it.
+        let key = |p: &GpuParticle| {
+            view.transform_point3(glam::Vec3::from(p.position)).z - if p.flags & (1 << 6) != 0 { 1.0 } else { 0.0 }
+        };
         sorted.sort_by(|a, b| {
-            view.transform_point3(glam::Vec3::from(a.position))
-                .z
-                .total_cmp(&view.transform_point3(glam::Vec3::from(b.position)).z)
+            key(a).total_cmp(&key(b))
         });
         if !sorted.is_empty() {
             queue.write_buffer(&buffers.instances, 0, bytemuck::cast_slice(&sorted));
@@ -333,7 +396,11 @@ impl ParticlePass {
     }
 }
 
-fn sky_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+fn rays(tlas: &wgpu::Tlas) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::AccelerationStructure(tlas) }
+}
+
+fn sky_layout(device: &wgpu::Device, traced: bool) -> wgpu::BindGroupLayout {
     let fragment = wgpu::ShaderStages::FRAGMENT;
     let texture = |binding, sample_type, view_dimension| wgpu::BindGroupLayoutEntry {
         binding,
@@ -354,9 +421,7 @@ fn sky_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         count: None,
     };
     let float = wgpu::TextureSampleType::Float { filterable: true };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Particle sky light BGL"),
-        entries: &[
+    let mut entries = vec![
             texture(0, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2),
             sampler(1, wgpu::SamplerBindingType::Comparison),
             texture(2, float, wgpu::TextureViewDimension::Cube),
@@ -364,12 +429,38 @@ fn sky_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             texture(4, float, wgpu::TextureViewDimension::D2),
             uniform(5),
             uniform(6),
-        ],
+            wgpu::BindGroupLayoutEntry {
+                // The vertex stage asks its size, for how large a far flame's card is on the screen.
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ..texture(8, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2)
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: fragment,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+    ];
+    if traced {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+            count: None,
+        });
+    }
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Particle sky light BGL"),
+        entries: &entries,
     })
 }
 
 /// One-texel stand-ins for the sky group, with `sky_on` 0 (the old fill), and the buffer `bind_sky` binds with 1.
-fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> (wgpu::BindGroup, wgpu::Buffer) {
+fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, tlas: Option<&wgpu::Tlas>) -> (wgpu::BindGroup, wgpu::Buffer) {
     use wgpu::util::DeviceExt;
     let texel = |label, format, layers| {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -398,17 +489,14 @@ fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> (wgpu:
     let zeros = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Particle sky off"),
         contents: bytemuck::cast_slice(&[0.0f32; 4]),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
     });
     let on = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Particle sky on"),
         contents: bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 0.0]),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Particle sky stand-ins"),
-        layout,
-        entries: &[
+    let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&compare) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&cube) },
@@ -416,7 +504,14 @@ fn stand_in_sky(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> (wgpu:
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&flat) },
             wgpu::BindGroupEntry { binding: 5, resource: zeros.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: zeros.as_entire_binding() },
-        ],
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&depth) },
+            wgpu::BindGroupEntry { binding: 9, resource: zeros.as_entire_binding() },
+    ];
+    entries.extend(tlas.map(rays));
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Particle sky stand-ins"),
+        layout,
+        entries: &entries,
     });
     (group, on)
 }
@@ -438,4 +533,27 @@ fn reactive_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_too_many_sprites_the_nearest_are_drawn() {
+        let at = |x: f32| GpuParticle { position: [x, 0.0, 0.0], ..bytemuck::Zeroable::zeroed() };
+        let all: Vec<_> = [90.0, 80.0, f32::NAN, 3.0, 70.0, 1.0, 2.0].map(at).to_vec();
+        let xs = |v: Vec<GpuParticle>| { let mut x: Vec<_> = v.iter().map(|p| p.position[0]).collect(); x.sort_by(f32::total_cmp); x };
+        assert_eq!(xs(nearest(&all, glam::Vec3::ZERO, 3)), [1.0, 2.0, 3.0]);
+        assert_eq!(nearest(&all, glam::Vec3::ZERO, 10).len(), 6, "only the unsound one goes");
+    }
+
+    #[test]
+    fn a_sheet_holds_its_four_corners() {
+        let c = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, glam::vec3(4.0, 5.0, 6.0)];
+        let s = GpuParticle::sheet(Sheet::Chip, c, [1.0; 4], 0.5, 0.25, 8 | 32);
+        assert_eq!((s.position, s.tip_tint), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        assert_eq!((s.uv_rect, s.rotation, s.flutter), ([0.0, 0.0, 1.0, 4.0], 5.0, 6.0));
+        assert_eq!(s.flags, 8 | 1 << 11 | 5 << 12, "only what a sheet knows is kept");
+    }
 }

@@ -20,7 +20,8 @@ struct GroundBlendList {
     edge: vec4<f32>,    // the band's top line: its fade and its noise as shares of the reach, the joints' gain, and
                         // the share of the reach an upright face takes
     foot: vec4<f32>,    // x 1: the band's ground is filtered with the ground's own footprint there (0: the fold's);
-                        // y how far along the face its ground is taken (m); z, w unused
+                        // y how far along the face its ground is taken (m); z the stain on an upright face; w how many reaches
+                        // the ground's own relief moves the band's line, from its lowest to its highest
     terrains: array<GroundTerrain, 32>,
 }
 @group(1) @binding(36) var<storage, read> ground_blend: GroundBlendList;
@@ -130,8 +131,13 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
     // degrees (a wall, a post, a trunk) it only gathers in a low fillet at the foot, a hand high, and the face stays
     // itself down to a ragged line (the lead, 19 Nov 21:24: "Soil does not climb a wall"). `edge.w` is that share.
     let along = dot(geo_n, ground_n);
-    let reach = reach_most * mix(ground_blend.edge.w, 1.0, smoothstep(0.34, 0.77, along));
-    if above > reach * 4.7 {
+    let lying = smoothstep(0.34, 0.77, along);
+    let reach = max(reach_most * mix(ground_blend.edge.w, 1.0, lying), 0.001);
+    // An upright face takes no soil but the rain's splash (25 Dec 2026): the ground's own hue, soft and uneven, over
+    // the blend height, on the wall's own stone, relief and light. A band of the ground itself on a straight wall read
+    // as a torn strip of another stuff, brighter than the shadow at its foot (casoni, village).
+    let stain_most = ground_blend.foot.z * (1.0 - lying);
+    if above > reach * 4.7 && (stain_most <= 0.0 || above > reach_most * 1.5) {
         return s;
     }
     // How high the pixel stands, measured across the ground rather than straight up (on a slope the vertical overstates
@@ -159,15 +165,21 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
     let line = above * ground_n.y / reach + ragged - crevice;
     let per_pixel = (abs(dwx.y) + abs(dwy.y)) * ground_n.y / reach;
     let half_fade = max(0.5 * ground_blend.edge.x, 0.75 * per_pixel);
-    var w = 1.0 - smoothstep(0.8 - half_fade, 0.8 + half_fade, line);
+    // The ground's relief moves the line too (`foot.w`), once it is read: until then the band counts as wide as its
+    // highest pebble could make it.
+    let relief_most = 0.5 * ground_blend.foot.w;
+    var w = 1.0 - smoothstep(0.8 - half_fade, 0.8 + half_fade, line - relief_most);
     // A face lying along the ground (a floor, paving, a road) is ground already: only faces meeting it at an angle
     // (a boulder's flank, a wall foot, a heap's sides) take the ground's surface.
-    w *= 1.0 - smoothstep(0.9, 0.985, along);
+    let allowed = (1.0 - smoothstep(0.9, 0.985, along)) * smoothstep(0.5, 0.7, ground_n.y);
     // Nothing stands on a cliff: on ground steeper than 45 degrees the band fades, and past 60 it is gone. Measured
     // across the ground, a shell cladding a canyon wall stood within its reach of the wall everywhere and wore a pale
     // fringe of the wall's own surface round every edge (gx4, the Vela's floor, 12 Nov).
-    w *= smoothstep(0.5, 0.7, ground_n.y);
-    if w <= 0.0 {
+    w *= allowed;
+    let splash = above * ground_n.y / reach_most + (snow_noise(fold, reach_most * 1.5) - 0.5) * 0.7
+        + (snow_noise(fold + vec2<f32>(31.7), reach_most * 0.35) - 0.5) * 0.35;
+    let stain = stain_most * (1.0 - smoothstep(0.0, 1.0, splash)) * smoothstep(0.5, 0.7, ground_n.y);
+    if w <= 0.0 && stain <= 0.0 {
         return s;
     }
     // The ground the band stands for, where it shows on screen: the unfolded point, but at least 8 cm and two pixels
@@ -266,13 +278,35 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
             ground_dy = p2.xz - p0.xz;
         }
     }
+    if w <= 0.0 && tm.macro_map >= 0 && (tm.macro_mode & MACRO_FADES) != 0u {
+        // The stain alone takes the ground's mean colour, which its far-colour map holds: one read, not the material's.
+        let mean = terrain_macro_sample(tm, splat_uv, vec2<f32>(0.5, 0.0) * tm.inv_world_size,
+            vec2<f32>(0.0, 0.5) * tm.inv_world_size).rgb * terrain_macro_octaves(terrain_xz, tm.macro_octave_strength.xyz);
+        s.albedo = mix(s.albedo, mean * mean, stain);
+        ground_blend_seen = 0.0;
+        return s;
+    }
+    if w <= 0.0 {
+        // Without that map, the material itself, read as wide as half a metre: its mean, not its pebbles.
+        ground_dx = vec2<f32>(0.5, 0.0);
+        ground_dy = vec2<f32>(0.0, 0.5);
+    }
     var ground: TerrainSurface;
     if !enable_live_terrain || (enable_clipmap && tm.clipmap_enabled != 0u) {
         ground = evaluate_clipmap_material(tm, tm_idx, tex_pos, ground_n, splat_uv, ground_dx, ground_dy);
     } else {
         ground = evaluate_terrain_material(tm_idx, tex_pos, terrain_xz, ground_n, splat_uv, ground_dx, ground_dy);
     }
-    s.albedo = mix(s.albedo, ground.albedo, w);
+    // Pebbles and clods climb the foot first and the gaps between them stay the mesh's own.
+    if relief_most > 0.0 && w > 0.0 {
+        let relief = (terrain_relief_seen - 0.5) * ground_blend.foot.w;
+        w = allowed * (1.0 - smoothstep(0.8 - half_fade, 0.8 + half_fade, line - relief));
+    }
+    s.albedo = mix(s.albedo, ground.albedo, max(w, stain));
+    if w <= 0.0 {
+        ground_blend_seen = 0.0;
+        return s;
+    }
     // The ground's sky as the terrain's own path gives it (shading.wgsl's terrain branch): its baked sky visibility
     // at the fold point, and the hue of sheltered ground there. Without them the band was bluer than the ground
     // beside it in every weather (MESH_BLENDING.md 2.3).

@@ -42,7 +42,7 @@ fn visible_sprite_coverage_respects_alpha_depth_empty_frames_and_viewports() {
     // Lit particles read the sun (particle.wgsl `ParticleSun`, binding 6); unlit ones here, so zeros serve.
     let sun = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 320,
+        size: 480,
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
@@ -96,7 +96,7 @@ fn visible_sprite_coverage_respects_alpha_depth_empty_frames_and_viewports() {
     );
     let hdr_view = hdr.create_view(&Default::default());
     let depth_view = depth.create_view(&Default::default());
-    let mut pass = ParticlePass::new(&device, &Shaders::new(), &global_layout);
+    let mut pass = ParticlePass::new(&device, &Shaders::new(), &global_layout, None);
     let particle = GpuParticle {
         position: [0.0, 0.0, 0.5],
         size: 1.0,

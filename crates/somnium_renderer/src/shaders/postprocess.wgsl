@@ -71,6 +71,9 @@ struct PostParams {
     heat: vec4<f32>,
     /// The camera-relative view-projection, to find where a bent ray's direction falls on the screen.
     view_proj: mat4x4<f32>,
+    /// The game's bent air (`Haze`), two vectors each: its middle from the eye and its radius in metres (0: none); how far
+    /// it bends, in thousandths of the picture's height, and its ring (0 boiling air, else the front's place, 0 to 1).
+    haze: array<vec4<f32>, 12>,
 }
 
 @group(0) @binding(0) var hdr_tex:  texture_2d<f32>;
@@ -233,6 +236,39 @@ fn heat_shimmer(uv: vec2<f32>, ray: vec4<f32>) -> vec2<f32> {
     let wobble = vec2<f32>(sin(uv.y * 900.0 + t * 23.0 + 2.0 * sin(uv.x * 140.0 + t * 7.0)),
                            0.35 * sin(uv.x * 700.0 - t * 19.0 + 2.0 * sin(uv.y * 210.0 - t * 9.0)));
     return uv + wobble * a;
+}
+
+/// The game's bent air (`Haze`, postprocess.rs; lane vfx, 28 Dec 2026): over a flame the picture boils, and a shock's front
+/// carries it outward. What stands before a patch is not bent. Returns where to read the scene.
+fn bent_air(uv: vec2<f32>) -> vec2<f32> {
+    var out = uv;
+    let ray = view_ray(uv);
+    let wide = pp.lens.y;
+    for (var i = 0u; i < 6u; i++) {
+        let h = pp.haze[2u * i]; let k = pp.haze[2u * i + 1u];
+        if h.w <= 0.0 { break; }
+        let clip = pp.view_proj * vec4<f32>(h.xyz, 1.0);
+        let away = length(h.xyz);
+        if clip.w <= 0.05 || ray.w < away - h.w { continue; }
+        let at = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+        // Its radius on the picture, in heights.
+        let size = 0.5 * h.w / (max(pp.lens.x, 1e-3) * clip.w);
+        let d = (uv - at) * vec2<f32>(wide, 1.0) / max(size, 1e-4);
+        let r = length(d);
+        if r >= 1.0 { continue; }
+        var push = vec2<f32>(0.0);
+        if k.y > 0.0 {
+            let front = (r - k.y) / 0.12;
+            push = d / max(r, 1e-3) * exp(-front * front);
+        } else {
+            // Two sizes of eddies, rising.
+            let t = pp.time; let e = d * 5.0;
+            push = vec2<f32>(sin(e.y * 2.1 + t * 11.0 + 1.7 * sin(e.x * 1.7 + t * 3.0)) + 0.5 * sin(e.y * 5.3 + t * 19.0 + e.x * 2.0),
+                             0.5 * sin(e.x * 2.7 - t * 8.0 + 1.3 * sin(e.y * 2.2 + t * 6.0))) * (1.0 - r * r);
+        }
+        out += push * k.x * 0.001 * smoothstep(1.0, 0.8, r) / vec2<f32>(wide, 1.0);
+    }
+    return out;
 }
 
 /// The inferior mirage (BIOMES 2.7): over hot flat ground, rays dipping less than the vanishing line (`pp.heat.z`, the
@@ -609,6 +645,9 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         if pp.heat.x > 0.0 {
             scene_uv = heat_shimmer(scene_uv, ray);
         }
+    }
+    if pp.haze[0].w > 0.0 && !retro {
+        scene_uv = bent_air(scene_uv);
     }
     let fracture = mapped.fracture;
     let crack = mapped.crack;

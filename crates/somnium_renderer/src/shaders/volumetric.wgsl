@@ -115,6 +115,12 @@ struct VolumetricParams {
     /// light above the air (rgb, lux), w 1 when there is one.
     planet_direction: vec4<f32>,
     planet_light: vec4<f32>,
+    /// What the fog scatters of the light it meets, by colour (rgb): white is water, ochre is dust. The sky's light
+    /// comes to it through more of the same air than the sun's, so it takes the colour twice.
+    fog_tint: vec4<f32>,
+    /// Sheets of thicker and thinner air on the wind: how far the wind has carried them (xyz, metres), and how deep
+    /// they are (w, 0..1; 0 is even fog, and costs nothing).
+    fog_drift: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> vol: VolumetricParams;
@@ -377,6 +383,33 @@ fn fog_density_at(world_y: f32) -> f32 {
     return d;
 }
 
+fn sheet_hash(c: vec3<f32>) -> f32 {
+    let k = vec3<u32>(vec3<i32>(c));
+    var h = k.x * 1664525u + k.y * 22695477u + k.z * 1103515245u;
+    h = (h ^ (h >> 15u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    return f32((h ^ (h >> 16u)) >> 8u) / 16777216.0;
+}
+
+fn sheet_noise(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let e = vec2<f32>(0.0, 1.0);
+    return mix(mix(mix(sheet_hash(i), sheet_hash(i + e.yxx), u.x), mix(sheet_hash(i + e.xyx), sheet_hash(i + e.yyx), u.x), u.y),
+               mix(mix(sheet_hash(i + e.xxy), sheet_hash(i + e.yxy), u.x), mix(sheet_hash(i + e.xyy), sheet_hash(i + e.yyy), u.x), u.y), u.z);
+}
+
+/// Dust does not fill the air evenly: it comes in sheets and rolls a few tens of metres across, carried by the wind and
+/// thickest low down. Each size fades where the volume's slices are too long to hold it.
+fn fog_sheets(p: vec3<f32>, t: f32) -> f32 {
+    let q = p - vol.fog_drift.xyz;
+    var n = (sheet_noise(q * vec3<f32>(0.011, 0.023, 0.011)) - 0.5) * 1.5;
+    n += (sheet_noise(q * vec3<f32>(0.047, 0.09, 0.047) + 17.0) - 0.5) * 1.1 * (1.0 - smoothstep(150.0, 400.0, t));
+    n += (sheet_noise(q * vec3<f32>(0.19, 0.33, 0.19) + 41.0) - 0.5) * 0.7 * (1.0 - smoothstep(30.0, 90.0, t));
+    return max(1.0 + vol.fog_drift.w * n, 0.08);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     atmosphere_aerosol = vol.aerosol;
@@ -524,7 +557,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 + (scatter_rayleigh + scatter_mie) * multiscatter * air_sky_vis;
 
             // ── Fog medium and shafts (24U) ─────────────────────────────────
-            let fog = fog_density_at(world_pos.y);
+            var fog = fog_density_at(world_pos.y);
+            if vol.fog_drift.w > 0.0 && fog > 0.0 {
+                fog *= fog_sheets(world_pos, t);
+            }
+            let tint = vol.fog_tint.rgb;
             var extinction = extinction_air;
             if fog > 0.0 {
                 // Fog scatters greyly: a water-droplet medium is not
@@ -545,8 +582,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // by blue skylight scatters blue; that is the entire fix, and
                 // it is the same term the air already uses, so the two media
                 // now agree about what is illuminating them.
-                step_scatter += vec3<f32>(fog * fog_phase) * sun_vis * sun_transmittance
-                    + vec3<f32>(fog) * multiscatter * sky_vis * vol.fog_skylight;
+                step_scatter += tint * fog * fog_phase * sun_vis * sun_transmittance
+                    + tint * tint * fog * multiscatter * sky_vis * vol.fog_skylight;
                 extinction += vec3<f32>(fog);
             }
 
@@ -556,7 +593,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var local_scatter = vec3<f32>(0.0);
             if fog > 0.0 {
                 let local_depth = max(-(vol.view * vec4<f32>(world_pos, 1.0)).z, 0.0);
-                local_scatter = vec3<f32>(fog) * local_inscatter(world_pos, ray_dir, uv, local_depth);
+                local_scatter = tint * fog * local_inscatter(world_pos, ray_dir, uv, local_depth);
             }
 
             // Analytic integration of the segment rather than a Riemann sum:
@@ -584,8 +621,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var planet_scatter = (scatter_rayleigh * rayleigh_phase(cos_p) + scatter_mie * mie_phase(cos_p)) * through_air
                     + (scatter_rayleigh + scatter_mie) * glow * air_sky_vis;
                 if fog > 0.0 {
-                    planet_scatter += vec3<f32>(fog * hg_phase(cos_p, vol.fog_asymmetry)) * through_air
-                        + vec3<f32>(fog) * glow * sky_vis * vol.fog_skylight;
+                    planet_scatter += tint * fog * hg_phase(cos_p, vol.fog_asymmetry) * through_air
+                        + tint * tint * fog * glow * sky_vis * vol.fog_skylight;
                 }
                 planet_scatter *= vol.planet_light.rgb;
                 integrated_planet = (planet_scatter - planet_scatter * step_transmittance)

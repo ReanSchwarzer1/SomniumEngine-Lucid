@@ -358,29 +358,16 @@ fn evaluate_clipmap_material(
             wb = beds.w;
         } else if tm.cliff_band.z + tm.cliff_band.w > 0.0 {
             let local_xz = world_xz - tm.terrain_origin;
-            var weight = terrain_unpack_splats_painted(
+            let pick = terrain_pick_painted(
                 terrain_fetch_splats(
                     tm, terrain_index, local_xz * tm.inv_world_size,
                     world_ddx * tm.inv_world_size, world_ddy * tm.inv_world_size),
                 tm, local_xz);
-            let selected = terrain_strongest_four(&weight);
-            // The two strongest beds (`terrain_wall_pbr`).
-            var ia = 0u;
-            for (var s = 1u; s < 4u; s = s + 1u) {
-                if weight[selected[s]] > weight[selected[ia]] {
-                    ia = s;
-                }
-            }
-            var ib = select(0u, 1u, ia == 0u);
-            for (var s = 0u; s < 4u; s = s + 1u) {
-                if s != ia && weight[selected[s]] > weight[selected[ib]] {
-                    ib = s;
-                }
-            }
-            a = selected[ia];
-            b = selected[ib];
-            wa = weight[a];
-            wb = weight[b];
+            // The two strongest beds (`terrain_wall_pbr`): the pick is sorted.
+            a = pick.layer.x;
+            wa = pick.weight.x;
+            b = pick.layer.y;
+            wb = pick.weight.y;
             taps += 4u;
         }
         let cliff = terrain_wall_pbr(tm, terrain_index, a, wa, b, wb, local_pos, geo_normal, world_ddx, world_ddy);

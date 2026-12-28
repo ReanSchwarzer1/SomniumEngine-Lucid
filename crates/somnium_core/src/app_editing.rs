@@ -2221,7 +2221,10 @@ impl<G: GameApp> Engine<G> {
         // Objects whose model failed to load: they keep their source and draw nothing.
         let mut drawing_nothing: BTreeMap<String, usize> = BTreeMap::new();
         for (entity, source, mesh) in &imported {
-            if mesh.is_none() && self.world.get::<crate::ImportedMesh>(*entity).is_some() {
+            // A streamed level too far to be shown has no mesh yet (`SOMNIUM_LEVELS_NEAR`): no fault.
+            let away = *crate::lod_group::LEVELS_NEAR > 0.0
+                && self.world.get::<crate::cell_streaming::Streamed>(*entity).is_some();
+            if mesh.is_none() && !away && self.world.get::<crate::ImportedMesh>(*entity).is_some() {
                 *drawing_nothing.entry(source.clone()).or_default() += 1;
             }
         }
@@ -3589,14 +3592,14 @@ impl<G: GameApp> Engine<G> {
                     }
                     Err(_) => warn!(action = %action, "editor script: hour wants a number"),
                 },
-                // The broken sun's form (`TimeOfDay.sun_wreck`: -1 whole, 0 cut, 1 shards, 2 bars), so one launch can
+                // The broken sun's form (`TimeOfDay.sun_wreck`: -1 whole, 0 cut, 1 shards, 2 bars, 3 disc, 4 star), so one launch can
                 // show them all. `SOMNIUM_SUN_FORM` still wins.
                 Some(("form", f)) => match f.trim().parse::<i32>() {
                     Ok(form) => {
                         let clocks: Vec<_> = self.world.entities_with::<crate::time_of_day::TimeOfDayComponent>().collect();
                         for e in clocks {
                             if let Some(t) = self.world.get_mut::<crate::time_of_day::TimeOfDayComponent>(e) {
-                                t.sun_wreck = form.clamp(-1, 2);
+                                t.sun_wreck = form.clamp(-1, 4);
                             }
                         }
                     }

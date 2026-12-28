@@ -1,4 +1,5 @@
 //!include "froxel_depth.wgsl"
+//!include "cloud_sun.wgsl"
 // Somnium Engine — finite lake surface and physically coherent optics (IV-D/E).
 //
 // Gerstner dispersion/query parity follows the published GPU Gems water pattern;
@@ -135,6 +136,9 @@ struct VirtualShadowParams {
 @group(0) @binding(15) var volumetrics: texture_3d<f32>;
 @group(0) @binding(16) var volumetric_sampler: sampler;
 @group(0) @binding(17) var<uniform> volumetric_range: vec4<f32>;
+/// The clouds' shadow on the ground and its place (cloud_sun.wgsl).
+@group(0) @binding(18) var cloud_shadow_tex: texture_2d<f32>;
+@group(0) @binding(19) var<uniform> cloud_shadow_params: vec4<f32>;
 
 /// Fog between the camera and the water surface. Water draws after shading
 /// fogged everything else, so without this a pond in mist reads as a black
@@ -915,7 +919,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
 
     let sun_l = normalize(light.direction);
     let moon_l = normalize(light.moon_direction);
-    let shadow = sample_shadow(input.world_position, water_view_depth);
+    let shadow = sample_shadow(input.world_position, water_view_depth)
+        * cloud_sun(cloud_shadow_tex, volumetric_sampler, cloud_shadow_params, input.world_position);
     let phase_g = clamp(material.scattering_anisotropy.a, -0.8, 0.8);
     let sun_scatter = light.color * max(dot(n, sun_l), 0.0) * shadow
         * hg_phase(phase_g, dot(-v, sun_l));
@@ -1277,4 +1282,151 @@ fn fs_prepass(input: VertexOutput, @builtin(front_facing) front_facing: bool) ->
         clamp(input.screen_velocity, vec2<f32>(-1.0), vec2<f32>(1.0)),
         reflection_roughness,
     );
+}
+
+// ── The banks: wet ground at the waterline, and light nets on the bed (lane engine, 25 Dec 2026) ─────────────────────
+//
+// Drawn before the scene is copied for refraction, so the water refracts the lit bed and mirrors the wet bank with no
+// change of its own. The body's own mesh is drawn once more without a depth test: the mesh runs on under the banks, so at
+// every pixel near a shore it says how high the water stands there (a river's level falls along it; a body has no one
+// level), and the scene's depth says how high the ground is. What is a little over the water is wet: dark, and it shines
+// where the sky is low in it. What is under it takes the sun through moving ripples, by the sun ray traced for that
+// pixel, so there are no nets in a wall's shade. Out = scene * a + rgb (`pass/water.rs` `shore_pipeline`).
+/// `SOMNIUM_WET_SHORE` (light_switches.rs), 0..1: how wet the band at the waterline is.
+const WET_SHORE: f32 = 0.0;
+/// `SOMNIUM_WATER_NETS` (light_switches.rs), 0..1: how strong the light nets on the bed are.
+const WATER_NETS: f32 = 0.0;
+/// The traced sun's visibility, as shading.wgsl's `restir_vis` (r). Its own group: `fs_main` holds the device's 16 textures.
+@group(3) @binding(10) var sun_seen: texture_2d<f32>;
+
+/// The most the water's drawn-again mesh is lifted (metres), for a far bank: the eye then meets it before the ground.
+const SHORE_LIFT: f32 = 0.3;
+
+struct ShoreOutput {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
+    @location(1) lift: f32,
+}
+
+@vertex
+fn vs_shore(input: VertexInput) -> ShoreOutput {
+    let model = instances[input.instance_index].model;
+    var world = (model * vec4<f32>(input.position, 1.0)).xyz;
+    // Near by, the bank the eye stands on: unlifted, its line of sight meets the ground first and the water behind it.
+    let lift = SHORE_LIFT * smoothstep(8.0, 24.0, distance(world.xz, view.camera_pos.xz));
+    world.y += lift;
+    return ShoreOutput(view.view_proj * vec4<f32>(world, 1.0), world, lift);
+}
+
+fn shore_hash(cell: vec2<i32>) -> vec2<f32> {
+    var h = (bitcast<u32>(cell.x) * 1597334677u) ^ (bitcast<u32>(cell.y) * 3812015801u);
+    h = h * 1597334677u;
+    let k = (h ^ (h >> 15u)) * 2246822519u;
+    return vec2<f32>(f32(h >> 8u), f32(k >> 8u)) / 16777216.0;
+}
+
+fn shore_noise(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(shore_hash(i).x, shore_hash(i + vec2<i32>(1, 0)).x, u.x),
+        mix(shore_hash(i + vec2<i32>(0, 1)).x, shore_hash(i + vec2<i32>(1, 1)).x, u.x), u.y);
+}
+
+/// How far a point is from the border between its two nearest drifting cells: 0 on the border.
+fn cell_border(p: vec2<f32>, t: f32) -> f32 {
+    let cell = floor(p);
+    var nearest = 9.0;
+    var second = 9.0;
+    for (var a = -1; a <= 1; a++) {
+        for (var b = -1; b <= 1; b++) {
+            let at = vec2<f32>(f32(a), f32(b));
+            let h = shore_hash(vec2<i32>(cell) + vec2<i32>(a, b));
+            let centre = at + 0.5 + 0.42 * vec2<f32>(sin(TAU * h.x + t * (0.8 + 0.5 * h.y)),
+                sin(TAU * h.y + t * (0.8 + 0.5 * h.x) + 1.3));
+            let d = distance(centre, p - cell);
+            second = select(min(second, d), nearest, d < nearest);
+            nearest = min(nearest, d);
+        }
+    }
+    return second - nearest;
+}
+
+/// The sun on a bed `depth` metres under ripples, against the same sun through flat water: thin bright lines round
+/// moving cells, sharp near 0.7-1.2 m, soft in the shallows. Its mean is 1 at every depth (measured), so a bed with
+/// nets is as bright as one without.
+fn light_net(p: vec2<f32>, depth: f32, t: f32) -> f32 {
+    let w = p + 0.10 * vec2<f32>(sin(p.y * 3.1 + t * 0.7), sin(p.x * 2.7 - t * 0.6))
+        + 0.05 * vec2<f32>(sin(p.x * 7.3 - t * 1.1), sin(p.y * 6.7 + t * 0.9));
+    let deeper = max(depth - 1.2, 0.0);
+    let focus = 0.7 * saturate(depth / 0.7) / (1.0 + 0.35 * deeper * deeper);
+    let width = 0.30 - 0.19 * focus;
+    let broad = exp(-cell_border(w * 1.9, t) / width);
+    let turned = vec2<f32>(w.x * 0.8 + w.y * 0.6, w.y * 0.8 - w.x * 0.6) * 3.1 + vec2<f32>(7.0, 3.0);
+    let fine = exp(-cell_border(turned, t * 1.25) / (width * 1.3));
+    let line = broad * (0.55 + 0.9 * fine) + 0.35 * fine * fine;
+    return mix(1.0, line / (0.667 - 0.405 * focus), focus);
+}
+
+@fragment
+fn fs_shore(input: ShoreOutput) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(input.clip_pos.xy);
+    let depth = textureLoad(depth_texture, pixel, 0);
+    // Reversed-Z: the sky is 0; the point stays finite there and is thrown away below.
+    let ground = reconstruct_world(input.clip_pos.xy / vec2<f32>(textureDimensions(depth_texture)), max(depth, 1e-7));
+    let dx = dpdx(ground);
+    let dy = dpdy(ground);
+    let over = ground.y - (input.world_position.y - input.lift);
+    let range = distance(ground, view.camera_pos);
+    // Most of a sea's mesh lies behind hills or far out: nothing here for those pixels.
+    if depth <= 0.0 || over > 0.6 || over < -5.0 || range > 110.0 {
+        discard;
+    }
+    // Only what stands at the water: a wall between the eye and a far lake is nowhere near the point behind it.
+    let near = 1.0 - smoothstep(2.0, 3.5, distance(ground.xz, input.world_position.xz));
+    var scale = 1.0;
+    var shine = vec3<f32>(0.0);
+
+    // The wet band: up to 8 cm over still water and as far again as its waves wash, on a ragged line. Under the water
+    // the ground is as wet, and the water's own shading darkens it from there.
+    let reach = (0.08 + clamp(material.surface_params.z, 0.0, 0.08) * 1.5)
+        * (0.55 + 0.9 * shore_noise(ground.xz * 1.7) + 0.35 * shore_noise(ground.xz * 7.0));
+    let wet = WET_SHORE * near * (1.0 - smoothstep(reach * 0.45, reach, over)) * smoothstep(-0.12, 0.0, over)
+        * (1.0 - smoothstep(60.0, 110.0, range));
+    // The net's own footprint: past a few centimetres a pixel its lines are gone into their mean, which is 1.
+    let blur = max(length(dx.xz), length(dy.xz));
+    let sharp = WATER_NETS * (1.0 - smoothstep(0.05, 0.16, blur)) * (1.0 - smoothstep(35.0, 60.0, range));
+    // Under water the point behind the surface may lie well off along the line of sight, so no `near` here.
+    let sunk = -over;
+    let sun = normalize(light.direction);
+
+    if wet <= 0.002 && (sharp <= 0.002 || sunk <= 0.03 || sun.y <= 0.05) {
+        discard;
+    }
+    if wet > 0.002 {
+        scale = mix(1.0, 0.5, wet);
+        var n = normalize(cross(dy, dx));
+        let v = normalize(view.camera_pos - ground);
+        if dot(n, v) < 0.0 { n = -n; }
+        // Wet grain is not a mirror: a rough film, its edge-on shine bounded.
+        let f = 0.02 + 0.98 * pow(1.0 - saturate(dot(n, v)), 5.0) * 0.35;
+        let mirrored = reflect(-v, n);
+        shine = textureSampleLevel(env_cube, env_sampler, mirrored, 2.5).rgb * light.ibl_intensity
+            * f * wet * smoothstep(-0.1, 0.25, mirrored.y);
+    }
+    if sharp > 0.002 && sunk > 0.03 && sunk <= 5.0 && sun.y > 0.05 {
+        // The net belongs to the surface the light came through: back up the sun's ray, bent by the water.
+        let bent = sun.xz / 1.333;
+        let through = ground.xz + bent / sqrt(1.0 - dot(bent, bent)) * sunk;
+        let net = light_net(through, sunk, frame.current_time);
+        // Only the sun's share of the bed's light is gathered into lines; the sky's falls evenly.
+        let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let direct = dot(light.color, luma) * sun.y * textureLoad(sun_seen, pixel, 0).r
+            * cloud_sun(cloud_shadow_tex, volumetric_sampler, cloud_shadow_params, ground);
+        let sky = dot(textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb, luma)
+            * light.ibl_intensity * PI;
+        scale *= 1.0 + sharp * (net - 1.0) * direct / max(direct + sky, 1e-6)
+            * smoothstep(0.03, 0.12, sunk) * (1.0 - smoothstep(3.0, 5.0, sunk));
+    }
+    return vec4<f32>(shine, scale);
 }

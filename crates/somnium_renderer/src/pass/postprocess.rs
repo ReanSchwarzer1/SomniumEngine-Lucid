@@ -194,7 +194,22 @@ pub struct PictureShift {
 /// 16 scalars, 32 response samples, the dream-lens vector, the picture shift (two vectors) and the inverse
 /// view-projection the wave reads the world through, the stylise vector and the LUT vector; then the photographic
 /// camera's vector, its lens and its white balance (three rows); then heat over hot ground and the view-projection.
-const POST_PARAM_FLOATS: usize = 124;
+const POST_PARAM_FLOATS: usize = 124 + 2 * 4 * MOST_HAZE;
+/// Patches of bent air a frame may show (`Haze`): the first ones given.
+pub const MOST_HAZE: usize = 6;
+
+/// Air that bends what is seen through it: the boil over a flame, the front of a shock. Given by the game each frame
+/// (`SomniumRenderer::haze`; Sunscar, lane vfx, 28 Dec 2026); none, and the picture is read as before.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Haze {
+    pub at: glam::Vec3,
+    /// Metres.
+    pub radius: f32,
+    /// How far the picture is moved at most, in thousandths of its height (8 is 12 lines at 1440).
+    pub strength: f32,
+    /// 0: boiling air. Above 0: a front, this share of the radius out from the middle.
+    pub ring: f32,
+}
 
 /// Post-processing pass: HDR texture → tone-mapped swapchain output.
 pub struct PostProcessPass {
@@ -208,6 +223,8 @@ pub struct PostProcessPass {
     pub scene_copy_texture: wgpu::Texture,
     pub scene_copy_view: wgpu::TextureView,
     params_buffer: wgpu::Buffer,
+    /// This frame's bent air, as the shader reads it (`Haze`; the renderer fills it from the eye).
+    pub haze: [[f32; 4]; 2 * MOST_HAZE],
     /// Handle to the auto-exposure result, kept so the bind group can be
     /// rebuilt on resize without threading it back through the caller.
     exposure_buffer: wgpu::Buffer,
@@ -485,6 +502,7 @@ impl PostProcessPass {
             scene_copy_texture,
             scene_copy_view,
             params_buffer,
+            haze: [[0.0; 4]; 2 * MOST_HAZE],
             sampler,
             lut_view,
             mask_layout,
@@ -719,6 +737,7 @@ impl PostProcessPass {
         }
         data[104..108].copy_from_slice(&[grading.heat[0].max(0.0), grading.heat[1].max(0.0), grading.heat[2].max(0.0), 0.0]);
         data[108..124].copy_from_slice(&grading.view_proj);
+        data[124..].copy_from_slice(self.haze.as_flattened());
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&data));
     }
 

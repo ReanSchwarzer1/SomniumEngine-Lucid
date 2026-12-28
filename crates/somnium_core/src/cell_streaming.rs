@@ -99,6 +99,15 @@ pub struct TerrainStreamingComponent {
 }
 
 impl TerrainStreamingComponent {
+    /// `SOMNIUM_TILE_OWN_EDGE=1`: the area past which the tile's drawn ground dips under its neighbours'
+    /// (`TerrainData::own_area`). `None` unless it is set and the tile names its own area.
+    #[must_use]
+    pub fn drawn_area(&self) -> Option<glam::Vec4> {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("SOMNIUM_TILE_OWN_EDGE").as_deref() == Ok("1"));
+        (*ON && self.own_area != glam::Vec4::ZERO).then_some(self.own_area)
+    }
+
     /// The folder this terrain's ground layers load from, under `terrain_root` (the content root's `terrain`): its
     /// [`layer_set_dir`]. A set name that would reach outside the sets folder is logged and the project's own layers
     /// are used.
@@ -492,7 +501,12 @@ pub(crate) enum Piece {
         prepared: somnium_renderer::PreparedScene,
     },
     /// The parsed cell, then each of its terrains' sidecars by saved id, read and baked (none when it is not drawn).
-    Cell(Result<serde_json::Value, String>, Vec<(u32, Result<somnium_renderer::terrain::TerrainSidecar, String>)>),
+    /// Last, the models the reader left unread, too far to be shown ([`levelled_sources`]).
+    Cell(
+        Result<serde_json::Value, String>,
+        Vec<(u32, Result<somnium_renderer::terrain::TerrainSidecar, String>)>,
+        HashSet<String>,
+    ),
 }
 
 /// A renderer terrain a streamed tile holds or held, with what another tile must match to reuse it.
@@ -633,6 +647,24 @@ pub struct CellStreamer {
     pub(crate) cold: HashMap<PathBuf, std::time::Instant>,
     /// When cold sources were last released (batched: each release waits for the GPU).
     pub(crate) last_eviction: Option<std::time::Instant>,
+    /// Where the eye was a frame ago (x, z), and when it last jumped across the land.
+    pub(crate) eye_was: Option<[f32; 2]>,
+    pub(crate) jumped: Option<std::time::Instant>,
+    /// Palette sources (trees, plants) no ground in the world grows, since when; and when that was last looked at.
+    pub(crate) palette_cold: HashMap<PathBuf, std::time::Instant>,
+    pub(crate) palette_checked: Option<std::time::Instant>,
+    /// The models of the loaded cells and where each is shown (`SOMNIUM_LEVELS_NEAR`), by canonical source; the ones
+    /// being read for it; the ones to read next, the nearest last; when and from where the list was last gone through,
+    /// and whether it is to be again though the eye stands still.
+    pub(crate) levels: HashMap<PathBuf, LevelModel>,
+    pub(crate) level_reads: HashMap<PathBuf, LevelRead>,
+    pub(crate) level_queue: Vec<PathBuf>,
+    pub(crate) levels_eye: Option<glam::Vec3>,
+    pub(crate) levels_again: bool,
+    pub(crate) levels_checked: Option<std::time::Instant>,
+    pub(crate) levels_released: Option<std::time::Instant>,
+    /// Models some of whose meshes did not fit the geometry pool ([`Short`]), uploaded again once they do.
+    pub(crate) short: HashMap<PathBuf, Short>,
     /// Cell index -> the renderer terrains its tiles hold.
     pub(crate) cell_terrains: HashMap<usize, Vec<TerrainSlot>>,
     /// Terrains retired with their cells, kept for the next tile of the same shape.
@@ -717,6 +749,173 @@ impl Drop for ReadTurn<'_> {
 
 /// How long a streamed mesh no loaded cell uses stays uploaded (coming back soon costs nothing).
 pub(crate) const COLD_SECONDS: u64 = 30;
+
+/// `SOMNIUM_POOL_KEEP_FREE`: the share of the geometry pool, in percent, under which cold meshes no longer wait their
+/// `COLD_SECONDS`. 0 (the default) never hurries them.
+pub(crate) static POOL_KEEP_FREE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("SOMNIUM_POOL_KEEP_FREE").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(0).min(50)
+});
+
+/// A model of the loaded cells: the nodes they draw, and every place it is shown at.
+#[derive(Default)]
+pub(crate) struct LevelModel {
+    pub(crate) parts: HashSet<usize>,
+    pub(crate) uses: Vec<LevelUse>,
+    /// It did not read: not asked for again.
+    pub(crate) failed: bool,
+    /// Some use of it has no meshes yet; some use has. Either may say yes too often, never no wrongly.
+    pub(crate) fresh: bool,
+    pub(crate) held: bool,
+}
+
+/// One level of one group that draws a model, or (`from` 0 and `to` infinite) anything of a cell outside a level.
+pub(crate) struct LevelUse {
+    pub(crate) cell: usize,
+    // ponytail: the place the cell gave it; a house carried off in the editor is loaded by its old place until its
+    // cell comes in again.
+    pub(crate) at: glam::Vec3,
+    pub(crate) from: f32,
+    pub(crate) to: f32,
+    /// The parts of it that draw the model, and whether they have its meshes.
+    pub(crate) entities: Vec<Entity>,
+    pub(crate) shown: bool,
+}
+
+pub(crate) type LevelRead = Receiver<Option<(somnium_asset::LoadedScene, somnium_renderer::PreparedScene)>>;
+
+/// Past [`crate::lod_group::LEVELS_NEAR`], how much farther a model stays in the pool.
+pub(crate) const LEVELS_KEEP: f32 = 100.0;
+/// How often at most the models' distances are gone through, after how many metres, and how many are read at once.
+pub(crate) const LEVELS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const LEVELS_STEP: f32 = 8.0;
+pub(crate) const LEVEL_READERS: usize = 8;
+
+/// How far `distance` lies outside a span, metres.
+fn outside(distance: f32, (from, to): (f32, f32)) -> f32 {
+    (from - distance).max(distance - to).max(0.0)
+}
+
+impl LevelModel {
+    /// How far the eye is from the nearest place the model shows at, metres: 0 where it does.
+    pub(crate) fn out(&self, eye: glam::Vec3) -> f32 {
+        let mut nearest = f32::INFINITY;
+        for u in &self.uses {
+            nearest = nearest.min(outside(u.at.distance(eye), (u.from, u.to)));
+            if nearest <= 0.0 {
+                break;
+            }
+        }
+        nearest
+    }
+
+    /// Its meshes are in: the entities that are to be given them.
+    pub(crate) fn show(&mut self) -> Vec<Entity> {
+        (self.fresh, self.held) = (false, true);
+        let mut entities = Vec::new();
+        for level in self.uses.iter_mut().filter(|level| !level.shown) {
+            level.shown = true;
+            entities.extend(level.entities.iter().copied());
+        }
+        entities
+    }
+}
+
+/// The models of a cell's document drawn by levels alone, each with how far the eye is from where it shows
+/// ([`LevelModel::out`]). A model also drawn outside a level, or in a group that hangs under something else, is left
+/// out: it is always wanted.
+#[must_use]
+pub(crate) fn levelled_sources(document: &serde_json::Value, eye: glam::Vec3) -> HashMap<String, f32> {
+    use serde_json::Value;
+    let text = |c: &Value, at: &str| c.pointer(at).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let entities: Vec<&Value> = document.get("entities").and_then(Value::as_array).into_iter().flatten().collect();
+    let by_id: HashMap<&str, usize> =
+        entities.iter().enumerate().filter_map(|(i, e)| Some((e.get("persistent_id")?.as_str()?, i))).collect();
+    let parts: Vec<&Value> = entities.iter().map(|e| e.get("components").unwrap_or(&Value::Null)).collect();
+    let parent = |i: usize| {
+        by_id.get(parts[i].pointer("/somnium.Parent/fields/entity/$entity").and_then(Value::as_str)?).copied()
+    };
+    // Each group's levels in name order.
+    let mut levels: HashMap<usize, Vec<(String, usize)>> = HashMap::new();
+    for i in 0..parts.len() {
+        if let Some(root) = parent(i).filter(|&p| parts[p].get("somnium.LodGroup").is_some()) {
+            levels.entry(root).or_default().push((text(parts[i], "/somnium.Name/fields/value"), i));
+        }
+    }
+    levels.values_mut().for_each(|all| all.sort());
+    let mut found: HashMap<String, Option<f32>> = HashMap::new();
+    for i in 0..parts.len() {
+        let source = text(parts[i], "/somnium.ImportedMesh/fields/source");
+        if source.is_empty() {
+            continue;
+        }
+        let out = (|| {
+            let mut level = i;
+            let root = loop {
+                let up = parent(level)?;
+                if parts[up].get("somnium.LodGroup").is_some() {
+                    break up;
+                }
+                level = up;
+            };
+            let vec3 = |at: &str| serde_json::from_value::<[f32; 3]>(parts[root].pointer(at)?.clone()).ok().map(glam::Vec3::from);
+            let on = parts[root].pointer("/somnium.LodGroup/fields/enabled").and_then(Value::as_bool)?;
+            if !on || parts[root].get("somnium.Parent").is_some() {
+                return None;
+            }
+            let all = &levels[&root];
+            let index = all.iter().position(|&(_, l)| l == level)?;
+            let span = crate::lod_group::span_of(vec3("/somnium.LodGroup/fields/distances")?, index, all.len());
+            Some(outside(vec3("/somnium.Transform/fields/translation")?.distance(eye), span))
+        })();
+        found.entry(source).and_modify(|had| *had = had.zip(out).map(|(a, b)| a.min(b))).or_insert(out);
+    }
+    found.into_iter().filter_map(|(source, out)| Some((source, out?))).collect()
+}
+
+/// Whether a model names the made flame's material: a flame burns however far its level shows, so it is always read.
+pub(crate) fn names_a_flame(path: &std::path::Path) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| {
+        let name = crate::fire::FLAME_MATERIAL.as_bytes();
+        bytes.windows(name.len()).any(|w| w == name)
+    })
+}
+
+/// A model part of which did not fit the geometry pool: what was refused (vertex and index bytes), how often it was
+/// tried, and when it may be tried again.
+pub(crate) struct Short {
+    pub(crate) refused: [u64; 2],
+    pub(crate) tries: u32,
+    pub(crate) next: std::time::Instant,
+}
+
+impl Short {
+    /// Refused again, or for the first time: tried after 5, 10, 20, then every 40 seconds.
+    pub(crate) fn again(last: Option<&Short>, refused: [u64; 2], now: std::time::Instant) -> Self {
+        let tries = last.map_or(0, |last| last.tries + 1);
+        Self { refused, tries, next: now + std::time::Duration::from_secs(5 << tries.min(3)) }
+    }
+
+    /// Whether its turn has come and the pool has twice the room it wanted (free spans lie apart).
+    pub(crate) fn due(&self, extent: [u64; 4], live: (u64, u64), now: std::time::Instant) -> bool {
+        let [vertex, _, index, _] = extent;
+        now >= self.next
+            && vertex.saturating_sub(live.0) >= self.refused[0] * 2
+            && index.saturating_sub(live.1) >= self.refused[1] * 2
+    }
+}
+
+/// Whether less than `keep` percent of the vertex or the index pool is free. `extent` and `live` are
+/// `GeometryPool::extent_bytes` and `live_bytes`.
+pub(crate) fn pool_pressed(extent: [u64; 4], live: (u64, u64), keep: u64) -> bool {
+    let [vertex, _, index, _] = extent;
+    [(vertex, live.0), (index, live.1)].iter().any(|&(size, live)| size.saturating_sub(live) * 100 < size * keep)
+}
+
+/// Whether the eye went farther over the land in one frame than anything travels (a fast travel, not a step or a door
+/// down into a level).
+pub(crate) fn is_jump(was: Option<[f32; 2]>, now: [f32; 2]) -> bool {
+    was.is_some_and(|was| (now[0] - was[0]).hypot(now[1] - was[1]) > 300.0)
+}
 
 /// Most cells read at once.
 pub(crate) const READERS: usize = 4;
@@ -1363,6 +1562,84 @@ mod tests {
     fn method<'a>(source: &'a str, name: &str) -> &'a str {
         let rest = source.split_once(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name} exists")).1;
         &rest[..rest.find("\n    }").unwrap_or(rest.len())]
+    }
+
+    /// A walk, a fall and a door into a level under the land are no jump; the first frame is none; a fast travel is.
+    #[test]
+    fn only_a_fast_travel_is_a_jump() {
+        assert!(!is_jump(None, [-15_482.0, 331.0]));
+        assert!(!is_jump(Some([-15_482.0, 331.0]), [-15_481.8, 331.1]));
+        assert!(!is_jump(Some([-15_482.0, 331.0]), [-15_482.0, 331.0]));
+        assert!(is_jump(Some([-7_495.0, 811.0]), [-15_482.0, 331.0]));
+    }
+
+    #[test]
+    fn cold_meshes_are_hurried_out_only_while_the_pool_is_nearly_full_and_only_when_asked() {
+        // Sunscar's city, 25 Dec 2026: 1,895 of 2,000 MiB vertex and 484 of 640 MiB index is an ordinary walk.
+        let mib = |n: u64| n << 20;
+        let extent = [mib(2000), mib(1999), mib(640), mib(499)];
+        assert!(!pool_pressed(extent, (mib(1895), mib(484)), 5));
+        assert!(pool_pressed(extent, (mib(1901), mib(484)), 5), "vertices");
+        assert!(pool_pressed(extent, (mib(100), mib(609)), 5), "indices");
+        assert!(!pool_pressed(extent, (mib(2000), mib(640)), 0), "off by default");
+    }
+
+    #[test]
+    fn a_far_house_s_near_level_is_left_unread() {
+        let part = |id: &str, parent: &str, name: &str, source: &str| {
+            let mut c = serde_json::json!({"somnium.Name": {"fields": {"value": name}}});
+            if !parent.is_empty() {
+                c["somnium.Parent"] = serde_json::json!({"fields": {"entity": {"$entity": parent}}});
+            }
+            if !source.is_empty() {
+                c["somnium.ImportedMesh"] = serde_json::json!({"fields": {"source": source, "node": 0}});
+            }
+            serde_json::json!({"persistent_id": id, "components": c})
+        };
+        let mut house = part("h", "", "house", "");
+        house["components"]["somnium.LodGroup"] =
+            serde_json::json!({"fields": {"enabled": true, "distances": [70.0, 100_000.0, 0.0]}});
+        house["components"]["somnium.Transform"] = serde_json::json!({"fields": {"translation": [500.0, 0.0, 0.0]}});
+        let document = serde_json::json!({"entities": [
+            house, part("n", "h", "LOD0", ""), part("f", "h", "LOD1", ""), part("w", "n", "wall", "near.gltf"),
+            part("s", "f", "shell", "far.gltf"), part("d", "n", "door", "door.gltf"), part("e", "", "gate", "door.gltf"),
+        ]});
+        let out = levelled_sources(&document, glam::Vec3::ZERO);
+        assert_eq!((out.get("near.gltf"), out.get("far.gltf")), (Some(&430.0), Some(&0.0)));
+        assert_eq!(out.get("door.gltf"), None, "drawn outside a level too: always wanted");
+        assert_eq!(levelled_sources(&document, glam::Vec3::new(460.0, 0.0, 0.0)).get("near.gltf"), Some(&0.0));
+    }
+
+    #[test]
+    fn a_model_is_as_near_as_its_nearest_place_and_gives_out_each_entity_once() {
+        let entity = somnium_ecs::World::new().spawn((crate::Name::new("wall"),));
+        let place = |x: f32, shown: bool| LevelUse {
+            cell: 0,
+            at: glam::Vec3::new(x, 0.0, 0.0),
+            from: 0.0,
+            to: 70.0,
+            entities: vec![entity],
+            shown,
+        };
+        let mut model = LevelModel { uses: vec![place(500.0, false), place(300.0, true)], fresh: true, ..Default::default() };
+        assert_eq!(model.out(glam::Vec3::ZERO), 230.0);
+        assert_eq!(model.out(glam::Vec3::new(460.0, 0.0, 0.0)), 0.0);
+        assert_eq!(model.show(), vec![entity], "only the place that had no meshes");
+        assert!(model.held && !model.fresh && model.show().is_empty());
+    }
+
+    #[test]
+    fn a_model_that_did_not_fit_is_tried_again_once_there_is_room() {
+        let mib = |n: u64| n << 20;
+        let (extent, now) = ([mib(2000), 0, mib(640), 0], std::time::Instant::now());
+        let after = |s: u64| now + std::time::Duration::from_secs(s);
+        let short = Short::again(None, [mib(10), mib(3)], now);
+        assert!(!short.due(extent, (mib(1900), mib(500)), after(4)), "not at once");
+        assert!(short.due(extent, (mib(1900), mib(500)), after(5)));
+        assert!(!short.due(extent, (mib(1985), mib(500)), after(5)), "no vertices free");
+        assert!(!short.due(extent, (mib(1900), mib(636)), after(5)), "no indices free");
+        let again = Short::again(Some(&short), [mib(10), mib(3)], now);
+        assert!(!again.due(extent, (0, 0), after(9)) && again.due(extent, (0, 0), after(10)), "waits longer each time");
     }
 
     #[test]

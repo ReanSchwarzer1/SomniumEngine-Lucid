@@ -40,8 +40,8 @@ fn far_shadow() -> Option<f32> {
 }
 
 /// The far fit only for a perspective view. An orthographic one (the editor's top, front and side tiles) has near and
-/// far quads of one width, so it has no far depth to fit to: `span - CAMERA_NEAR` came out 0 and every cascade matrix
-/// NaN, into the one cascade cache the perspective views share (e84 review #5). It keeps the old constant fit.
+/// far quads of one width, so it has no far depth to fit to: the fit's depth range came out empty and every cascade
+/// matrix NaN, into the one cascade cache the perspective views share (e84 review #5). It keeps the old constant fit.
 fn fitted_far(widening: f32) -> Option<f32> {
     if widening > 1.0 + 1e-3 {
         far_shadow()
@@ -50,18 +50,58 @@ fn fitted_far(widening: f32) -> Option<f32> {
     }
 }
 
-/// The splits and the depth the corner lerp runs over: the camera's own far depth when the slices are fitted to their
-/// depths, [`SHADOW_DISTANCE`] (the old fit, which took the full frustum's far plane to be there) otherwise.
-fn splits_and_span(far_plane: f32, far: Option<f32>) -> ([f32; NUM_CASCADES], f32) {
+/// `SOMNIUM_CASCADE_STEADY=1` (lane engine, 25 Dec 2026): each slice ends at its own split whatever the camera's near
+/// ([`near_half`]; the game's 0.035 m ended the last one at 140 m instead of 400), and each map is centred on a lattice
+/// of its texels fixed in the world ([`snap_to_texels`]), so shadow edges neither end early nor crawl. Off, both are as
+/// they were in e101.
+fn steady_cascades() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SOMNIUM_CASCADE_STEADY").as_deref() == Ok("1"));
+    *ON
+}
+
+/// One point of the camera's frustum, from its NDC position, in world space and f64.
+fn unproject(inv_view_proj: glam::DMat4, x: f64, y: f64, z: f64) -> glam::DVec3 {
+    let v = inv_view_proj * glam::DVec4::new(x, y, z, 1.0);
+    v.truncate() / v.w
+}
+
+/// The camera's own near depth and the depth of its NDC z 0.5 quad (about twice the near), read off its frustum: the
+/// z 0.5 quad lies `half - near` beyond the near one and is wider by `half / near` (1 for an orthographic view), so the
+/// near is that gap over the widening less one. The fit used to take the near to be [`CAMERA_NEAR`] (0.1 m); the
+/// game's is 0.035 m, which ended every slice at about 0.35 of its split, the last at 140 m instead of 400 (e84 review
+/// #4). Never off the far quad: the renderer builds its view_proj in f32, where with a 0.035 m near and a 120 km far
+/// the far plane sits on -1 plus a few ulps, so the far corners came out up to 20% off their depths and moved as the
+/// view turned (the review of 286cf86): the slices, the sphere radius and the texel size changed on nearly every frame
+/// of a pan, and the shadows swam. The near and z 0.5 quads are well conditioned. In f64: the near quad is a few
+/// centimetres wide and may be kilometres from the origin.
+fn near_half(inv_view_proj: glam::DMat4) -> (f64, f64) {
+    let (n0, n1) = (unproject(inv_view_proj, -1.0, 0.0, 0.0), unproject(inv_view_proj, 1.0, 0.0, 0.0));
+    let (h0, h1) = (unproject(inv_view_proj, -1.0, 0.0, 0.5), unproject(inv_view_proj, 1.0, 0.0, 0.5));
+    let widening = h0.distance(h1) / n0.distance(n1).max(1e-12);
+    let near = ((h0 + h1) * 0.5).distance((n0 + n1) * 0.5) / (widening - 1.0).max(1e-9);
+    (near, near * widening)
+}
+
+/// The frustum's cross-section at `depth`: each corner on its ray through the near and z 0.5 quads, carried out in f64
+/// and only then made f32 (in f32 those two quads' corners, 3.5 cm apart 16 km out, are 2 mm coarse: a 6% error in
+/// the ray's direction, 24 m at 400 m).
+fn slice_quad(inv_view_proj: glam::DMat4, near: f64, half: f64, depth: f32) -> [Vec3; 4] {
+    let t = (f64::from(depth) - near) / (half - near);
+    [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| {
+        let a = unproject(inv_view_proj, x, y, 0.0);
+        (a + (unproject(inv_view_proj, x, y, 0.5) - a) * t).as_vec3()
+    })
+}
+
+/// The splits: the third ends at [`SHADOW_DISTANCE`] and the last at `far` when the slices are fitted to their depths.
+fn splits_for(far: Option<f32>) -> [f32; NUM_CASCADES] {
     let mut splits = compute_pss_splits(CAMERA_NEAR, SHADOW_DISTANCE);
-    match far {
-        Some(f) => {
-            splits[2] = SHADOW_DISTANCE;
-            splits[3] = f;
-            (splits, far_plane)
-        }
-        None => (splits, SHADOW_DISTANCE),
+    if let Some(f) = far {
+        splits[2] = SHADOW_DISTANCE;
+        splits[3] = f;
     }
+    splits
 }
 
 /// Extra caster depth on both sides of a cascade receiver slab.
@@ -105,12 +145,29 @@ impl Default for CascadeData {
 /// * `light_dir` — World-space direction *toward* the light, normalized.
 /// * `inv_view_proj` — Inverse of the camera's (proj × view) matrix.
 pub fn compute_cascades(light_dir: Vec3, inv_view_proj: glam::DMat4) -> [CascadeData; NUM_CASCADES] {
-    // Full frustum corners in world space (NDC z ∈ [0, 1] for wgpu).
+    cascades_for(light_dir, inv_view_proj, steady_cascades())
+}
+
+fn cascades_for(light_dir: Vec3, inv_view_proj: glam::DMat4, steady: bool) -> [CascadeData; NUM_CASCADES] {
+    let (near, half) = near_half(inv_view_proj);
+    // The old fit (not `steady`, an orthographic view, or `SOMNIUM_SHADOW_FAR=0`): fractions of the full frustum from
+    // CAMERA_NEAR to `span`, lerped between its near and far corners (NDC z ∈ [0, 1] for wgpu), exactly as before.
     let full_corners = frustum_corners_world(inv_view_proj);
     // The camera's far depth: a frustum's far quad is wider than its near quad by far / near.
     let widening = full_corners[4].distance(full_corners[5]) / full_corners[0].distance(full_corners[1]).max(1e-12);
-    let far_plane = CAMERA_NEAR * widening;
-    let (splits, span) = splits_and_span(far_plane, fitted_far(widening));
+    let far = fitted_far(if steady { (half / near) as f32 } else { widening });
+    let splits = splits_for(far);
+    let span = if far.is_some() { CAMERA_NEAR * widening } else { SHADOW_DISTANCE };
+    let steady_fit = steady && far.is_some();
+    let quad = |depth: f32| -> [Vec3; 4] {
+        if steady_fit {
+            slice_quad(inv_view_proj, near, half, depth)
+        } else {
+            let t = (depth - CAMERA_NEAR) / (span - CAMERA_NEAR);
+            std::array::from_fn(|k| full_corners[k].lerp(full_corners[k + 4], t))
+        }
+    };
+    let lo = if steady_fit { near as f32 } else { CAMERA_NEAR };
 
     let up = if light_dir.dot(Vec3::Y).abs() > 0.99 {
         Vec3::Z
@@ -121,21 +178,13 @@ pub fn compute_cascades(light_dir: Vec3, inv_view_proj: glam::DMat4) -> [Cascade
     let mut cascades = [CascadeData::default(); NUM_CASCADES];
 
     for i in 0..NUM_CASCADES {
-        let near_depth = if i == 0 { CAMERA_NEAR } else { splits[i - 1] };
+        let near_depth = if i == 0 { lo } else { splits[i - 1] };
         let far_depth = splits[i];
+        let (a, b) = (quad(near_depth), quad(far_depth));
+        let corners = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
 
-        // Lerp t values: fraction of the corners' [NEAR..span] depth range.
-        let near_t = (near_depth - CAMERA_NEAR) / (span - CAMERA_NEAR);
-        let far_t = (far_depth - CAMERA_NEAR) / (span - CAMERA_NEAR);
-
-        let (view_proj, world_center, texel_size) = cascade_vp(
-            light_dir,
-            up,
-            &full_corners,
-            near_t,
-            far_t,
-            super::CASCADE_SIZE as f32,
-        );
+        let (view_proj, world_center, texel_size) =
+            cascade_vp(light_dir, up, &corners, super::CASCADE_SIZE as f32, steady);
         cascades[i].view_proj = view_proj;
         cascades[i].split_depth = far_depth;
         cascades[i].world_center = world_center;
@@ -181,38 +230,15 @@ fn frustum_corners_world(inv_view_proj: glam::DMat4) -> [Vec3; 8] {
 ///
 /// Uses a bounding sphere for stability (avoids scale changes on camera rotation)
 /// and snaps the sphere center to the texel grid to eliminate shadow shimmer.
+///
+/// `all_corners`: the sub-frustum's near quad, then its far quad.
 fn cascade_vp(
     light_dir: Vec3,
     up: Vec3,
-    full_corners: &[Vec3; 8],
-    near_t: f32,
-    far_t: f32,
+    all_corners: &[Vec3; 8],
     cascade_resolution: f32,
+    steady: bool,
 ) -> (Mat4, Vec3, f32) {
-    // Sub-frustum corners by linear interpolation between near and far full-frustum corners.
-    let near_corners: [Vec3; 4] = [
-        full_corners[0].lerp(full_corners[4], near_t),
-        full_corners[1].lerp(full_corners[5], near_t),
-        full_corners[2].lerp(full_corners[6], near_t),
-        full_corners[3].lerp(full_corners[7], near_t),
-    ];
-    let far_corners: [Vec3; 4] = [
-        full_corners[0].lerp(full_corners[4], far_t),
-        full_corners[1].lerp(full_corners[5], far_t),
-        full_corners[2].lerp(full_corners[6], far_t),
-        full_corners[3].lerp(full_corners[7], far_t),
-    ];
-    let all_corners: [Vec3; 8] = [
-        near_corners[0],
-        near_corners[1],
-        near_corners[2],
-        near_corners[3],
-        far_corners[0],
-        far_corners[1],
-        far_corners[2],
-        far_corners[3],
-    ];
-
     // Bounding sphere center and radius.
     let center = all_corners.iter().copied().fold(Vec3::ZERO, |a, c| a + c) / 8.0;
     let radius = all_corners
@@ -231,27 +257,46 @@ fn cascade_vp(
     // axial extent cannot exceed the bounding-sphere radius. Extend the light
     // slab explicitly so low-sun terrain casters remain inside it.
     let back = radius * 2.0 + CASTER_DEPTH_EXTENSION;
-    let light_eye = center + light_dir * back;
-    let light_view = Mat4::look_at_rh(light_eye, center, up);
 
-    // Texel snapping: round the center's x,y in light view space to the texel grid.
-    let texel_size = 2.0 * radius / cascade_resolution;
-    let center_ls = light_view.transform_point3(center);
-    let snapped_x = (center_ls.x / texel_size).floor() * texel_size;
-    let snapped_y = (center_ls.y / texel_size).floor() * texel_size;
-    let offset_x = snapped_x - center_ls.x;
-    let offset_y = snapped_y - center_ls.y;
-
-    // Orthographic projection in [0,1] depth range (wgpu z convention).
-    let left = -radius + offset_x;
-    let right = radius + offset_x;
-    let bottom = -radius + offset_y;
-    let top = radius + offset_y;
-    let near = 0.0_f32;
     let far = back + radius * 2.0 + CASTER_DEPTH_EXTENSION;
 
-    let light_proj = ortho_rh_zo(left, right, bottom, top, near, far);
+    if !steady {
+        // As in e101: the centre rounded in the light view built around the centre itself.
+        let light_view = Mat4::look_at_rh(center + light_dir * back, center, up);
+        let texel_size = 2.0 * radius / cascade_resolution;
+        let center_ls = light_view.transform_point3(center);
+        let offset_x = (center_ls.x / texel_size).floor() * texel_size - center_ls.x;
+        let offset_y = (center_ls.y / texel_size).floor() * texel_size - center_ls.y;
+        let light_proj =
+            ortho_rh_zo(-radius + offset_x, radius + offset_x, -radius + offset_y, radius + offset_y, 0.0, far);
+        return (light_proj * light_view, center, texel_size);
+    }
+
+    // Texel snapping: the light view is centred on a lattice point of whole texels fixed in the world, in its own axes,
+    // so as the camera moves or turns the map's texels stay put on the ground and shadow edges do not crawl. It used to
+    // round the centre in the light view built around the centre itself, where it always sits at (0, 0) give or take
+    // rounding: the snap did nothing, or jumped a texel on the rounding's sign (17 Dec). The map spans one texel more
+    // than the sphere on each side, so the snap never leaves the sphere's rim outside it.
+    let texel_size = 2.0 * radius / (cascade_resolution - 2.0);
+    let half = radius + texel_size;
+    let snapped = snap_to_texels(center, light_dir, up, texel_size);
+    let light_view = Mat4::look_at_rh(snapped + light_dir * back, snapped, up);
+
+    // Orthographic projection in [0,1] depth range (wgpu z convention).
+    let light_proj = ortho_rh_zo(-half, half, -half, half, 0.0, far);
     (light_proj * light_view, center, texel_size)
+}
+
+/// `center` moved onto the world's lattice of `texel` squares across the light, in the axes `Mat4::look_at_rh` gives a
+/// light view looking along `-light_dir` with `up` (so the cache's snapped cells are these squares too). In f64:
+/// kilometres out, f32 is millimetres coarse, a tenth of a near cascade's texel.
+fn snap_to_texels(center: Vec3, light_dir: Vec3, up: Vec3, texel: f32) -> Vec3 {
+    let f = -light_dir.as_dvec3().normalize();
+    let s = f.cross(up.as_dvec3()).normalize();
+    let u = s.cross(f);
+    let (c, t) = (center.as_dvec3(), f64::from(texel));
+    let snap = |axis: glam::DVec3| ((c.dot(axis) / t).floor() * t - c.dot(axis)) * axis;
+    (c + snap(s) + snap(u)).as_vec3()
 }
 
 /// Right-handed orthographic projection mapping z to [0, 1] (wgpu depth convention).
@@ -276,21 +321,81 @@ fn ortho_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32
 mod far_shadow_tests {
     use super::*;
 
-    /// With the game's 120 km far plane, each cascade's slice now ends at its own split, and the old fit is kept
-    /// behind `SOMNIUM_SHADOW_FAR=0`.
+    /// The view_proj as the renderer builds it: in f32, absolute, the game's 120 km far plane, then inverted in f64.
+    fn game_inverse(eye: Vec3, forward: Vec3, near: f32) -> glam::DMat4 {
+        let proj = Mat4::perspective_rh(55f32.to_radians(), 16.0 / 9.0, near, 120_000.0);
+        (proj * Mat4::look_at_rh(eye, eye + forward, Vec3::Y)).as_dmat4().inverse()
+    }
+
+    /// Each cascade's slice ends at its own split, every corner of it, at hello_engine's 0.1 m near and at the game's
+    /// 0.035 m (review #4: there they ended at about 0.35 of it), from an eye 16 km out; the old fit is kept behind
+    /// `SOMNIUM_SHADOW_FAR=0`.
     #[test]
     fn slices_end_at_their_splits() {
-        let proj = glam::DMat4::perspective_rh(55f64.to_radians(), 16.0 / 9.0, 0.1, 120_000.0);
-        let corners = frustum_corners_world(proj.inverse());
-        let far_plane = CAMERA_NEAR * corners[4].distance(corners[5]) / corners[0].distance(corners[1]);
-        assert!((far_plane - 120_000.0).abs() < 120.0, "{far_plane}");
-        let (splits, span) = splits_and_span(far_plane, Some(400.0));
-        assert_eq!((splits[2], splits[3]), (SHADOW_DISTANCE, 400.0));
-        let t = (splits[3] - CAMERA_NEAR) / (span - CAMERA_NEAR);
-        let depth = -corners[0].lerp(corners[4], t).z;
-        assert!((depth - 400.0).abs() < 1.0, "{depth}");
-        let (old, old_span) = splits_and_span(far_plane, None);
-        assert_eq!((old, old_span), (compute_pss_splits(CAMERA_NEAR, SHADOW_DISTANCE), SHADOW_DISTANCE));
+        let eye = Vec3::new(-15_982.0, 240.0, -1_044.0);
+        let forward = Vec3::new(0.6, -0.05, 0.8).normalize();
+        for near in [0.1f32, 0.035] {
+            let inv = game_inverse(eye, forward, near);
+            let (n, half) = near_half(inv);
+            assert!((n - f64::from(near)).abs() < f64::from(near) * 0.05, "near {near}: read as {n}");
+            let splits = splits_for(fitted_far((half / n) as f32).map(|_| 400.0));
+            assert_eq!((splits[2], splits[3]), (SHADOW_DISTANCE, 400.0));
+            for s in splits {
+                for corner in slice_quad(inv, n, half, s) {
+                    let depth = (corner - eye).dot(forward);
+                    assert!((depth - s).abs() < s * 1e-3 + 0.01, "near {near}: split {s}, a corner at {depth}");
+                }
+            }
+        }
+        assert_eq!(splits_for(None), compute_pss_splits(CAMERA_NEAR, SHADOW_DISTANCE));
+    }
+
+    /// Through a slow pan (3 degrees in 0.01 degree steps, 16 km out, the game's near) each cascade keeps its sphere,
+    /// so its texel size, give or take the radius's 1/16 m rounding: read off the f32 far quad, cascade 3's radius took
+    /// 178 values in the same pan and its slices ended up to 6% off their splits, so the shadows swam as the view
+    /// turned (the review of 286cf86, 17 Dec).
+    #[test]
+    fn the_fit_holds_still_through_a_pan() {
+        let eye = Vec3::new(-15_982.0, 240.0, -1_044.0);
+        let light = Vec3::new(0.5, 0.3, -0.4).normalize();
+        let mut texels: [Vec<f32>; NUM_CASCADES] = Default::default();
+        for k in 0..300 {
+            let (yaw, pitch) = ((52.5 + 0.01 * k as f32).to_radians(), (-3f32).to_radians());
+            let forward = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
+            for (i, c) in cascades_for(light, game_inverse(eye, forward, 0.035), true).iter().enumerate() {
+                texels[i].push(c.texel_size);
+            }
+        }
+        for (i, t) in texels.iter_mut().enumerate() {
+            t.sort_by(f32::total_cmp);
+            t.dedup();
+            assert!(t.len() <= 2, "cascade {i} took {} texel sizes: {t:?}", t.len());
+        }
+    }
+
+    /// Each cascade's map is centred on the world's lattice of its texels, wherever the camera stands and looks, so
+    /// its texels stay put on the ground as the camera moves (17 Dec: the snap was a no-op, so they crawled with it).
+    #[test]
+    fn texels_stay_put_on_the_ground() {
+        let light = Vec3::new(0.5, 0.3, -0.4).normalize();
+        let f = -light.as_dvec3();
+        let s = f.cross(glam::DVec3::Y).normalize();
+        let u = s.cross(f);
+        let eye = Vec3::new(-15_982.0, 240.0, -1_044.0);
+        for (step, turn) in [(0.0, 0.0), (0.3, 0.4), (1.7, 0.9), (4.1, 2.3)] {
+            let yaw = (52.5f32 + turn).to_radians();
+            let inv = game_inverse(eye + Vec3::new(step, 0.0, -0.6 * step), Vec3::new(yaw.sin(), -0.05, yaw.cos()), 0.035);
+            for (i, c) in cascades_for(light, inv, true).iter().enumerate() {
+                let middle = c.view_proj.as_dmat4().inverse().project_point3(glam::DVec3::new(0.0, 0.0, 0.5));
+                for axis in [s, u] {
+                    let n = middle.dot(axis) / f64::from(c.texel_size);
+                    assert!((n - n.round()).abs() < 0.15, "cascade {i}: the map's middle {n} texels along an axis");
+                }
+            }
+        }
+        let snapped = snap_to_texels(Vec3::new(-15_700.3, 231.7, -820.9), light, Vec3::Y, 0.4375);
+        let d = snapped.as_dvec3() - glam::DVec3::new(-15_700.3, 231.7, -820.9);
+        assert!(d.dot(f).abs() < 2e-3 && d.dot(s).abs() < 0.4375 && d.dot(u).abs() < 0.4375, "moved {d}");
     }
 
     /// An orthographic view (the editor's top, front and side tiles) gets finite cascades, the old fit's (review #5:

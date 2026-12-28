@@ -27,7 +27,7 @@ pub struct SkinPass {
     layout: wgpu::BindGroupLayout,
     /// One `mat4x4<f32>` per joint per instance.
     palettes: wgpu::Buffer,
-    /// Per-vertex bindings, parallel to the pool's vertices.
+    /// Per-vertex bindings of the registered meshes, packed end to end.
     skin_vertices: wgpu::Buffer,
     /// What to skin and where to put it.
     instances: wgpu::Buffer,
@@ -38,6 +38,7 @@ pub struct SkinPass {
     instance_capacity: usize,
     skin_vertex_capacity: usize,
     retained_bindings: Vec<SkinVertex>,
+    slots: Slots,
     /// Size of the pool buffer the current bind group was built against.
     ///
     /// `GeometryPool` reallocates when it grows, and a bind group holding the
@@ -122,16 +123,16 @@ impl SkinPass {
             instance_capacity: Self::INITIAL_CAPACITY,
             skin_vertex_capacity: Self::INITIAL_CAPACITY,
             retained_bindings: Vec::new(),
+            slots: Slots::default(),
             bound_pool_size: None,
         }
     }
 
     /// Upload a mesh's per-vertex bindings, once at bind time.
     ///
-    /// `pool_offset` is the vertex offset the mesh's *rest* vertices live at,
-    /// because the shader indexes `skin_vertices` with the same index it uses
-    /// for the pool — one array, parallel to the whole pool, rather than one
-    /// per mesh with an extra indirection.
+    /// `pool_offset` is the vertex offset the mesh's *rest* vertices live at: what its instances are known by. The
+    /// bindings themselves are packed (27 Dec 2026): parallel to the whole pool, one character registered behind a
+    /// gigabyte of world cost 512 MB for his 16.
     pub fn upload_bindings(
         &mut self,
         device: &wgpu::Device,
@@ -139,7 +140,8 @@ impl SkinPass {
         pool_offset: u32,
         bindings: &[somnium_anim::SkinBinding],
     ) {
-        let end = pool_offset as usize + bindings.len();
+        let start = self.slots.place(pool_offset, bindings.len() as u32) as usize;
+        let end = start + bindings.len();
         self.retained_bindings.resize(
             end.max(self.retained_bindings.len()),
             SkinVertex::pack(somnium_anim::SkinBinding {
@@ -147,7 +149,7 @@ impl SkinPass {
                 weights: [0.0; 4],
             }),
         );
-        for (out, binding) in self.retained_bindings[pool_offset as usize..end]
+        for (out, binding) in self.retained_bindings[start..end]
             .iter_mut()
             .zip(bindings)
         {
@@ -165,8 +167,8 @@ impl SkinPass {
             (0, &self.retained_bindings[..])
         } else {
             (
-                pool_offset as usize,
-                &self.retained_bindings[pool_offset as usize..end],
+                start,
+                &self.retained_bindings[start..end],
             )
         };
         queue.write_buffer(
@@ -225,7 +227,9 @@ impl SkinPass {
         }
 
         queue.write_buffer(&self.palettes, 0, bytemuck::cast_slice(&matrices));
-        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
+        let placed: Vec<SkinInstance> =
+            instances.iter().map(|i| SkinInstance { bindings: self.slots.start(i.rest_offset), ..*i }).collect();
+        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&placed));
 
         if self.bound_pool_size != Some(pool.size()) {
             self.bind_group = None;
@@ -273,6 +277,47 @@ impl SkinPass {
     }
 }
 
+/// Where each rest mesh's bindings lie in the packed buffer, by its span in the geometry pool.
+#[derive(Default)]
+struct Slots {
+    /// Rest offset, vertex count, start, room.
+    used: Vec<(u32, u32, u32, u32)>,
+    /// Start and room of slots whose mesh is gone.
+    free: Vec<(u32, u32)>,
+    end: u32,
+}
+
+impl Slots {
+    /// Room for the bindings of the `count` vertices at `rest`: that mesh's own if it is known, a gone one's, or new.
+    /// A known mesh this one overlaps in the pool is gone: its span has been given away.
+    fn place(&mut self, rest: u32, count: u32) -> u32 {
+        if let Some(own) = self.used.iter().find(|u| (u.0, u.1) == (rest, count)) {
+            return own.2;
+        }
+        let free = &mut self.free;
+        self.used.retain(|&(r, n, start, room)| {
+            let gone = r < rest + count && rest < r + n;
+            if gone {
+                free.push((start, room));
+            }
+            !gone
+        });
+        // ponytail: the smallest that fits, never split or joined; the whole stays under the pool's own size.
+        let fit = (0..self.free.len()).filter(|&i| self.free[i].1 >= count).min_by_key(|&i| self.free[i].1);
+        let (start, room) = fit.map(|i| self.free.swap_remove(i)).unwrap_or_else(|| {
+            let start = self.end;
+            self.end += count;
+            (start, count)
+        });
+        self.used.push((rest, count, start, room));
+        start
+    }
+
+    fn start(&self, rest: u32) -> u32 {
+        self.used.iter().find(|u| u.0 == rest).map_or(0, |u| u.2)
+    }
+}
+
 fn storage_buffer<T>(device: &wgpu::Device, label: &str, elements: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -292,4 +337,20 @@ fn empty_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         label: Some("Skin empty group 0"),
         entries: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slots;
+
+    #[test]
+    fn bindings_are_packed_and_a_gone_mesh_gives_its_room_back() {
+        let mut slots = Slots::default();
+        assert_eq!(slots.place(33_000_000, 1000), 0, "far back in the pool, first in the buffer");
+        assert_eq!(slots.place(5_000, 200), 1000);
+        assert_eq!(slots.place(33_000_000, 1000), 0, "the same mesh again keeps its place");
+        // Another mesh now lies over the first one's span: its room is used again.
+        assert_eq!(slots.place(33_000_500, 900), 0);
+        assert_eq!((slots.start(33_000_500), slots.start(5_000), slots.end), (0, 1000, 1200));
+    }
 }

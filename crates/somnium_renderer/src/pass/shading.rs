@@ -273,7 +273,7 @@ pub struct ShadingPass {
     vertex_tangents: wgpu::Buffer,
     /// Where the finished surface goes while the path tracer runs (bindings 31-33).
     path_surface: [wgpu::TextureView; 3],
-    /// Snow lying on surfaces (snow.wgsl's `SnowParams`, binding 34): 96 bytes, all zero when there is none.
+    /// Snow lying on surfaces (snow.wgsl's `SnowParams`, binding 34): 128 bytes, all zero when there is none.
     snow_buffer: wgpu::Buffer,
     /// The local snowline map (snow.wgsl, binding 35): f32 metres row by row, one cell when there is none. A storage
     /// buffer, not a texture: the fragment stage already holds the device's 16 sampled textures.
@@ -778,7 +778,7 @@ impl ShadingPass {
         // Snow lying on surfaces (binding 34): created zeroed, so the layer starts off.
         let snow_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Snow Params"),
-            size: 96,
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -830,7 +830,7 @@ impl ShadingPass {
 
         // MORROWIND-C: composition is declared in `shading.wgsl` and
         // resolved by `somnium_shader`; this site no longer knows the order.
-        let mut defines = crate::shaders::define::DREAMS_STF;
+        let mut defines = crate::shaders::define::DREAMS_STF.with(crate::shaders::define::surface());
         if local_shadow_tlas.is_some() {
             defines = defines.with(crate::shaders::define::LOCAL_SHADOWS);
         }
@@ -1862,8 +1862,9 @@ impl ShadingPass {
 
     /// Snow lying on surfaces (snow.wgsl's `SnowParams`): (on, snowline m, full-cover m, cos of the slope limit),
     /// (shade bias, cos of the bare slope, age, -), (toward the sun, metres per pixel per metre), (wind x, wind z,
-    /// scour, -), the snowline map's (x0, z0, 1 / cell, on) and (width, height, -, -). All zero turns it off.
-    pub fn set_snow(&self, queue: &wgpu::Queue, snow: &[f32; 24]) {
+    /// scour, -), the snowline map's (x0, z0, 1 / cell, on) and (width, height, metres away, -), and what the weather
+    /// laid down (`snow_map::Fallen::words`). All zero turns it off.
+    pub fn set_snow(&self, queue: &wgpu::Queue, snow: &[f32; 32]) {
         queue.write_buffer(&self.snow_buffer, 0, bytemuck::cast_slice(snow));
     }
 
@@ -1964,8 +1965,8 @@ impl ShadingPass {
     /// the volume's range and lays over the sky. At or under the fog's base (zero, the default) there is no top, and
     /// the sky and the far land are fogged as they always were: the sky not at all. With them the aerosols' factor
     /// (`Renderer::aerosol`, 1 as the constants are written), on the air's Mie extinction past the volume's range.
-    pub fn set_fog_top(&self, queue: &wgpu::Queue, top: f32, softness: f32, aerosol: f32) {
-        queue.write_buffer(&self.volumetric_range, 16, bytemuck::bytes_of(&[top, softness, aerosol, 0.0]));
+    pub fn set_fog_top(&self, queue: &wgpu::Queue, top: f32, softness: f32, aerosol: f32, dust: f32) {
+        queue.write_buffer(&self.volumetric_range, 16, bytemuck::bytes_of(&[top, softness, aerosol, dust]));
     }
 
     pub fn set_lighting_extra(&self, queue: &wgpu::Queue, params: [f32; 4]) {
@@ -1975,7 +1976,116 @@ impl ShadingPass {
 
 #[cfg(test)]
 mod tests {
-    use super::ShadingSpec;
+    use super::{ShadingPass, ShadingSpec};
+    #[path = "../../../../tests/support/gpu.rs"]
+    mod gpu;
+
+    /// The pass's own layout and shader on a device asked for exactly what the game asks. On 18 Dec 2026 two builds
+    /// passed every test and stopped at start: the layout had one buffer more than the device was asked for.
+    #[test]
+    #[ignore = "Requires a graphics adapter; run before any engine candidate"]
+    fn the_real_layout_takes_every_shading_variant_on_the_device_the_game_asks_for() {
+        use crate::{context, shaders::define};
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = gpu::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .unwrap();
+        let info = adapter.get_info();
+        let traced = adapter.features().contains(context::RAY_TRACING_FEATURES)
+            && context::ray_query_compiler_is_safe(info.backend, info.vendor, &info.driver, &info.driver_info);
+        let mut features = (wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+            | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY
+            | wgpu::Features::PRIMITIVE_INDEX
+            | context::GPU_DRIVEN_FEATURES
+            | context::SHADER_F16_FEATURES
+            | context::SUBGROUP_FEATURES)
+            & adapter.features();
+        if traced {
+            features |= context::RAY_TRACING_FEATURES;
+        }
+        // An error nobody catches panics in wgpu, so building is the check.
+        let (device, _queue) = gpu::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: context::asked_limits(&adapter, traced),
+            // SAFETY: the same acknowledgement as `context.rs`, for the same feature.
+            experimental_features: if traced {
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 65536, usage, mapped_at_creation: false })
+        };
+        let both = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let view = |format, dimension, usage| {
+            use wgpu::{TextureDimension as D, TextureViewDimension as V};
+            let (layers, texture) = match dimension {
+                V::Cube => (6, D::D2),
+                V::D3 => (4, D::D3),
+                _ => (1, D::D2),
+            };
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: layers },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: texture,
+                    format,
+                    usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), ..Default::default() })
+        };
+        use wgpu::{TextureFormat as F, TextureUsages as U, TextureViewDimension as V};
+        let colour = view(F::Rgba16Float, V::D2, U::STORAGE_BINDING);
+        let layers = view(F::Rgba16Float, V::D2Array, U::empty());
+        let volume = view(F::Rgba16Float, V::D3, U::empty());
+        let cube = view(F::Rgba16Float, V::Cube, U::empty());
+        let ids = view(F::Rg32Uint, V::D2, U::empty());
+        let depth = view(F::Depth32Float, V::D2, U::RENDER_ATTACHMENT);
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let compare = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let tlas = traced.then(|| {
+            device.create_tlas(&wgpu::CreateTlasDescriptor {
+                label: None,
+                max_instances: 1,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            })
+        });
+        let pool = crate::bindless::GlobalResourcePool::new(&device, &both, &both, &both, &both, &both, &both, &both);
+        let shaders = crate::shaders::Shaders::new();
+        let mut pass = ShadingPass::new(
+            &device, &shaders, &pool.layout, F::Rgba16Float, &ids, &depth, &compare, &cube, &linear, &colour, &depth,
+            &colour, &layers, &volume, &linear, &colour, &volume, &both, &colour, &both,
+            &crate::pass::decal::DecalGrid::new(&device), &both, tlas.as_ref(), [&colour; 3],
+        );
+        // The plain text, the fullest, and each surface switch alone.
+        let plain = pass.defines;
+        for defines in [plain, plain.with(define::ALL_SURFACE)].into_iter().chain((3..7).map(|bit| plain.with(somnium_shader::Defines::bit(bit)))) {
+            pass.defines = defines;
+            pass.reload(&device, &shaders).unwrap();
+        }
+        // The water and what it mirrors, and the clouds laid over it: the water's stage outgrew the device on 25 Dec 2026.
+        let field = (colour.clone(), both.clone());
+        crate::pass::water::WaterPass::new(&device, &shaders, F::Rgba16Float, 4, 4, &volume, &linear, &both, field.clone());
+        crate::pass::water_reflection::WaterReflectionPass::new(&device, &shaders, &pool.layout, traced, 4, 4, field);
+        crate::pass::clouds::CloudPass::build_over_water(&device, &shaders);
+    }
 
     /// `set_fog_top` writes the second vec4 of `VolumetricRange` (bytes 16..32), whose z the shader reads as the
     /// aerosols' factor at the top of `fs_main`.

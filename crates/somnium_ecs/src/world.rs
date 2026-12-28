@@ -304,6 +304,8 @@ pub struct World {
 #[derive(Default)]
 struct ChangeTicks {
     structure: u64,
+    /// Those of `structure` that were a spawn, a despawn or raw archetype access: what no single type's counter names.
+    rows: u64,
     by_type: Vec<u64>,
     /// Per component type: entities that gained or lost it (spawn, despawn, insert, remove).
     population: Vec<u64>,
@@ -354,6 +356,7 @@ impl World {
     /// Returns the new entity handle.
     pub fn spawn<B: ComponentBundle>(&mut self, bundle: B) -> Entity {
         self.changes.structure += 1;
+        self.changes.rows += 1;
         let entity = self.entities.allocate();
 
         // Build the component set for this bundle.
@@ -396,6 +399,7 @@ impl World {
             return false;
         };
         self.changes.structure += 1;
+        self.changes.rows += 1;
         for id in self.archetypes[loc.archetype_id.raw() as usize].component_set().iter() {
             self.changes.populate(id);
         }
@@ -728,6 +732,7 @@ impl World {
         // Raw column access bypasses `get_mut`, so count it as a change to
         // everything rather than guess what the caller writes.
         self.changes.structure += 1;
+        self.changes.rows += 1;
         self.archetypes.iter_mut().filter(move |arch| {
             arch.component_set().contains_all(required)
                 && (excluded.is_empty() || arch.component_set().contains_none(excluded))
@@ -759,14 +764,16 @@ impl World {
         self.changes.population.get(id.raw() as usize).copied().unwrap_or(0)
     }
 
-    /// One number that moves whenever any of `ids` is written or the world's
-    /// structure changes. Two equal signatures mean none of those components
+    /// One number that moves whenever any of `ids` is written, inserted or
+    /// removed, or an entity comes or goes. Another component's insert or
+    /// removal does not move it (26 Dec 2026: each streamed mesh had every
+    /// transform in the world worked out again). Two equal signatures mean none of those components
     /// was touched in between, so whatever a system derived from them still
     /// holds. The counters only grow, so their sum only grows too.
     #[must_use]
     pub fn change_signature(&self, ids: &[ComponentId]) -> u64 {
-        ids.iter().fold(self.changes.structure, |sum, id| {
-            sum.wrapping_add(self.changes.of(*id))
+        ids.iter().fold(self.changes.rows, |sum, id| {
+            sum.wrapping_add(self.changes.of(*id)).wrapping_add(self.population_tick(*id))
         })
     }
 

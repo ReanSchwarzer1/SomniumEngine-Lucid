@@ -33,6 +33,110 @@ fn sun_hg(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g * g) / (4.0 * 3.14159265 * d * sqrt(d));
 }
 
+/// Crystals in the air round the sun (sky, 26 Dec 2026), lit by `beside` lux: what a ray `ray` gathers from them. A prism
+/// of 60 degrees bends light by no less than its least angle, 22 degrees for ice and 37 for glass, and most by just that: so
+/// a ring, sharp and red inside, fading outward. Ice plates float level, so ice brightens it into two false suns at the
+/// sun's own height, further out the higher it stands. `amount`: above 0 ice, below 0 glass.
+fn crystal_ring(ray: vec3<f32>, sun: vec3<f32>, beside: vec3<f32>, amount: f32) -> vec3<f32> {
+    if amount == 0.0 || amount > 1.5 || sun.y < -0.02 || ray.y < -0.02 {
+        return vec3<f32>(0.0);
+    }
+    let ice = amount > 0.0;
+    let least = select(vec3<f32>(36.6, 37.3, 38.2), vec3<f32>(21.6, 21.95, 22.5), ice);
+    let away = degrees(acos(clamp(dot(ray, sun), -1.0, 1.0)));
+    let out = vec3<f32>(away) - least;
+    let around = atan2(ray.y - sun.y, dot(ray, normalize(vec3<f32>(-sun.z, 0.0, sun.x) + vec3<f32>(1e-5, 0.0, 0.0))));
+    let uneven = 0.8 + 0.12 * sin(around * 3.0 + 1.3) + 0.08 * sin(around * 7.0 + 0.4) + 0.25 * smoothstep(0.7, 1.0, sin(around));
+    let width = select(5.0, 3.2, ice);
+    var light = smoothstep(vec3<f32>(-0.55), vec3<f32>(0.35), out) * exp(-max(out, vec3<f32>(0.0)) / width) * uneven * 1.1;
+    // The prisms send almost nothing inside the least angle: the sky within the ring is a little darker than beyond it.
+    light += 0.10 * smoothstep(0.0, 6.0, out.g) * exp(-max(out.g, 0.0) / 22.0);
+    if ice && sun.y < 0.8 {
+        let flat_ray = normalize(ray.xz + vec2<f32>(1e-5, 0.0));
+        let flat_sun = normalize(sun.xz + vec2<f32>(1e-5, 0.0));
+        let turn = degrees(acos(clamp(dot(flat_ray, flat_sun), -1.0, 1.0))) * sqrt(max(1.0 - sun.y * sun.y, 0.01));
+        let rise = degrees(asin(clamp(ray.y, -1.0, 1.0)) - asin(clamp(sun.y, -1.0, 1.0)));
+        let past = vec3<f32>(turn) - least * (1.0 + 0.35 * sun.y * sun.y);
+        let mock = smoothstep(vec3<f32>(-0.7), vec3<f32>(0.25), past) * (0.8 * exp(-max(past, vec3<f32>(0.0)) / 0.9)
+            + 0.2 * exp(-max(past, vec3<f32>(0.0)) / 5.0));
+        light += 14.0 * mock * exp(-rise * rise / 0.5) * (1.0 - smoothstep(0.55, 0.8, sun.y));
+        // And the plates' faces mirror it all round the sky at its height, faintly.
+        light += 0.22 * exp(-rise * rise / 0.12) * smoothstep(1.0, 8.0, turn);
+    }
+    if !ice {
+        // Splinters that fall lying flat throw the sun up and down, not aside: a faint band of light stands through it.
+        let flat_ray = normalize(ray.xz + vec2<f32>(1e-5, 0.0));
+        let flat_sun = normalize(sun.xz + vec2<f32>(1e-5, 0.0));
+        let turn = degrees(acos(clamp(dot(flat_ray, flat_sun), -1.0, 1.0))) * sqrt(max(1.0 - sun.y * sun.y, 0.01));
+        let rise = degrees(asin(clamp(ray.y, -1.0, 1.0)) - asin(clamp(sun.y, -1.0, 1.0)));
+        light += 0.9 * exp(-turn * turn / 7.0) * exp(-abs(rise) / 14.0) * (1.0 - smoothstep(0.75, 0.95, sun.y));
+    }
+    return beside * light * abs(amount) * 0.06 * smoothstep(-0.02, 0.05, ray.y);
+}
+
+fn hem_noise(at: vec2<f32>) -> f32 {
+    let cell = floor(at);
+    let f = at - cell;
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(sun_hash2(cell), sun_hash2(cell + vec2<f32>(1.0, 0.0)), u.x),
+        mix(sun_hash2(cell + vec2<f32>(0.0, 1.0)), sun_hash2(cell + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}
+
+/// Where curtain `k` hangs `along` km to one side: km out.
+fn hem_fold(along: f32, k: f32, seconds: f32) -> f32 {
+    let wide = hem_noise(vec2<f32>(along / 330.0 + seconds * 0.013, k * 7.3 + seconds * 0.017));
+    let near = hem_noise(vec2<f32>(along / 115.0 - seconds * 0.035, k * 3.1 + 40.0 + seconds * 0.03));
+    let fine = hem_noise(vec2<f32>(along / 40.0 + seconds * 0.06, k * 5.7 + 90.0));
+    return 430.0 + 250.0 * k + 340.0 * (wide - 0.5) + 120.0 * (near - 0.5) + 16.0 * (fine - 0.5);
+}
+
+/// The red night (sky, 26 Dec 2026): the broken conduits' charge lights the air a hundred kilometres up, in curtains
+/// that hang low on the side away from the sun, where ibl_gen.wgsl lays the same light softly for the land. Each is a
+/// thin upright sheet, so the ray meets it at points, not in a volume: every crossing is found along a short way and
+/// lit by its height there: violet at the foot, oxygen's green over it, its red high above, brightest where the sheet
+/// is seen along itself.
+fn night_hem(ray: vec3<f32>, sun: vec3<f32>, seconds: f32, amount: f32) -> vec3<f32> {
+    let sunward = normalize(sun.xz + vec2<f32>(1e-4, 0.0));
+    let out = -dot(ray.xz, sunward);
+    let side = smoothstep(0.12, 0.6, out / max(length(ray.xz), 1e-3));
+    if amount <= 0.0 || ray.y < 0.0 || ray.y > 0.66 || side <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let across = dot(ray.xz, vec2<f32>(-sunward.y, sunward.x));
+    var light = vec3<f32>(0.0);
+    for (var k = 0.0; k < 4.0; k += 1.0) {
+        // The sheet wanders within 240 km of its own distance: along that much of the ray.
+        let first = (190.0 + 250.0 * k) / out;
+        let pace = 40.0 / out;
+        var last = first * out - hem_fold(first * across, k, seconds);
+        for (var i = 1.0; i <= 12.0; i += 1.0) {
+            let far = first + pace * i;
+            let gap = far * out - hem_fold(far * across, k, seconds);
+            if gap * last < 0.0 {
+                let d = far - pace * gap / (gap - last);
+                let up = d * ray.y + d * d / 12742.0;
+                let along = d * across;
+                // How squarely the ray goes through it.
+                let square = clamp(abs(gap - last) / pace, 0.24, 1.0);
+                let rays = hem_noise(vec2<f32>(along / (7.0 + 4.0 * k) + seconds * 0.25, k * 9.0)) * 0.6 + hem_noise(vec2<f32>(along / (19.0 + 6.0 * k) - seconds * 0.17, k * 9.0 + 3.0)) * 0.7;
+                let lively = 0.25 + 1.5 * smoothstep(0.35, 0.8, hem_noise(vec2<f32>(along / 160.0 + seconds * 0.06, k * 4.0 + seconds * 0.05)));
+                let tall = 0.6 + 0.9 * rays;
+                let foot = smoothstep(94.0, 104.0, up);
+                let green = foot * exp(-max(up - 104.0, 0.0) / (17.0 * tall));
+                let red = smoothstep(108.0, 165.0, up) * exp(-max(up - 165.0, 0.0) / (44.0 * tall));
+                let violet = smoothstep(88.0, 97.0, up) * (1.0 - smoothstep(97.0, 108.0, up)) * lively;
+                light += (vec3<f32>(0.13, 1.0, 0.36) * green * 0.9 + vec3<f32>(1.0, 0.055, 0.085) * red * 0.95 + vec3<f32>(0.55, 0.22, 1.0) * violet * 0.35)
+                    * (rays * rays * 1.5 + 0.12) * lively / square;
+            }
+            last = gap;
+        }
+    }
+    // A red veil stands over them, and the thick air low down takes the green first.
+    let veil = vec3<f32>(1.0, 0.06, 0.09) * 0.16 * exp(-pow((ray.y - 0.27) / 0.14, 2.0));
+    let air = exp(-vec3<f32>(0.03, 0.055, 0.10) / (ray.y + 0.03));
+    return (light + veil) * side * air * amount * (1.0 - smoothstep(0.30, 0.66, ray.y));
+}
+
 /// One lane of the wreck: (cover 0..1, dust 0..1) at `p` (degrees from the sun). `angle` its direction, `offset` its
 /// centre line's distance from the sun and `width` its opaque core, degrees; `ragged` how far its edges wander (a share
 /// of the width); `reach` how far its dust trails on its two sides (degrees, along +/- its direction).
@@ -255,6 +359,10 @@ fn low_sun_lift(disc: vec3<f32>, floor_lum: f32) -> f32 {
 /// shards' span on the sky (0 or 2: the 12 Nov design's two degrees). Radiance, cd/m2.
 fn fragmented_sun(dir: vec3<f32>, sun_dir: vec3<f32>, radius: f32, lux: vec3<f32>, beside: vec3<f32>, pole: vec3<f32>,
                   time: f32, variant: i32, floor_lum: f32, span_deg: f32) -> vec3<f32> {
+    // Form 4 is a pass of its own (`star.wgsl`), laid over this sky.
+    if variant == 4 {
+        return vec3<f32>(0.0);
+    }
     let c = dot(dir, sun_dir);
     // Nothing reaches past seven degrees (form 3's trail and glare: nine).
     if c < select(0.99254, 0.98769, variant == 3) {

@@ -120,6 +120,27 @@ pub const MATERIAL_FLAG_FAR_GROUND: u32 = 1 << 6;
 /// GPU grass (`grass.rs`): the grass instance's material. Its "triangles" are blades in the vertex pool, rebuilt by
 /// `grass_pool.wgsl` (`MATERIAL_GRASS`, `(flags & 128u)`) wherever a pass would fetch a mesh's.
 pub const MATERIAL_FLAG_GRASS: u32 = 1 << 7;
+/// Still water in a basin, a well or a trough, drawn as an ordinary model surface. Set as a model is uploaded, from the
+/// material's NAME: it ends in `_water` (`lu_water`, `so_water`; see [`water_flag`]). `snow_deep.wgsl` tests
+/// `(flags & 256u)`: the weather's thin snow, soot and glass do not lie on it; deep winter freezes it and does.
+pub const MATERIAL_FLAG_WATER: u32 = 1 << 8;
+
+/// [`MATERIAL_FLAG_WATER`] for a model's material of this name, or 0.
+#[must_use]
+pub fn water_flag(name: &str) -> u32 {
+    if name.ends_with("_water") { MATERIAL_FLAG_WATER } else { 0 }
+}
+
+/// What a living body is or wears: no snow, soot or glass lies on it as on a roof (it whitened the player's nose, lips
+/// and hair in Craigrannoch, 27 Dec 2026). From the material's NAME, which ends in `_worn` (see [`worn_flag`]);
+/// `shading.wgsl` tests `(flags & 512u)`.
+pub const MATERIAL_FLAG_WORN: u32 = 1 << 9;
+
+/// [`MATERIAL_FLAG_WORN`] for a model's material of this name, or 0.
+#[must_use]
+pub fn worn_flag(name: &str) -> u32 {
+    if name.ends_with("_worn") { MATERIAL_FLAG_WORN } else { 0 }
+}
 
 impl GpuMaterial {
     /// Rebuild the frozen 80-byte runtime payload from an authored material.
@@ -477,6 +498,12 @@ mod material_flag_tests {
         // The shader tests `(flags & 1u) != 0u`; changing this silently makes
         // every double-sided material light from the wrong side.
         assert_eq!(MATERIAL_FLAG_DOUBLE_SIDED, 1);
+        assert_eq!(MATERIAL_FLAG_WATER, 256);
+        for (name, water) in [("lu_water", true), ("so_water", true), ("wp_slate", false), ("damp_water_stain", false), ("water", false)] {
+            assert_eq!(super::water_flag(name) != 0, water, "{name}");
+        }
+        assert_eq!(MATERIAL_FLAG_WORN, 512);
+        assert_eq!((super::worn_flag("caelan_head_worn"), super::worn_flag("worn_steps")), (512, 0));
     }
 
     #[test]

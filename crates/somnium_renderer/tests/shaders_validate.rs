@@ -54,7 +54,7 @@ fn check(label: &str, source: &str) {
 
 /// Resolve a composed root through the same registry the renderer uses.
 fn composed(name: &str) -> String {
-    Shaders::new().source_or_panic(name)
+    Shaders::new().source(name, define::ALL_SURFACE).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 /// **Every composed root validates.**
@@ -80,6 +80,7 @@ fn every_composed_root_validates() {
         "water_reflection.wgsl",
         "census.wgsl",
         "skin_scatter.wgsl",
+        "mesh_blend.wgsl",
         "postprocess.wgsl",
         "game_highlight.wgsl",
         "game_highlight_mask.wgsl",
@@ -90,6 +91,8 @@ fn every_composed_root_validates() {
         "clouds.wgsl",
         // 11 Nov 2026: lightning's channels (Sunscar weather).
         "lightning.wgsl",
+        // 25 Dec 2026: the broken star (Sunscar).
+        "star.wgsl",
         "precipitation.wgsl",
         "atmosphere_lut.wgsl",
         "ibl_gen.wgsl",
@@ -127,7 +130,7 @@ fn every_composed_root_validates() {
 fn the_dreams_stochastic_filter_variant_validates() {
     let shaders = Shaders::new();
     let source = shaders
-        .source("shading.wgsl", define::DREAMS_STF)
+        .source("shading.wgsl", define::DREAMS_STF.with(define::ALL_SURFACE))
         .expect("DREAMS_STF must be a registered variant");
     check("shading.wgsl+DREAMS_STF", &source);
 }
@@ -206,7 +209,7 @@ fn fog_skylight_follows_the_sun_shadow_when_asked() {
     let vol = include_str!("../src/shaders/volumetric.wgsl");
     assert!(vol.contains("if vol.shafts_enabled != 0u || vol.fog_sky_occlusion > 0.0 {"), "lookup gate");
     assert!(vol.contains("sky_vis = mix(1.0, shadow_vis, saturate(vol.fog_sky_occlusion));"));
-    assert!(vol.contains("+ vec3<f32>(fog) * multiscatter * sky_vis * vol.fog_skylight;"), "fog skylight term");
+    assert!(vol.contains("+ tint * tint * fog * multiscatter * sky_vis * vol.fog_skylight;"), "fog skylight term");
 }
 
 /// Phase 24L. The GI pass binds the same `@group(0)` pool the shading pass
@@ -224,7 +227,7 @@ fn the_restir_gi_module_validates() {
 #[test]
 fn practical_shadows_compile_only_for_the_ray_query_variant() {
     let shaders = Shaders::new();
-    let flags = somnium_renderer::shaders::define::DREAMS_STF
+    let flags = define::ALL_SURFACE.with(define::DREAMS_STF)
         .with(somnium_renderer::shaders::define::LOCAL_SHADOWS);
     check("shading+local-shadows", &shaders.source("shading.wgsl", flags).unwrap());
     let portable = shaders.source_or_panic("shading.wgsl");
@@ -240,6 +243,17 @@ fn the_traced_fog_compiles_only_for_the_ray_query_variant() {
     check("volumetric+fog-traced", &traced);
     let portable = shaders.source_or_panic("volumetric.wgsl");
     assert!(!portable.contains("var fog_accel"));
+    assert!(!portable.contains("enable wgpu_ray_query"));
+}
+
+/// `SOMNIUM_SMOKE_ROOFED=1` builds the sprites with the TLAS (pass/particle.rs); without it they are as they were.
+#[test]
+fn the_smoke_that_knows_a_roof_compiles_only_for_the_ray_query_variant() {
+    let shaders = Shaders::new();
+    let traced = shaders.source("particle.wgsl", somnium_renderer::shaders::define::LOCAL_SHADOWS).unwrap();
+    check("particle+roofed", &traced);
+    let portable = shaders.source_or_panic("particle.wgsl");
+    assert!(!portable.contains("var smoke_accel"));
     assert!(!portable.contains("enable wgpu_ray_query"));
 }
 
@@ -317,10 +331,12 @@ fn foliage_wind_is_applied_in_every_pass_that_positions_geometry() {
         assert!(calls >= 1, "{root} never displaces by the wind");
         assert!(source.contains("wind_bend") && source.contains("view.wind"), "{root} reads the material and the view");
     }
-    // Shading displaces all three corners of the reconstructed triangle.
+    // Shading displaces all three corners of the reconstructed triangle, in world metres and from the eye (FROM_EYE).
     let shading = composed("shading.wgsl");
-    for corner in ["p0 += wind_offset(p0", "p1 += wind_offset(p1", "p2 += wind_offset(p2"] {
-        assert!(shading.contains(corner), "shading does not sway {corner}");
+    for n in 0..3 {
+        for line in [format!("let s{n} = wind_offset(p{n}, pivot"), format!("p{n} += s{n};"), format!("vec4<f32>(m{n}, 0.0)).xyz + o + s{n};")] {
+            assert_eq!(shading.matches(&line).count(), 1, "shading does not sway {line}");
+        }
     }
     // Velocity returns to the rest pose at this frame's clock and advances to
     // last frame's.
@@ -488,7 +504,7 @@ fn the_post_params_struct_matches_the_rust_layout() {
     let naga::TypeInner::Struct { members, span } = &ty.inner else {
         panic!("PostParams is not a struct");
     };
-    assert_eq!(*span, 124 * 4, "WGSL size disagrees with POST_PARAM_FLOATS");
+    assert_eq!(*span, (124 + 48) * 4, "WGSL size disagrees with POST_PARAM_FLOATS");
     let offset = |name: &str| {
         members
             .iter()
@@ -713,7 +729,7 @@ fn specular_aa_runs_after_every_normal_and_roughness_writer() {
 fn the_particle_module_validates() {
     check(
         "particle.wgsl",
-        include_str!("../src/shaders/particle.wgsl"),
+        &composed("particle.wgsl"),
     );
 }
 
@@ -883,7 +899,7 @@ fn the_specular_bound_covers_every_light_and_spares_diffuse() {
 
 /// TSUSHIMA-G's perturbation is worth nothing unless it runs before selection.
 ///
-/// A perturbation applied after `terrain_strongest_four` can only wobble an
+/// A perturbation applied after the choice of four can only wobble an
 /// edge the four winners have already drawn. Applied before, it can change
 /// *which* four win, which is what turns an oval into an interlocked boundary.
 /// Both are one line apart in the source and produce pictures that differ only
@@ -893,38 +909,15 @@ fn the_specular_bound_covers_every_light_and_spares_diffuse() {
 fn weight_noise_is_applied_before_strongest_four() {
     let source = composed("shading.wgsl");
 
-    // Inside the painted unpack, not at the call sites: two call sites means
-    // two chances for one to be missed.
-    let unpack = source
-        .find("fn terrain_unpack_splats_painted(")
-        .expect("terrain_unpack_splats_painted is still there");
-    let perturb = source
-        .find("terrain_perturb_weights(tm, &w, local_xz);")
-        .expect("the perturbation call is still inside the painted unpack");
-    let unpack_end = source[unpack..]
-        .find("\n}")
-        .expect("terrain_unpack_splats_painted has a closing brace")
-        + unpack;
-    assert!(
-        perturb > unpack && perturb < unpack_end,
-        "the perturbation left the painted unpack, so a call site can now miss it"
-    );
-
-    // And every caller unpacks before it selects.
-    let mut sites = 0usize;
-    for (at, _) in source.match_indices("terrain_unpack_splats_painted(splat_s, tm, local_xz)") {
-        let select = source[at..]
-            .find("terrain_strongest_four(&weight)")
-            .map(|o| o + at)
-            .expect("a call site that unpacks but never selects");
-        assert!(
-            at < select,
-            "weights are selected before they are perturbed"
-        );
-        sites += 1;
-    }
+    // One function does both, so no call site can choose first: the noise, then the place among the four.
+    let start = source.find("fn terrain_pick_painted(").expect("terrain_pick_painted is still there");
+    let pick = &source[start..start + source[start..].find("\n}").expect("it has a closing brace")];
+    let noise = pick.find("terrain_weight_noise(local_xz, i, scale)").expect("the pick perturbs the weights");
+    let choose = pick.find("let enters = ").expect("the pick chooses the strongest four");
+    assert!(noise < choose, "weights are selected before they are perturbed");
     assert_eq!(
-        sites, 2,
+        source.matches("terrain_pick_painted(splat_s, tm, local_xz)").count(),
+        2,
         "shading.wgsl composes the live and clipmap-generate paths; \
          a third or a missing one means a path changed shape"
     );
@@ -935,7 +928,7 @@ fn weight_noise_is_applied_before_strongest_four() {
 /// This is a memory guard, not a correctness one, and it is worth a test
 /// because the failure is invisible in source and catastrophic at runtime.
 ///
-/// `terrain_perturb_weights` is a `terrain_scan`-iteration loop holding two
+/// The perturbation was a `terrain_scan`-iteration loop holding two
 /// value-noise evaluations, and `terrain_scan` is a compile-time `override`.
 /// Routing `rt_hit.wgsl` through it took NVIDIA's Vulkan driver to **47 GB of
 /// private memory** compiling ReSTIR-GI's `initial_and_temporal`, and the engine
@@ -954,7 +947,7 @@ fn ray_query_terrain_hit_uses_the_bounded_splat_unpack() {
     ] {
         let source = composed(root);
         assert!(
-            !source.contains("fn terrain_perturb_weights("),
+            !source.contains("fn terrain_pick_painted("),
             "{root} still composes the full painted terrain material"
         );
         let start = source
@@ -974,7 +967,7 @@ fn ray_query_terrain_hit_uses_the_bounded_splat_unpack() {
             .join("\n");
         let terrain_hit = terrain_hit.as_str();
         assert!(
-            !terrain_hit.contains("terrain_unpack_splats_painted("),
+            !terrain_hit.contains("terrain_pick_painted("),
             "{root}'s terrain hit calls the perturbing unpack, recreating the \
              47 GB startup compilation."
         );
@@ -1400,7 +1393,7 @@ fn far_ground_wears_the_tiles_far_detail_behind_a_switch_and_both_fade_on_steep_
 /// the engine stopped at start with every test green (18 Dec 2026): the fullest shading variant stays under the ask.
 #[test]
 fn the_shading_pass_binds_no_more_buffers_a_stage_than_the_device_is_asked_for() {
-    let flags = somnium_renderer::shaders::define::DREAMS_STF.with(somnium_renderer::shaders::define::LOCAL_SHADOWS);
+    let flags = define::ALL_SURFACE.with(define::DREAMS_STF).with(somnium_renderer::shaders::define::LOCAL_SHADOWS);
     let source = Shaders::new().source("shading.wgsl", flags).unwrap();
     let module = naga::front::wgsl::parse_str(&source).expect("shading parses");
     let bound = module
@@ -1415,4 +1408,43 @@ fn the_shading_pass_binds_no_more_buffers_a_stage_than_the_device_is_asked_for()
     // What the shader declares (31 by its text on 18 Dec); wgpu counted the 29 the layout shows the fragment stage.
     println!("shading declares {bound} buffers and acceleration structures");
     assert!(bound <= somnium_renderer::context::STAGE_BUFFERS_ASKED, "{bound}");
+}
+
+/// Surface work whose switch is unset is not in the shader's text: tested at run time or by an `override` it still cost
+/// the shading pass up to 4 ms a frame (18 and 22 Dec 2026, split_e89 and split_e90).
+#[test]
+fn surface_work_that_is_off_is_not_in_the_text() {
+    let shaders = Shaders::new();
+    let marks = ["ground_blend_w", "far_grad", "far_detail_level", "cascade_penumbra_shadow", "vertex_tangents: array"];
+    let raster = define::DREAMS_STF.with(define::LOCAL_SHADOWS);
+    for (root, defines) in [("shading.wgsl", raster), ("clipmap_gen.wgsl", somnium_shader::Defines::NONE)] {
+        let off = shaders.source(root, defines).unwrap();
+        check(root, &off);
+        for mark in marks {
+            assert!(!off.contains(mark), "{root} still holds {mark} with its switch off");
+        }
+    }
+    let on = composed("shading.wgsl");
+    for mark in marks {
+        assert!(on.contains(mark), "{mark} is gone from the full shader");
+    }
+    // Each switch alone composes and validates.
+    for bit in 3..7 {
+        check("one switch", &shaders.source("shading.wgsl", somnium_shader::Defines::bit(bit)).unwrap());
+    }
+}
+
+/// `default_sampler` repeats, so a map spanning one terrain tile read at a bare
+/// `splat_uv` blends in the far side of the tile. And the ground's footprint
+/// must not jump by a tile where a pixel quad straddles a border.
+#[test]
+fn whole_tile_maps_are_read_inside_their_own_tile() {
+    let terrain = include_str!("../src/shaders/terrain_material.wgsl");
+    let flat: String = terrain.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!flat.contains("default_sampler, splat_uv"), "a whole-tile map is read across its rim");
+    assert_eq!(flat.matches("default_sampler, terrain_tile_uv(").count(), 6);
+    let shading = include_str!("../src/shaders/shading.wgsl");
+    for d in ["dpdx", "dpdy"] {
+        assert!(shading.contains(&format!("{d}(terrain_xz) + {d}(terrain_materials[tm_idx].terrain_origin)")));
+    }
 }

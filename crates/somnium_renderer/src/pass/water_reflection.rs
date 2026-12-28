@@ -44,6 +44,8 @@ pub struct WaterReflectionPass {
     layout: Option<wgpu::BindGroupLayout>,
     params: Option<wgpu::Buffer>,
     sampler: wgpu::Sampler,
+    /// The clouds' shadow on the ground and its `[centre_x, centre_z, extent, strength]` (cloud_sun.wgsl).
+    cloud_shadow: (wgpu::TextureView, wgpu::Buffer),
     current: Option<(wgpu::Texture, wgpu::TextureView)>,
     history: Option<(wgpu::Texture, wgpu::TextureView)>,
     dummy: wgpu::TextureView,
@@ -67,6 +69,7 @@ impl WaterReflectionPass {
         supported: bool,
         width: u32,
         height: u32,
+        cloud_shadow: (wgpu::TextureView, wgpu::Buffer),
     ) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Water reflection sampler"),
@@ -82,6 +85,7 @@ impl WaterReflectionPass {
             layout: None,
             params: None,
             sampler,
+            cloud_shadow,
             current: None,
             history: None,
             dummy,
@@ -171,6 +175,17 @@ impl WaterReflectionPass {
                     binding: 11,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(12, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -364,6 +379,14 @@ impl WaterReflectionPass {
                 wgpu::BindGroupEntry {
                     binding: 11,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&self.cloud_shadow.0),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: self.cloud_shadow.1.as_entire_binding(),
                 },
             ],
         });

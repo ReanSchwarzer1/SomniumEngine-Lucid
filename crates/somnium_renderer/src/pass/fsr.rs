@@ -148,16 +148,16 @@ impl FsrPass {
 
     /// Clip-space translation for this frame, in NDC.
     ///
-    /// FSR Halton is pixels, +X right / +Y down. Bevy's wgpu path (and AMD's
-    /// jitter-space diagram) is `(offset * (2, -2)) / resolution` added to
-    /// `z_axis` — not `translate * projection`, which inverts the offset on
-    /// `perspective_rh`.
+    /// FSR's offset is in pixels, +X right / +Y down, and the picture has to move BY it: AMD's
+    /// `translate(2x/w, -2y/h) * projection`. This is added to `z_axis`, which `perspective_rh` multiplies by
+    /// view z = -w, so the sign turns over (24 Dec 2026: it did not, and the picture moved against the offset
+    /// FSR was told, which FSR then doubled instead of taking out. `scene_jitter` has the switch).
     pub fn jitter_ndc(&self, width: u32, height: u32) -> glam::Vec2 {
         if !self.enabled || width == 0 || height == 0 {
             return glam::Vec2::ZERO;
         }
         let [x, y] = self.jitter_pixels();
-        glam::Vec2::new(x * 2.0 / width as f32, -y * 2.0 / height as f32)
+        fsr_jitter_ndc([x, y], width, height)
     }
 
     /// What texture gradients are multiplied by while FSR upscales: render width over output width, so textures are
@@ -752,5 +752,31 @@ mod near_far_tests {
         // The game's 3.5 cm is under wgpu-ffx's least, and held there rather than refused.
         assert_eq!(fsr_planes(glam::Mat4::perspective_rh(1.29, 16.0 / 9.0, 0.035, 80_000.0)), (f32::MAX, super::FSR_MIN_NEAR));
         assert_eq!(fsr_planes(glam::Mat4::IDENTITY), (f32::MAX, super::CAMERA_NEAR));
+    }
+}
+
+/// What `set_view` adds to `z_axis` so the picture moves by `offset` pixels (+X right, +Y down).
+fn fsr_jitter_ndc([x, y]: [f32; 2], width: u32, height: u32) -> glam::Vec2 {
+    glam::Vec2::new(-x * 2.0 / width as f32, y * 2.0 / height as f32)
+}
+
+#[cfg(test)]
+mod jitter_tests {
+    #[test]
+    fn the_picture_moves_by_the_offset_fsr_is_told() {
+        let (w, h) = (1707u32, 960u32);
+        let proj = crate::view::reversed_z(glam::Mat4::perspective_rh(1.2, w as f32 / h as f32, 0.035, 20_000.0));
+        let j = super::fsr_jitter_ndc([0.3, -0.2], w, h);
+        let mut jittered = proj;
+        jittered.z_axis.x += j.x;
+        jittered.z_axis.y += j.y;
+        let pixel = |m: glam::Mat4, p: glam::Vec3| {
+            let n = m.project_point3(p);
+            glam::Vec2::new((n.x * 0.5 + 0.5) * w as f32, (0.5 - n.y * 0.5) * h as f32)
+        };
+        for p in [glam::Vec3::new(1.0, 0.7, -10.0), glam::Vec3::new(-300.0, 40.0, -900.0)] {
+            let moved = pixel(jittered, p) - pixel(proj, p);
+            assert!((moved - glam::Vec2::new(0.3, -0.2)).length() < 1e-2, "{moved:?}");
+        }
     }
 }

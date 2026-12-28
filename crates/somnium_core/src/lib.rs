@@ -2520,7 +2520,9 @@ pub fn propagate_transforms(world: &mut World) {
         world.put_cache(cache);
         return;
     }
-    let hierarchy = world.change_signature(&[ComponentId::of::<Parent>()]);
+    let hierarchy = world
+        .change_signature(&[ComponentId::of::<Parent>()])
+        .wrapping_add(world.population_tick(ComponentId::of::<Transform>()));
     if cache.hierarchy != Some(hierarchy) {
         cache.rebuild(world);
         cache.hierarchy = Some(hierarchy);
@@ -2637,6 +2639,17 @@ mod propagate_tests {
         propagate_transforms(&mut world);
         assert_eq!(at(&world, child), Vec3::Y);
 
+        // One that gains or loses its `Transform` later is taken in, or left out.
+        let late = world.spawn((Parent { entity: child },));
+        propagate_transforms(&mut world);
+        world.insert_component(late, Transform::from_translation(Vec3::X)).unwrap();
+        propagate_transforms(&mut world);
+        assert_eq!(at(&world, late), Vec3::new(1.0, 1.0, 0.0));
+        // Another component's coming asks for nothing.
+        let order = world.change_signature(&[somnium_ecs::ComponentId::of::<Parent>()]);
+        world.insert_component(late, crate::Name::new("wall")).unwrap();
+        assert_eq!(world.change_signature(&[somnium_ecs::ComponentId::of::<Parent>()]), order);
+
         // A direct write to WorldTransform is corrected, as before caching.
         world.get_mut::<WorldTransform>(child).unwrap().0 = glam::Mat4::IDENTITY;
         propagate_transforms(&mut world);
@@ -2645,7 +2658,7 @@ mod propagate_tests {
 }
 
 mod particle;
-pub use particle::{ParticleEmitter, ParticleState, simulate_particles};
+pub use particle::{CoalBed, FlameCard, ParticleEmitter, ParticleState, simulate_particles};
 
 // ── Water Component ─────────────────────────────────────────────────────────
 

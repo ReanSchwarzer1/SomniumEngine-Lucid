@@ -69,9 +69,10 @@ const INDEX_POOL_BYTES: u64 = 1024 * 1024 * 256;
 /// and its terrain chunks waiting, with half the vertex pool free (12 Nov 2026). Offsets into it are 32-bit
 /// everywhere (the visibility buffer stores a draw's own primitive index, not the pool's), so its size is not held
 /// to anything narrower.
-fn pool_bytes(asked_mb: Option<u64>, max_binding: u64) -> (u64, u64) {
+fn pool_bytes(asked_mb: Option<u64>, index_mb: Option<u64>, max_binding: u64) -> (u64, u64) {
     let vertex = asked_mb.map_or(VERTEX_POOL_BYTES, |mb| mb.max(64) * 1024 * 1024);
-    (vertex.min(max_binding), (vertex / 2).max(INDEX_POOL_BYTES).min(max_binding))
+    let index = index_mb.map_or((vertex / 2).max(INDEX_POOL_BYTES), |mb| mb.max(64) * 1024 * 1024);
+    (vertex.min(max_binding), index.min(max_binding))
 }
 
 /// Where a releasable static upload lives (see [`GeometryPool::release_static_mesh`]).
@@ -251,6 +252,10 @@ pub struct GeometryPool {
     /// found the pool full ("Mesh skipped"), which hid whole interiors.
     static_meshes: std::collections::HashMap<u32, StaticSpan>,
 
+    /// Vertex and index bytes of every static mesh refused so far because the pool was full: a caller that uploads
+    /// a model sees by its change that some of it is missing, and how much room it wants.
+    pub refused_bytes: [u64; 2],
+
     /// Actual pool sizes after clamping to the device limit.
     vertex_bytes: u64,
     index_bytes: u64,
@@ -269,8 +274,12 @@ impl GeometryPool {
         let max_binding = u64::from(device.limits().max_storage_buffer_binding_size);
         // An open world can ask for more (Rimeborn: several 4 km terrain windows near the camera at once); the default
         // stays what every other game has always had.
-        let asked = std::env::var("SOMNIUM_GEOMETRY_POOL_MB").ok().and_then(|mb| mb.trim().parse::<u64>().ok());
-        let (vertex_bytes, index_bytes) = pool_bytes(asked, max_binding);
+        let megabytes = |name: &str| std::env::var(name).ok().and_then(|mb| mb.trim().parse::<u64>().ok());
+        let asked = megabytes("SOMNIUM_GEOMETRY_POOL_MB");
+        // `SOMNIUM_INDEX_POOL_MB` (26 Dec 2026): the index pool's own size. Sunscar's world fills 2,000 MB of vertices
+        // with 499 MB of indices, and half of the 1,000 MB beside them lay empty.
+        let index = megabytes("SOMNIUM_INDEX_POOL_MB");
+        let (vertex_bytes, index_bytes) = pool_bytes(asked, index, max_binding);
         tracing::info!(
             "Geometry pool: {:.0} MB vertex / {:.0} MB index (device limit {:.0} MB)",
             vertex_bytes as f64 / 1048576.0,
@@ -333,6 +342,7 @@ impl GeometryPool {
             free_vertex_spans: Vec::new(),
             free_index_spans: Vec::new(),
             static_meshes: std::collections::HashMap::new(),
+            refused_bytes: [0; 2],
             vertex_bytes,
             index_bytes,
         }
@@ -370,6 +380,8 @@ impl GeometryPool {
 
         let (v_count, i_count) = (vertices.len() as u32, indices.len() as u32);
         let Some((v_offset, i_offset)) = self.allocate_static(v_count, i_count) else {
+            self.refused_bytes[0] += u64::from(v_count) * std::mem::size_of::<Vertex>() as u64;
+            self.refused_bytes[1] += u64::from(i_count) * 4;
             tracing::error!(
                 "geometry pool full: mesh of {v_count} vertices / {i_count} indices does not fit \
                  the {:.0}/{:.0} MB pool even after released spans. Mesh skipped.",
@@ -1156,11 +1168,12 @@ mod tests {
     #[test]
     fn the_index_pool_grows_with_the_vertex_pool() {
         const MB: u64 = 1024 * 1024;
-        assert_eq!(pool_bytes(None, 2048 * MB), (512 * MB, 256 * MB));
-        assert_eq!(pool_bytes(Some(1536), 2048 * MB), (1536 * MB, 768 * MB));
-        assert_eq!(pool_bytes(Some(256), 2048 * MB), (256 * MB, 256 * MB), "a smaller vertex pool keeps the index pool");
-        assert_eq!(pool_bytes(Some(4096), 2048 * MB), (2048 * MB, 2048 * MB));
-        assert_eq!(pool_bytes(Some(1), 128 * MB), (64 * MB, 128 * MB));
+        assert_eq!(pool_bytes(None, None, 2048 * MB), (512 * MB, 256 * MB));
+        assert_eq!(pool_bytes(Some(1536), None, 2048 * MB), (1536 * MB, 768 * MB));
+        assert_eq!(pool_bytes(Some(256), None, 2048 * MB), (256 * MB, 256 * MB), "a smaller vertex pool keeps the index pool");
+        assert_eq!(pool_bytes(Some(4096), None, 2048 * MB), (2048 * MB, 2048 * MB));
+        assert_eq!(pool_bytes(Some(1), None, 128 * MB), (64 * MB, 128 * MB));
+        assert_eq!(pool_bytes(Some(2000), Some(640), 2048 * MB), (2000 * MB, 640 * MB));
     }
 
     fn vert(p: [f32; 3]) -> Vertex {

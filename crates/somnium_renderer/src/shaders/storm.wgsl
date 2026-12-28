@@ -53,15 +53,27 @@ fn storm_cylinder(v: StormVolume, origin: vec3<f32>, dir: vec3<f32>) -> vec2<f32
         enter = max(min(a, b), 0.0);
         exit = max(a, b);
     }
-    let o = origin.xz - v.bound.xy;
-    let dd = dot(dir.xz, dir.xz);
-    let c = dot(o, o) - v.bound.z * v.bound.z;
-    if dd < 1e-10 {
+    var o = origin.xz - v.bound.xy;
+    var along = dir.xz;
+    var radius = v.bound.z;
+    if v.pos.w > 9.5 && v.a.w > 0.0 {
+        // A wall (a deck that stands on the ground) is five times as long as it is deep: an ellipse holds it. In a
+        // round cylinder everything within six kilometres of it counted as behind its front, and the low-resolution
+        // march was laid over palms and ridges well before it (stripes on a trunk, sawtooth crests: 25 Dec 2026).
+        let axes = vec2<f32>(v.size.x + v.a.z + 200.0, v.size.x + 560.0);
+        let across = vec2<f32>(-v.a.y, v.a.x);
+        o = vec2<f32>(dot(o, v.a.xy), dot(o, across)) / axes;
+        along = vec2<f32>(dot(along, v.a.xy), dot(along, across)) / axes;
+        radius = 1.0;
+    }
+    let dd = dot(along, along);
+    let c = dot(o, o) - radius * radius;
+    if dd < 1e-16 {
         if c > 0.0 {
             return vec2<f32>(1.0, -1.0);
         }
     } else {
-        let b = dot(o, dir.xz);
+        let b = dot(o, along);
         let disc = b * b - dd * c;
         if disc < 0.0 {
             return vec2<f32>(1.0, -1.0);

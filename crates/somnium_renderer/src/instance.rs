@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 
 /// `GpuInstanceData::_padding` of a draw that casts no screen-space contact shadow (`exclude_from_contact_shadows`).
-/// Terrain chunks pack their LOD into the same word and always carry a vertex count in bits 4..13, so they never
+/// Terrain chunks pack their LOD into the same word and always carry their size in bits 4..7, so they never
 /// equal it; the CDLOD morph reads its own bits, all zero here, and does nothing.
 pub const NO_CONTACT_SHADOW: u32 = 0x8000_0000;
 
@@ -11,7 +11,7 @@ pub const NO_CONTACT_SHADOW: u32 = 0x8000_0000;
 /// 6 Nov 2026), from [`crate::instance_batch::InstanceBatch::fade`]: `edge` > 0 fades the copy out past that
 /// horizontal distance (the near band), `edge` < 0 fades it in past `-edge` (the far band), 0 is no fade (0).
 /// The edge in 1/16 m sits in bits 14..29 and the direction in bit 0 (set: in). Bits 4..13 stay clear, where every
-/// terrain chunk carries its vertex count, and bit 31 too, so neither the morph nor the contact-shadow test reads it.
+/// terrain chunk carries its size (`TerrainData::morph_word`), and bit 31 too, so neither the morph nor the contact-shadow test reads it.
 /// `visibility.wgsl` dithers alpha-tested parts across the edge and switches opaque ones at it; `shadow.wgsl` switches.
 #[must_use]
 pub fn foliage_fade(edge: f32) -> u32 {

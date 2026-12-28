@@ -29,7 +29,8 @@ impl<G: GameApp> Engine<G> {
             std::thread::spawn(move || {
                 // A turn at the cells' gate: the palette and the cells read as many at once between them.
                 let _turn = gate.take();
-                let read = somnium_asset::load_gltf(&path).map_err(|error| error.to_string()).map(|scene| {
+                let read = somnium_asset::load_gltf(&path).map_err(|error| error.to_string()).map(|mut scene| {
+                    somnium_asset::weld_doubles(&mut scene);
                     let prepared = if ordered {
                         somnium_renderer::SomniumRenderer::prepare_scene_ordered_for(&scene, None, compressing)
                     } else {
@@ -62,6 +63,7 @@ impl<G: GameApp> Engine<G> {
             let leaves_by_material = self.palette_reads.remove(&source).is_some_and(|(_, leaves)| leaves);
             match (read, self.renderer.as_mut().zip(self.render_ctx.as_ref())) {
                 (Ok((scene, prepared)), Some((renderer, ctx))) => {
+                    let refused = renderer.geometry.refused_bytes;
                     let parts = renderer
                         .upload_prepared_scene_for(ctx, &scene, None, prepared)
                         .iter()
@@ -77,6 +79,8 @@ impl<G: GameApp> Engine<G> {
                                 }),
                         })
                         .collect();
+                    let refused = [0, 1].map(|i| renderer.geometry.refused_bytes[i] - refused[i]);
+                    self.note_short(&source, refused);
                     self.project_foliage_sources.insert(source, parts);
                     crate::cell_streaming::free_elsewhere(scene);
                     uploaded = true;
@@ -201,6 +205,14 @@ impl<G: GameApp> Engine<G> {
     /// grows), as a frame's foliage pass does. Called while a first fill holds the frame, so the palette is read
     /// beside the cells and the first frame has its trees.
     pub(super) fn prefetch_foliage_palette(&mut self) {
+        for kind in self.palette_kinds_wanted() {
+            self.ensure_palette_mesh(kind);
+        }
+    }
+
+    /// The kinds the terrains in the world draw: their painted ones, and the cover their ground set grows.
+    pub(super) fn palette_kinds_wanted(&mut self) -> std::collections::BTreeSet<u16> {
+        let mut wanted = std::collections::BTreeSet::new();
         let terrains: Vec<(u32, String)> = self
             .world
             .entities_with::<TerrainComponent>()
@@ -217,7 +229,7 @@ impl<G: GameApp> Engine<G> {
             })
             .collect();
         for (terrain_id, layer_set) in terrains {
-            let mut kinds = {
+            let kinds = {
                 let Some(terrain) = self.renderer.as_ref().and_then(|renderer| renderer.terrain(terrain_id)) else {
                     continue;
                 };
@@ -225,16 +237,15 @@ impl<G: GameApp> Engine<G> {
                 grid.refresh(terrain.edit_revision, &terrain.painted_foliage);
                 grid.kinds.clone()
             };
-            kinds.extend(
+            wanted.extend(kinds);
+            wanted.extend(
                 self.project_foliage
                     .iter()
                     .filter(|(_, entry)| entry.ground_cover.as_ref().is_some_and(|cover| cover.grows_on(&layer_set)))
                     .map(|(kind, _)| *kind),
             );
-            for kind in kinds {
-                self.ensure_palette_mesh(kind);
-            }
         }
+        wanted
     }
     fn foliage_kind_exists(&self, kind: u16) -> bool {
         (kind as usize) < FOLIAGE_PALETTE.len() || self.project_foliage.contains_key(&kind)

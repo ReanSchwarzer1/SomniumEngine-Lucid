@@ -55,7 +55,26 @@ pub mod define {
     use somnium_shader::Defines;
 
     /// Bit index and name pairs, registered at startup.
-    pub const ALL: &[(u32, &str)] = &[(SKINNED_BIT, "SKINNED"), (DREAMS_STF_BIT, "DREAMS_STF"), (2, "LOCAL_SHADOWS")];
+    pub const ALL: &[(u32, &str)] = &[(SKINNED_BIT, "SKINNED"), (DREAMS_STF_BIT, "DREAMS_STF"), (2, "LOCAL_SHADOWS"), (3, "GROUND_BLEND"),
+        (4, "TERRAIN_FAR_DETAIL"), (5, "CASCADE_SUN"), (6, "VERTEX_TANGENTS"), (7, "DEEP_SNOW")];
+    /// The 17 Dec 2026 surface work, all of it, for the tests; [`surface`] is what a run composes with.
+    pub const ALL_SURFACE: Defines =
+        Defines::bit(3).with(Defines::bit(4)).with(Defines::bit(5)).with(Defines::bit(6)).with(Defines::bit(7));
+
+    /// The surface work this run's environment switches on. What is off is not in the shader's text at all.
+    pub fn surface() -> Defines {
+        [
+            (3, crate::renderer::ground_blend_on()),
+            // Far ground wears the tiles' far detail, so its own switch needs the terrain's.
+            (4, crate::terrain::far_detail() > 0.0),
+            (5, crate::renderer::cascade_penumbra() || crate::renderer::cascade_bias_m() > 0.0),
+            (6, crate::geometry::vertex_tangents_on()),
+            (7, crate::snow_map::deep_on()),
+        ]
+        .into_iter()
+        .filter(|(_, on)| *on)
+        .fold(Defines::NONE, |set, (bit, _)| set.with(Defines::bit(bit)))
+    }
     /// Optional hardware ray queries for practical-light occlusion.
     pub const LOCAL_SHADOWS: Defines = Defines::bit(2);
 
@@ -118,6 +137,10 @@ impl Shaders {
             "sky_planet.wgsl",
             // 12 Nov 2026: the sun seen through the Lid's wreck (TimeOfDay sun_wreck; Sunscar).
             "sky_sun.wgsl",
+            // 25 Dec 2026: the broken star (sun_wreck 4), its own pass (Sunscar).
+            "sky_star.wgsl",
+            "star.wgsl",
+            "fog_beyond.wgsl",
             "skinning.wgsl",
             "atmosphere_lut.wgsl",
             "auto_exposure.wgsl",
@@ -131,6 +154,7 @@ impl Shaders {
             "clouds.wgsl",
             "clouds_composite.wgsl",
             "clouds_noise.wgsl",
+            "cloud_sun.wgsl",
             "cull.wgsl",
             "instance_batch.wgsl",
             "dof.wgsl",
@@ -146,6 +170,8 @@ impl Shaders {
             "dream_lens.wgsl",
             "tone_curves.wgsl",
             "snow.wgsl",
+            // 25 Dec 2026: the winter country's snow (SOMNIUM_DEEP_SNOW; Sunscar).
+            "snow_deep.wgsl",
             "standing_water.wgsl",
             "ground_blend.wgsl",
             "game_highlight.wgsl",
@@ -155,6 +181,7 @@ impl Shaders {
             "gtao.wgsl",
             "hextile.wgsl",
             "hiz.wgsl",
+            "hiz_read.wgsl",
             "ibl_gen.wgsl",
             "light_gizmo.wgsl",
             "lighting_extra.wgsl",
@@ -165,6 +192,7 @@ impl Shaders {
             "oit_composite.wgsl",
             "outline.wgsl",
             "particle.wgsl",
+            "plume.wgsl",
             "pixel_class.wgsl",
             "postprocess.wgsl",
             "present.wgsl",
@@ -178,6 +206,7 @@ impl Shaders {
             "shading.wgsl",
             "shadow.wgsl",
             "skin_scatter.wgsl",
+            "mesh_blend.wgsl",
             "smaa.wgsl",
             "spd.wgsl",
             "taa.wgsl",
@@ -214,8 +243,40 @@ impl Shaders {
             )
         }
         .expect("checked-in dreams_grain.spv is a valid SPIR-V artifact");
-        Self {
+        let shaders = Self {
             system: Mutex::new(system),
+        };
+        shaders.install_folder();
+        shaders
+    }
+
+    /// `SOMNIUM_SHADER_DIR=<folder>`: every registered module with a file of its name there draws with that text, in
+    /// any build, so a look is tried without a rebuild (Sunscar, 25 Dec 2026). A bad file is reported and left out.
+    fn install_folder(&self) {
+        let Some(folder) = std::env::var_os("SOMNIUM_SHADER_DIR").filter(|v| !v.is_empty()) else { return };
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            tracing::error!(folder = %folder.to_string_lossy(), "SOMNIUM_SHADER_DIR is not a folder");
+            return;
+        };
+        let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for path in files {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let known = self.system.lock().expect("shader system poisoned").registry().id(name).is_some();
+            if !known {
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let failures = self.install_source(name, text).failures;
+                    if failures.is_empty() {
+                        tracing::info!(name, "shader from SOMNIUM_SHADER_DIR");
+                    } else {
+                        tracing::error!(name, count = failures.len(), "shader from SOMNIUM_SHADER_DIR not installed");
+                    }
+                }
+                Err(error) => tracing::error!(name, %error, "shader from SOMNIUM_SHADER_DIR not read"),
+            }
         }
     }
 
@@ -421,6 +482,7 @@ mod tests {
         // The root, the assignment its entry points make, and how many make it.
         let expected = [
             ("atmosphere_lut.wgsl", "atmosphere_aerosol = lut_air.x;", 2),
+            ("clouds.wgsl", "atmosphere_aerosol = cp.haze_a.w;", 1),
             ("ibl_gen.wgsl", "atmosphere_aerosol = params.clouds.z;", 2),
             ("shading.wgsl", "atmosphere_aerosol = volumetric_range.b.z;", 1),
             ("volumetric.wgsl", "atmosphere_aerosol = vol.aerosol;", 1),
@@ -512,6 +574,22 @@ mod tests {
             fog_traced_far: true,
             sun_clip: true,
             impostor_leaf_fresnel: true,
+            impostor_crown_shade: 0.8,
+            steady_streaks: true,
+            cloud_haze: true,
+            heap_underside: true,
+            wet_shore: 0.8,
+            water_nets: 1.0,
+            day_flames: 0.1,
+            smoke_by_night: true,
+            smoke_roofed: true,
+            smoke_plume: true,
+            soft_puffs: true,
+            hiz_whole: true,
+            gi_ground_roof: true,
+            night_fill: 3.0,
+            cliff_true: true,
+            from_eye: true,
         };
         let valid = |text: &str| {
             naga::front::wgsl::parse_str(text).is_ok_and(|module| {
@@ -581,6 +659,8 @@ mod tests {
             "spot_cookie.wgsl",
             // 7 Nov 2026: snow lying on surfaces (its own uniform at group 1 binding 34; off unless a look turns it on).
             "snow.wgsl",
+            // 25 Dec 2026: the winter country's snow (behind DEEP_SNOW, off unless set; no bindings of its own).
+            "snow_deep.wgsl",
             "standing_water.wgsl",
             // 19 Nov 2026: GPU grass blades rebuilt from the pool (no bindings of their own).
             "grass_pool.wgsl",
@@ -590,7 +670,7 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(
-            shaders.dependency_names("shading.wgsl", Defines::NONE),
+            shaders.dependency_names("shading.wgsl", define::ALL_SURFACE),
             expected,
             "raster shading must keep the full terrain material and its shared core"
         );
@@ -651,6 +731,7 @@ mod tests {
 
         let mut water = vec![
             "water_reflection.wgsl",
+            "cloud_sun.wgsl",
             "rt_hit.wgsl",
             "rt_alpha.wgsl",
             "global_pool.wgsl",

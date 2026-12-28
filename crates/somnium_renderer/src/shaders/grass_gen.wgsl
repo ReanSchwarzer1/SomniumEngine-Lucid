@@ -17,6 +17,7 @@
 // runs over its capacity drops the rest; the draw clamps its count.
 
 //!include "grass_blade.wgsl"
+//!include "hiz_read.wgsl"
 
 struct BladeSlot {
     a: vec4<f32>,
@@ -47,6 +48,7 @@ struct GrassParams {
 struct GrassTile {
     origin: vec2<f32>,
     terrain: u32,
+    /// The candidates per cell; the top byte is how deep in winter's snow the tile stands (0 none, 255 whole).
     candidates: u32,
 }
 
@@ -210,16 +212,7 @@ fn occluded(p: vec3<f32>, h: f32, r: f32) -> bool {
     let reach = r / (min(a.w, b.w) * params.eye.w) / params.hiz.xy + 1.0 / params.hiz.xy;
     lo = clamp(lo - reach, vec2<f32>(0.0), vec2<f32>(1.0));
     hi = clamp(hi + reach, vec2<f32>(0.0), vec2<f32>(1.0));
-    let extent = max(max((hi.x - lo.x) * params.hiz.x, (hi.y - lo.y) * params.hiz.y), 1.0);
-    let level = clamp(i32(ceil(log2(extent))) - 1, 0, i32(params.hiz.z) - 1);
-    let dims = vec2<f32>(textureDimensions(hiz, level));
-    let t0 = vec2<i32>(clamp(lo * dims, vec2<f32>(0.0), dims - 1.0));
-    let t1 = vec2<i32>(clamp(hi * dims, vec2<f32>(0.0), dims - 1.0));
-    var furthest = 1.0;
-    furthest = min(furthest, textureLoad(hiz, t0, level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t1.x, t0.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, vec2<i32>(t0.x, t1.y), level).r);
-    furthest = min(furthest, textureLoad(hiz, t1, level).r);
+    let furthest = hiz_furthest(lo, hi, params.hiz.xy, i32(params.hiz.z));
     if furthest <= 0.0 {
         return false;
     }
@@ -498,6 +491,24 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
         g.seed = (g.seed & 127u) | select(0u, 128u, is_flower);
     }
 
+    // Winter's snow lies about a hand deep over the sward, deeper in patches: only what stands out of it is drawn.
+    let snow = f32(tile.candidates >> 24u) / 255.0;
+    if snow > 0.0 {
+        let shown = g.height * cos(min(g.lean, 1.2)) - snow * (0.14 + 0.2 * n_small + 0.08 * n_large);
+        if shown < 0.02 || unit(hash(h6 ^ 0x4f1bbcdcu)) < 0.45 * snow {
+            return nothing;
+        }
+        g.height = min(g.height, shown);
+    }
+
+    // No stalk at the lens (the lead, 4 Dec 2026; screenshot 04): a blade whose nearest point is within 0.6 m of the
+    // eye shrinks, to nothing at 0.25 m. Faded, not cut. A standing eye is 1.6 m over the roots, so the ground at
+    // the player's feet keeps its grass; this bites only when the eye is down in the sward.
+    let lens = distance(g.root + vec3<f32>(0.0, clamp(eye.y - g.root.y, 0.0, g.height), 0.0), eye);
+    g.height = g.height * smoothstep(0.25, 0.6, lens);
+    if g.height < 0.01 {
+        return nothing;
+    }
     // Frustum, then this frame's depth.
     let rel = g.root - eye;
     let reach = g.height + 0.5 * g.width;

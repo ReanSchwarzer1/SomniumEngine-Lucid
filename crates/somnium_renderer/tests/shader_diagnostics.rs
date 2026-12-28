@@ -23,6 +23,7 @@ const MODULES: &[&str] = &[
     "brdf.wgsl",
     "clipmap_shade.wgsl",
     "global_pool.wgsl",
+    "ground_blend.wgsl",
     "hextile.wgsl",
     "sampling.wgsl",
     "shading.wgsl",
@@ -55,9 +56,9 @@ fn shader_dir() -> std::path::PathBuf {
 /// replaced.
 fn system_with(broken: Option<(&str, usize, &str)>) -> ShaderSystem {
     let mut system = ShaderSystem::new();
-    system.register_define(0, "SKINNED");
-    system.register_define(1, "DREAMS_STF");
-    system.register_define(2, "LOCAL_SHADOWS");
+    for (bit, name) in somnium_renderer::shaders::define::ALL {
+        system.register_define(*bit, name);
+    }
     for name in MODULES {
         let text = std::fs::read_to_string(shader_dir().join(name))
             .unwrap_or_else(|error| panic!("{name}: {error}"));

@@ -3199,10 +3199,13 @@ impl<G: GameApp> Engine<G> {
                     if crate::fire::rule_on() {
                         self.flame_nodes.insert(key.clone(), crate::fire::scene_flames(&scene));
                     }
+                    let refused = renderer.geometry.refused_bytes;
                     let nodes = renderer.upload_scene_for(ctx, &scene, Some(&parts));
+                    let refused = [0, 1].map(|i| renderer.geometry.refused_bytes[i] - refused[i]);
                     if let Some(stamp) = stamp {
                         self.imported_uploads.insert(stamp, &nodes, Some(parts));
                     }
+                    self.note_short(&key, refused);
                     nodes
                 };
                 for (entity, ordinal) in entities {
@@ -7099,6 +7102,7 @@ impl<G: GameApp> Engine<G> {
         };
         if changed {
             let root = self.config.content_root.clone();
+            let player_mode = self.config.player_mode;
             match self
                 .jobs
                 .submit("Asset inventory", JobPriority::Background, move |ctx| {
@@ -7113,8 +7117,14 @@ impl<G: GameApp> Engine<G> {
                     }
                     ctx.set_progress(0.8);
                     // On the job, not on the frame: this opens every scene,
-                    // prefab, material and document in the project.
-                    let index = somnium_asset::depend::DependencyIndex::build(&snapshot);
+                    // prefab, material and document in the project. Only the editor reads it, and the snapshot
+                    // waits for it: a game's decals and sounds stood without their files until 57,000 JSON
+                    // documents were parsed (Sunscar, 26 Dec 2026: black blocks where the stains should be).
+                    let index = if player_mode {
+                        somnium_asset::depend::DependencyIndex::default()
+                    } else {
+                        somnium_asset::depend::DependencyIndex::build(&snapshot)
+                    };
                     ctx.set_progress(1.0);
                     Ok((snapshot, index))
                 }) {
@@ -8802,22 +8812,29 @@ impl<G: GameApp> Engine<G> {
         let mut state = tod.evaluate();
         // A sun on the solar clock: the snow turns from the climate's sun (the fixed-sun fields), not the hour's, and
         // while the clock runs the sky light and the clouds' capture follow the sun in small steps (renderer.rs).
-        // The sun seen through the Lid's wreck: its form from the clock, or `SOMNIUM_SUN_FORM` (0..3, -1 whole).
+        // The sun seen through the Lid's wreck: its form from the clock, or `SOMNIUM_SUN_FORM` (0..4, -1 whole).
         static FORM: std::sync::LazyLock<Option<i32>> =
             std::sync::LazyLock::new(|| std::env::var("SOMNIUM_SUN_FORM").ok().and_then(|v| v.trim().parse().ok()));
         let form = FORM.unwrap_or(tod.sun_wreck);
         if let Some(r) = self.renderer.as_mut() {
             #[allow(clippy::cast_sign_loss)]
-            let wreck = (form >= 0).then(|| (form.min(3) as u32, tod.latitude, tod.north_offset));
+            let wreck = (form >= 0).then(|| (form.min(4) as u32, tod.latitude, tod.north_offset));
             r.sun_wreck = wreck;
             r.sun_wreck_span_deg = tod.sun_wreck_span_deg;
+            r.sun_star = somnium_renderer::pass::star::StarShape {
+                size_deg: tod.sun_body_deg.clamp(0.5, 40.0),
+                span_deg: tod.sun_rocks_span_deg.clamp(tod.sun_body_deg.clamp(0.5, 40.0), 80.0),
+                rocks: tod.sun_rocks.clamp(0, 200),
+                bolts: tod.sun_bolts.clamp(0, 24),
+            };
             // The light is the form's disc, so the shadows' penumbra follows it: the cut sun a degree wide (1.75 cm a
             // metre), the five shards' Heart 0.55 degrees, the whole and the true-size sun 0.53.
             r.sun_angular_radius = match wreck {
                 Some((0, ..)) => 0.5_f32.to_radians(),
                 Some((1, ..)) => 0.275_f32.to_radians(),
-                // Form 3's Heart (sky_sun.wgsl `broken_sun`): 0.62 degrees wide at the scene's span of 12.
-                Some((3, ..)) => 0.31_f32.to_radians(),
+                // Form 3's Heart (sky_sun.wgsl `broken_sun`): 0.62 degrees wide at the scene's span of 12. Form 4 is
+                // wide on the sky and lights the land as this one does: its shadows keep a small sun's edges.
+                Some((3 | 4, ..)) => 0.31_f32.to_radians(),
                 _ => 0.004_654,
             };
         }
@@ -8985,11 +9002,12 @@ impl<G: GameApp> Engine<G> {
                     return None;
                 }
                 let transform = entity_world_matrix(&self.world, entity)?;
-                let material = self
-                    .world
-                    .get::<MaterialComponent>(entity)
-                    .map(|m| m.runtime_id);
-                Some((transform, *decal, material))
+                let material = self.world.get::<MaterialComponent>(entity);
+                // Not drawn before its own material is in: until then its id is 0, which is some other material's.
+                if material.is_some_and(|m| decal_waits(m.asset, &self.material_runtime)) {
+                    return None;
+                }
+                Some((transform, *decal, material.map(|m| m.runtime_id)))
             })
             .collect();
 
@@ -14019,6 +14037,30 @@ fn content_root_stamp(root: &std::path::Path) -> (u64, u64) {
     (count, newest)
 }
 
+/// Whether a decal's authored material has no renderer slot yet. (Slot 0 is no sign of it: a scene's first real
+/// material may be 0.)
+fn decal_waits(
+    asset: somnium_asset::database::AssetId,
+    runtime: &std::collections::HashMap<somnium_asset::database::AssetId, u32>,
+) -> bool {
+    asset != somnium_asset::database::AssetId::NONE && !runtime.contains_key(&asset)
+}
+
+#[cfg(test)]
+mod decal_material_tests {
+    use somnium_asset::database::AssetId;
+
+    #[test]
+    fn a_decal_waits_for_its_own_material_and_slot_0_is_a_real_one() {
+        let damp = AssetId::from_relative_path("decals/damp.sommat");
+        let mut runtime = std::collections::HashMap::new();
+        assert!(super::decal_waits(damp, &runtime), "authored, not resolved yet");
+        assert!(!super::decal_waits(AssetId::NONE, &runtime), "a decal with no material draws its own colour");
+        runtime.insert(damp, 0);
+        assert!(!super::decal_waits(damp, &runtime), "slot 0 is a material like any other");
+    }
+}
+
 /// Whether the asset inventory's poll walks the content root (`content_root_stamp`) on this frame. A game alone
 /// (`player_mode`) walks it until its first inventory is published, and after that only when an explicit invalidation
 /// clears the stamp: its files do not change under it. In Sunscar the walk read three folder levels of `assets\` on
@@ -15593,6 +15635,8 @@ mod story_host;
 
 #[path = "app_cell_streaming.rs"]
 mod cell_streaming_host;
+#[path = "app_level_streaming.rs"]
+mod level_streaming_host;
 #[path = "app_prop_sets.rs"]
 mod prop_sets_host;
 #[path = "app_editing.rs"]

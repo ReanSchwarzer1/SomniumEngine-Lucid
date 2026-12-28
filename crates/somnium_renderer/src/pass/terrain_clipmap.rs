@@ -110,7 +110,9 @@ impl TerrainClipmapPass {
 
         // MORROWIND-C: composition is declared in `clipmap_gen.wgsl` and
         // resolved by `somnium_shader`; this site no longer knows the order.
-        let source = shaders.source_or_panic("clipmap_gen.wgsl");
+        let source = shaders
+            .source("clipmap_gen.wgsl", crate::shaders::define::surface())
+            .unwrap_or_else(|error| panic!("clipmap shader composition failed: {error}"));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Terrain clipmap generate"),
             source: wgpu::ShaderSource::Wgsl(source.into()),

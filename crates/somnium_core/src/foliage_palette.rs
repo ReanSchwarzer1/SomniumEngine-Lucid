@@ -2,6 +2,7 @@
 //! began at 128, then 25..127, and those ids keep their meaning) leave legacy palette IDs intact.
 use serde::Deserialize;
 pub(crate) use somnium_renderer::terrain::foliage_paint::FOLIAGE_KINDS;
+use somnium_renderer::terrain::SWARD_WATER_DEPTH_M;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -90,6 +91,16 @@ pub(crate) struct ProjectEntry {
 }
 
 impl ProjectEntry {
+    /// Every model file the kind is drawn with: its own, its far form, its card.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &std::path::Path> {
+        [Some(&self.source), self.lod.as_ref().map(|lod| &lod.source), self.impostor.as_ref().map(|far| &far.source)]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::as_path)
+    }
+}
+
+impl ProjectEntry {
     /// Whether this kind's instances go into the ray-traced scene.
     pub(crate) fn traced(&self) -> bool {
         self.ray_traced.unwrap_or(self.ground_cover.is_none())
@@ -138,6 +149,11 @@ pub(crate) struct GroundCoverRules {
     /// own layer's weight, as before.
     #[serde(default)]
     pub habitat_layers: Option<Vec<u8>>,
+    /// The deepest water this kind stands in, metres (a reed bed's 1.2 m), read from a tile's water map
+    /// (`TerrainData::water_depth_at`). Unset: a sward's [`SWARD_WATER_DEPTH_M`] (0.1 m), so nothing grows on a river's
+    /// bed or a harbour's floor to show through the water (Sunscar, 17 Dec 2026). A tile without a water map is dry.
+    #[serde(default)]
+    pub max_water_depth_m: Option<f32>,
 }
 
 impl GroundCoverRules {
@@ -145,6 +161,12 @@ impl GroundCoverRules {
     #[must_use]
     pub(crate) fn grows_on(&self, layer_set: &str) -> bool {
         self.layer_sets.as_ref().is_none_or(|sets| sets.iter().any(|s| s.trim() == layer_set.trim()))
+    }
+
+    /// The deepest water this kind stands in, metres ([`Self::max_water_depth_m`]).
+    #[must_use]
+    pub(crate) fn deepest_water(&self) -> f32 {
+        self.max_water_depth_m.unwrap_or(SWARD_WATER_DEPTH_M)
     }
 }
 

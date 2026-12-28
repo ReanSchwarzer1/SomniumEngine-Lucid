@@ -256,6 +256,70 @@ fn nvidia_driver_version(driver: &str, driver_info: &str) -> Option<u32> {
     None
 }
 
+/// What the renderer asks the device for, out of what `adapter` has. The device test in `pass/shading.rs` asks for the
+/// same, so a pass that outgrows it fails there and not at the game's start.
+pub(crate) fn asked_limits(adapter: &wgpu::Adapter, ray_tracing: bool) -> wgpu::Limits {
+    let mut limits = wgpu::Limits::default();
+    limits.max_binding_array_elements_per_shader_stage =
+        crate::bindless::request_bindless_capacity(adapter.limits().max_binding_array_elements_per_shader_stage);
+    // The shading pass binds 16 storage buffers before vertex paint adds a
+    // seventeenth. Desktop DX12/Vulkan report far more than 32.
+    // ponytail: no shader variant for an adapter capped at 16; add one if
+    // such a device ever matters.
+    limits.max_storage_buffers_per_shader_stage = adapter
+        .limits()
+        .max_storage_buffers_per_shader_stage
+        .clamp(16, 32);
+    // wgpu 30 also counts a stage's uniform buffers, storage buffers and acceleration structures together, against
+    // a default of 28. The shading pass stood at exactly 28 until the vertex tangents (binding 37) made it 29, and
+    // its pipeline layout was then refused at start on every adapter. Vulkan and DX12 report no cap of their own.
+    // ponytail: an adapter capped under 29 (Metal's 31 is not) still fails; a shading variant without the
+    // tangent binding is the way out if one ever matters.
+    limits.max_buffers_and_acceleration_structures_per_shader_stage = adapter
+        .limits()
+        .max_buffers_and_acceleration_structures_per_shader_stage
+        .min(STAGE_BUFFERS_ASKED)
+        .max(limits.max_buffers_and_acceleration_structures_per_shader_stage);
+    // The water's fragment stage stood at exactly wgpu's default of 16 textures until the clouds' shadow on the ground
+    // made it 17 (25 Dec 2026). Every adapter with the texture arrays the engine needs reports far more.
+    limits.max_sampled_textures_per_shader_stage =
+        adapter.limits().max_sampled_textures_per_shader_stage.clamp(limits.max_sampled_textures_per_shader_stage, 32);
+    // Phase 24AC / FSR: SPD writes six mip UAVs from one dispatch, and FSR's
+    // luma pyramid binds those plus two more. wgpu's default ceiling is four
+    // storage textures per stage. Asked for from the adapter rather than
+    // demanded — a device that cannot manage six falls back to the per-mip
+    // pyramid, which is why `HiZPass` checks the granted limit rather than
+    // assuming this succeeded.
+    limits.max_storage_textures_per_shader_stage = adapter
+        .limits()
+        .max_storage_textures_per_shader_stage
+        .min(16)
+        .max(limits.max_storage_textures_per_shader_stage);
+    // Phase 17E: the geometry pool is a storage buffer, and wgpu's default
+    // ceiling of 128 MB is small for a scene holding a photoscanned model.
+    // Ask for whatever this adapter actually supports and let the pool size
+    // itself to the result — requesting more than the adapter allows fails
+    // device creation outright.
+    let adapter_limits = adapter.limits();
+    limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
+    limits.max_buffer_size = adapter_limits.max_buffer_size;
+
+    // Phase 24J: acceleration-structure limits default to zero, so a TLAS
+    // of any size is rejected until they are asked for explicitly. Only
+    // requested when ray tracing was detected — a device that cannot ray
+    // trace reports zero for these, and asking for more than the adapter
+    // allows fails device creation outright.
+    if ray_tracing {
+        limits.max_blas_primitive_count = adapter_limits.max_blas_primitive_count;
+        limits.max_blas_geometry_count = adapter_limits.max_blas_geometry_count;
+        limits.max_tlas_instance_count = adapter_limits.max_tlas_instance_count;
+        // Binding one is also a limit, and also defaults to zero.
+        limits.max_acceleration_structures_per_shader_stage =
+            adapter_limits.max_acceleration_structures_per_shader_stage;
+    }
+    limits
+}
+
 /// Whether startup may request wgpu's experimental ray-query feature.
 ///
 /// **Version-specific, not vendor-wide.** The original guard refused ray queries
@@ -268,7 +332,7 @@ fn nvidia_driver_version(driver: &str, driver_info: &str) -> Option<u32> {
 /// Unknown versions are **allowed**. Failing closed would restore the blanket
 /// ban through the back door every time a string fails to parse, and
 /// `SOMNIUM_NO_RAY_QUERY=1` is the recovery if a future release repeats this.
-fn ray_query_compiler_is_safe(
+pub(crate) fn ray_query_compiler_is_safe(
     backend: wgpu::Backend,
     vendor: u32,
     driver: &str,
@@ -586,60 +650,7 @@ impl RenderContext {
             required_features
         };
 
-        let mut limits = wgpu::Limits::default();
-        limits.max_binding_array_elements_per_shader_stage =
-            crate::bindless::request_bindless_capacity(adapter.limits().max_binding_array_elements_per_shader_stage);
-        // The shading pass binds 16 storage buffers before vertex paint adds a
-        // seventeenth. Desktop DX12/Vulkan report far more than 32.
-        // ponytail: no shader variant for an adapter capped at 16; add one if
-        // such a device ever matters.
-        limits.max_storage_buffers_per_shader_stage = adapter
-            .limits()
-            .max_storage_buffers_per_shader_stage
-            .clamp(16, 32);
-        // wgpu 30 also counts a stage's uniform buffers, storage buffers and acceleration structures together, against
-        // a default of 28. The shading pass stood at exactly 28 until the vertex tangents (binding 37) made it 29, and
-        // its pipeline layout was then refused at start on every adapter. Vulkan and DX12 report no cap of their own.
-        // ponytail: an adapter capped under 29 (Metal's 31 is not) still fails; a shading variant without the
-        // tangent binding is the way out if one ever matters.
-        limits.max_buffers_and_acceleration_structures_per_shader_stage = adapter
-            .limits()
-            .max_buffers_and_acceleration_structures_per_shader_stage
-            .min(STAGE_BUFFERS_ASKED)
-            .max(limits.max_buffers_and_acceleration_structures_per_shader_stage);
-        // Phase 24AC / FSR: SPD writes six mip UAVs from one dispatch, and FSR's
-        // luma pyramid binds those plus two more. wgpu's default ceiling is four
-        // storage textures per stage. Asked for from the adapter rather than
-        // demanded — a device that cannot manage six falls back to the per-mip
-        // pyramid, which is why `HiZPass` checks the granted limit rather than
-        // assuming this succeeded.
-        limits.max_storage_textures_per_shader_stage = adapter
-            .limits()
-            .max_storage_textures_per_shader_stage
-            .min(16)
-            .max(limits.max_storage_textures_per_shader_stage);
-        // Phase 17E: the geometry pool is a storage buffer, and wgpu's default
-        // ceiling of 128 MB is small for a scene holding a photoscanned model.
-        // Ask for whatever this adapter actually supports and let the pool size
-        // itself to the result — requesting more than the adapter allows fails
-        // device creation outright.
-        let adapter_limits = adapter.limits();
-        limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
-        limits.max_buffer_size = adapter_limits.max_buffer_size;
-
-        // Phase 24J: acceleration-structure limits default to zero, so a TLAS
-        // of any size is rejected until they are asked for explicitly. Only
-        // requested when ray tracing was detected — a device that cannot ray
-        // trace reports zero for these, and asking for more than the adapter
-        // allows fails device creation outright.
-        if ray_tracing {
-            limits.max_blas_primitive_count = adapter_limits.max_blas_primitive_count;
-            limits.max_blas_geometry_count = adapter_limits.max_blas_geometry_count;
-            limits.max_tlas_instance_count = adapter_limits.max_tlas_instance_count;
-            // Binding one is also a limit, and also defaults to zero.
-            limits.max_acceleration_structures_per_shader_stage =
-                adapter_limits.max_acceleration_structures_per_shader_stage;
-        }
+        let limits = asked_limits(&adapter, ray_tracing);
 
         // Request the device and queue.
         let (device, queue) = adapter

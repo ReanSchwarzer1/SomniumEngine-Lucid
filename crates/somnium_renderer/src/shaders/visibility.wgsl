@@ -154,6 +154,12 @@ fn foliage_fade_weight(packed: u32, d: f32) -> f32 {
     return select(1.0 - s, s, (packed & 1u) == 1u);
 }
 
+/// `SOMNIUM_FROM_EYE` (light_switches.rs; lane engine, 27 Dec 2026, after lane player's patch): the corners of all that is
+/// not terrain are taken from the eye with the origins subtracted FIRST. In world metres 15 km out f32 has steps of 1 mm,
+/// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
+/// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
+const FROM_EYE: bool = false;
+
 @vertex
 fn vs_main(
     @builtin(vertex_index) v_idx: u32,
@@ -176,12 +182,20 @@ fn vs_main(
     // Foliage wind. Terrain (packed != 0) never sways. The same displacement
     // runs in shadow.wgsl, the shading pass's reconstruction and velocity.wgsl.
     let handover = foliage_fade_word(packed);
+    var rel: vec3<f32>;
     if packed == 0u || handover {
         let m = materials[instance.material_id];
-        world += wind_offset(world, instance.model[3].xyz, m.wind_bend, m.wind_flutter,
-                             view.wind_time.x, view.wind, view.camera_pos);
+        let sway = wind_offset(world, instance.model[3].xyz, m.wind_bend, m.wind_flutter,
+                               view.wind_time.x, view.wind, view.camera_pos);
+        world += sway;
+        rel = (instance.model * vec4<f32>(pos, 0.0)).xyz + (instance.model[3].xyz - view.camera_pos) + sway;
+    } else {
+        rel = world - view.camera_pos;
     }
     out.clip_pos = depth_tie_clip(view.view_proj, world, view.camera_pos);
+    if FROM_EYE {
+        out.clip_pos = view.view_proj * vec4<f32>(rel, 0.0) + view.view_proj * vec4<f32>(view.camera_pos, 1.0);
+    }
     // Ties between faces in one plane go the same way every frame (`depth_ties`), in steps sized for this plane.
     // Word 0 counts the instances with a tie (`set_depth_ties`); an instance batch's copies lie past them and take 0.
     var tie = 0.0;

@@ -424,6 +424,13 @@ impl PreviewStudio {
         Some(self.targets.get(id.0 as usize)?.shown.create_view(&wgpu::TextureViewDescriptor::default()))
     }
 
+    /// The same picture decoding itself, for a game's canvas on an sRGB window (`UiCanvas::add_view`).
+    #[must_use]
+    pub fn view_srgb(&self, id: StudioTargetId) -> Option<wgpu::TextureView> {
+        let view = wgpu::TextureViewDescriptor { format: Some(RENDER_FORMAT), ..Default::default() };
+        Some(self.targets.get(id.0 as usize)?.shown.create_view(&view))
+    }
+
     /// The resolved texture itself, for a copy out (a thumbnail's readback).
     #[must_use]
     pub fn texture(&self, id: StudioTargetId) -> Option<&wgpu::Texture> {

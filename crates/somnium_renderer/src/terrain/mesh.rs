@@ -81,6 +81,24 @@ pub fn build_chunk_vertices(
     vertices
 }
 
+/// Metres a vertex dips for each square metre of its distance past the tile's own area ([`sink_past_own_area`]).
+const OWN_EDGE_DIP: f32 = 0.01;
+
+/// Neighbouring tiles of an open world overlap (Sunscar's stand 1000 m apart and are 1024 m wide), and each draws the
+/// whole of itself. Near, the two grounds are one; far off each is coarser in its own way, so they cross, and since each
+/// wears its own ground set the strip showed as a checker of both in 8 m blocks (wild, 25 Dec 2026, from 300 m). So past
+/// `own` (x0, z0, x1, z1, terrain-local metres) a tile's ground dips under its neighbour's: 4 cm at 2 m, 0.6 m at 8 m,
+/// 5.8 m at 24 m. It still hangs there as a skirt, so no gap opens at the border. Heights, colliders and plants keep the
+/// ground as it is; rays meet these same vertices.
+/// ponytail: a tile with no neighbour on a side dips there too; give it its whole width as `own_area` if it ever shows.
+pub fn sink_past_own_area(vertices: &mut [Vertex], own: glam::Vec4) {
+    for v in vertices {
+        let [x, _, z] = v.position;
+        let past = (own.x - x).max(x - own.z).max(own.y - z).max(z - own.w).max(0.0);
+        v.position[1] -= OWN_EDGE_DIP * past * past;
+    }
+}
+
 /// Build the index list for one (LOD, edge-mask) combination.
 ///
 /// Indices reference the full-resolution `(chunk_cells+1)²` vertex grid of a
@@ -172,6 +190,23 @@ pub fn build_lod_indices(chunk_cells: u32, lod: u8, edge_mask: u8) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two tiles 1000 m apart and 1024 m wide: inside its own area a tile's ground stays as it is, and past it the
+    /// neighbour's lies on top everywhere, also where both are drawn from every 8th metre only.
+    #[test]
+    fn past_its_own_area_a_tile_dips_under_its_neighbour() {
+        let own = glam::Vec4::new(0.0, 0.0, 1000.0, 1000.0);
+        let dip = |x: f32, z: f32| {
+            let mut v = [Vertex { position: [x, 5.0, z], normal: [0.0, 1.0, 0.0], uv: [0.0; 2] }];
+            sink_past_own_area(&mut v, own);
+            5.0 - v[0].position[1]
+        };
+        assert_eq!((dip(0.0, 0.0), dip(1000.0, 1000.0), dip(500.0, 992.0)), (0.0, 0.0, 0.0));
+        for past in [2.0, 8.0, 16.0, 24.0] {
+            assert!(dip(1000.0 + past, 10.0) > 0.0 && dip(10.0, 1000.0 + past) > 0.0);
+        }
+        assert!(dip(1008.0, 0.0) > 0.5 && dip(1024.0, 1024.0) < 6.0);
+    }
 
     /// A hole quad takes out exactly its own two triangles, in the chunk that holds it, and nothing elsewhere.
     #[test]
