@@ -4336,6 +4336,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     through = min(through, sample_shadow(hit_point + light_dir * (0.02 * skin), sun_normal, sun_depth, sun_pixel) * crown_light);
                 }
                 transmitted += skin_scatter(surface, light_dir, skin) * light_color * through;
+                // Skin shines twice: the broad sheen the map's roughness gives, and a thin film of oil over it, sharper and
+                // weaker. Without the second every face is wax (design/PLAYER_CHARACTER.md, wish 1). By the sun only.
+                var film = surface;
+                film.albedo = vec3<f32>(0.0);
+                film.roughness = max(surface.roughness * 0.55, 0.2);
+                transmitted += evaluate_brdf_area(film, light_dir, light.sun_angular_radius) * light_color * (shadow_factor * 0.3 * skin);
             }
             if (material.flags & 16u) != 0u {
                 transmitted += hair_strand(surface, bitangent, light_dir) * light_color * shadow_factor;
