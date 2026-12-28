@@ -32,6 +32,20 @@ struct ParticleView {
     _pad2: f32,
 }
 const MAX_PARTICLES: usize = 10_000;
+/// The sound sprites, and of more than `most` the ones nearest to `eye`: cut in the order they came, a hearth before the
+/// player lost its flame to a chimney a street away (town-rooms, 27 Dec 2026).
+fn nearest(particles: &[GpuParticle], eye: glam::Vec3, most: usize) -> Vec<GpuParticle> {
+    let sound = |p: &&GpuParticle| {
+        p.position.iter().all(|x| x.is_finite()) && p.size.is_finite() && p.color.iter().all(|x| x.is_finite())
+    };
+    let mut kept: Vec<_> = particles.iter().filter(sound).copied().collect();
+    if kept.len() > most {
+        let far = |p: &GpuParticle| glam::Vec3::from(p.position).distance_squared(eye);
+        kept.select_nth_unstable_by(most, |a, b| far(a).total_cmp(&far(b)));
+        kept.truncate(most);
+    }
+    kept
+}
 struct ViewBuffers {
     view: wgpu::Buffer,
     instances: wgpu::Buffer,
@@ -294,16 +308,7 @@ impl ParticlePass {
                 _pad2: 0.0,
             }),
         );
-        let mut sorted: Vec<_> = particles
-            .iter()
-            .copied()
-            .filter(|p| {
-                p.position.iter().all(|x| x.is_finite())
-                    && p.size.is_finite()
-                    && p.color.iter().all(|x| x.is_finite())
-            })
-            .take(MAX_PARTICLES)
-            .collect();
+        let mut sorted = nearest(particles, view.inverse().w_axis.truncate(), MAX_PARTICLES);
         // Back to front; a bed of coals as if a metre farther, so it is drawn before the flames standing on it.
         let key = |p: &GpuParticle| {
             view.transform_point3(glam::Vec3::from(p.position)).z - if p.flags & (1 << 6) != 0 { 1.0 } else { 0.0 }
@@ -490,4 +495,18 @@ fn reactive_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_too_many_sprites_the_nearest_are_drawn() {
+        let at = |x: f32| GpuParticle { position: [x, 0.0, 0.0], ..bytemuck::Zeroable::zeroed() };
+        let all: Vec<_> = [90.0, 80.0, f32::NAN, 3.0, 70.0, 1.0, 2.0].map(at).to_vec();
+        let xs = |v: Vec<GpuParticle>| { let mut x: Vec<_> = v.iter().map(|p| p.position[0]).collect(); x.sort_by(f32::total_cmp); x };
+        assert_eq!(xs(nearest(&all, glam::Vec3::ZERO, 3)), [1.0, 2.0, 3.0]);
+        assert_eq!(nearest(&all, glam::Vec3::ZERO, 10).len(), 6, "only the unsound one goes");
+    }
 }

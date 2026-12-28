@@ -191,21 +191,25 @@ impl Fires {
             }
             alive
         });
-        for (carrier, spot, made) in gone {
+        if !gone.is_empty() {
+            // Two may stand on one spot (a level and the next, a cell and its neighbour) and one of them burns: when that
+            // one goes the other must be asked again, or its place stays dark.
+            self.carriers.clear();
+        }
+        for (_, spot, made) in gone {
             for entity in made {
                 if world.is_alive(entity) {
                     world.despawn(entity);
                 }
             }
             self.spots.remove(&spot);
-            self.carriers.remove(&carrier);
         }
         self.carriers.retain(|&carrier| world.is_alive(carrier));
 
-        // What arrived.
+        // What arrived. One not placed yet is asked again next frame: counted as seen, it never burned (town-rooms, 27 Dec 2026).
         let arrived: Vec<(Entity, Arc<[Flame]>)> = world
             .entities_with::<FlameSource>()
-            .filter(|entity| !self.carriers.contains(entity))
+            .filter(|&entity| !self.carriers.contains(&entity) && world.get::<WorldTransform>(entity).is_some())
             .filter_map(|entity| Some((entity, world.get::<FlameSource>(entity)?.flames.clone())))
             .collect();
         if !arrived.is_empty() {
@@ -949,6 +953,26 @@ mod tests {
         assert!(!under_far_level(&world, near_flame));
         assert!(under_far_level(&world, far_flame));
         assert!(!under_far_level(&world, root));
+    }
+
+    #[test]
+    fn a_flame_burns_once_it_is_placed_and_when_the_one_on_its_spot_goes() {
+        let mut world = World::new();
+        let flames: Arc<[Flame]> = [Flame { base: Vec3::ZERO, height: 0.3, radius: 0.2, tongues: 5, kind: FlameKind::Brazier }].into();
+        let source = || FlameSource { flames: flames.clone() };
+        let first = world.spawn((source(),));
+        let mut fires = Fires::default();
+        fires.update(&mut world, 0.0, 0.0, Vec3::ZERO);
+        assert!(fires.burning.is_empty(), "nowhere yet");
+        world.insert_component(first, WorldTransform(glam::Mat4::IDENTITY));
+        fires.update(&mut world, 0.0, 0.0, Vec3::ZERO);
+        assert_eq!(fires.burning.iter().map(|f| f.carrier).collect::<Vec<_>>(), [first]);
+        let second = world.spawn((source(), WorldTransform(glam::Mat4::IDENTITY)));
+        fires.update(&mut world, 0.0, 0.0, Vec3::ZERO);
+        assert_eq!(fires.burning.len(), 1, "one spot, one fire");
+        world.despawn(first);
+        fires.update(&mut world, 0.0, 0.0, Vec3::ZERO);
+        assert_eq!(fires.burning.iter().map(|f| f.carrier).collect::<Vec<_>>(), [second]);
     }
 
     #[test]
