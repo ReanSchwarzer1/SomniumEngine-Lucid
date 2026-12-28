@@ -212,6 +212,12 @@ impl<G: GameApp> Engine<G> {
         }
 
         self.zone_begin("Cell evict");
+        if let Some(eye) = focus.map(|eye| [eye.x, eye.z]) {
+            if cells::is_jump(self.cell_streamer.eye_was, eye) {
+                self.cell_streamer.jumped = Some(std::time::Instant::now());
+            }
+            self.cell_streamer.eye_was = Some(eye);
+        }
         self.evict_cold_sources();
         self.zone_end();
         self.zone_begin("Cell rewear");
@@ -976,12 +982,15 @@ impl<G: GameApp> Engine<G> {
     ///
     /// `SOMNIUM_POOL_KEEP_FREE`: with less of the geometry pool than that free, every cold source goes at once. A jump
     /// across the map brought the new land in seconds before the old land's half minute was up, and what did not fit
-    /// stayed missing (Sunscar, 26 Dec 2026: every spruce behind a town).
+    /// stayed missing (Sunscar, 26 Dec 2026: every spruce behind a town). So too for `COLD_SECONDS` after a jump: the
+    /// textures of both ends together stood 1.5 GB over either (28 Dec 2026).
     // ponytail: a cell already being read counts an uploaded source as there; one released under it is loaded again
     // on this thread as the cell installs (as after the half minute). Pin the readers' sources if that stall shows.
     fn evict_cold_sources(&mut self) {
         let now = std::time::Instant::now();
-        let pressed = self.pool_pressed();
+        let jumped = *cells::POOL_KEEP_FREE != 0
+            && self.cell_streamer.jumped.is_some_and(|t| now.duration_since(t).as_secs() < cells::COLD_SECONDS);
+        let pressed = jumped || self.pool_pressed();
         self.evict_cold_palette(pressed);
         if self.cell_streamer.cold.is_empty() {
             self.retry_short_source();

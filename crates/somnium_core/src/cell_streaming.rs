@@ -647,6 +647,9 @@ pub struct CellStreamer {
     pub(crate) cold: HashMap<PathBuf, std::time::Instant>,
     /// When cold sources were last released (batched: each release waits for the GPU).
     pub(crate) last_eviction: Option<std::time::Instant>,
+    /// Where the eye was a frame ago (x, z), and when it last jumped across the land.
+    pub(crate) eye_was: Option<[f32; 2]>,
+    pub(crate) jumped: Option<std::time::Instant>,
     /// Palette sources (trees, plants) no ground in the world grows, since when; and when that was last looked at.
     pub(crate) palette_cold: HashMap<PathBuf, std::time::Instant>,
     pub(crate) palette_checked: Option<std::time::Instant>,
@@ -906,6 +909,12 @@ impl Short {
 pub(crate) fn pool_pressed(extent: [u64; 4], live: (u64, u64), keep: u64) -> bool {
     let [vertex, _, index, _] = extent;
     [(vertex, live.0), (index, live.1)].iter().any(|&(size, live)| size.saturating_sub(live) * 100 < size * keep)
+}
+
+/// Whether the eye went farther over the land in one frame than anything travels (a fast travel, not a step or a door
+/// down into a level).
+pub(crate) fn is_jump(was: Option<[f32; 2]>, now: [f32; 2]) -> bool {
+    was.is_some_and(|was| (now[0] - was[0]).hypot(now[1] - was[1]) > 300.0)
 }
 
 /// Most cells read at once.
@@ -1553,6 +1562,15 @@ mod tests {
     fn method<'a>(source: &'a str, name: &str) -> &'a str {
         let rest = source.split_once(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name} exists")).1;
         &rest[..rest.find("\n    }").unwrap_or(rest.len())]
+    }
+
+    /// A walk, a fall and a door into a level under the land are no jump; the first frame is none; a fast travel is.
+    #[test]
+    fn only_a_fast_travel_is_a_jump() {
+        assert!(!is_jump(None, [-15_482.0, 331.0]));
+        assert!(!is_jump(Some([-15_482.0, 331.0]), [-15_481.8, 331.1]));
+        assert!(!is_jump(Some([-15_482.0, 331.0]), [-15_482.0, 331.0]));
+        assert!(is_jump(Some([-7_495.0, 811.0]), [-15_482.0, 331.0]));
     }
 
     #[test]
