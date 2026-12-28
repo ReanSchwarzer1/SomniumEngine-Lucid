@@ -250,9 +250,14 @@ impl<G: GameApp> Engine<G> {
         if matches!(event, WindowEvent::Focused(true)) {
             self.sync_play_cursor();
         }
+        // Escape is the engine's pause, unless the standalone game has menus of its own (`UiManager::set_game_takes_escape`):
+        // then it is the game's whether the pointer is caught or not, and never the editor's.
+        let games = self.config.player_mode
+            && self.ui_manager.as_ref().is_some_and(|ui| ui.game_takes_escape())
+            && matches!(event, WindowEvent::KeyboardInput { event: key, .. } if key.physical_key == PhysicalKey::Code(KeyCode::Escape));
         if let WindowEvent::KeyboardInput { event: key, .. } = event {
             if let Some(toggle) = player_escape(
-                self.config.player_mode,
+                self.config.player_mode && !games,
                 key.physical_key,
                 key.state,
                 key.repeat,
@@ -267,7 +272,8 @@ impl<G: GameApp> Engine<G> {
                 }
                 return true;
             }
-            if key.physical_key == PhysicalKey::Code(KeyCode::Escape)
+            if !games
+                && key.physical_key == PhysicalKey::Code(KeyCode::Escape)
                 && key.state == ElementState::Pressed
                 && (self.play_cursor.requested
                     || self.play_cursor.window.is_some()
@@ -281,12 +287,12 @@ impl<G: GameApp> Engine<G> {
             }
         }
         let menu_up = self.ui_manager.as_ref().is_some_and(|ui| ui.game_cursor_free());
-        if owns_game_input(
+        if (games || owns_game_input(
             self.play_cursor.window == Some(id),
             self.config.player_mode,
             self.simulation_clock.state,
             menu_up,
-        ) && is_game_input(event)
+        )) && is_game_input(event)
         {
             self.input.handle_window_event(event);
             if !self.dispatch_game_os_event(event) {

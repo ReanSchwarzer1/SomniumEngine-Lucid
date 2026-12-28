@@ -1180,6 +1180,8 @@ pub struct UiManager {
     game_cursor_changed: bool,
     /// The game draws its own pointer over its menus: the OS one is hidden whenever it is free.
     game_cursor_drawn: bool,
+    /// The standalone game answers Escape itself (its own menus): the engine does not pause on it.
+    game_takes_escape: bool,
     selected_entity: Option<somnium_ecs::Entity>,
     next_property_gesture: u64,
     // Viewport area handle — mouse events here pass through to the game
@@ -2095,6 +2097,7 @@ impl UiManager {
             game_cursor_free: false,
             game_cursor_changed: false,
             game_cursor_drawn: false,
+            game_takes_escape: false,
             selected_entity: None,
             next_property_gesture: 1,
             viewport_handle: layout.viewport_handle,
@@ -7875,6 +7878,17 @@ impl UiManager {
     /// Whether the game draws its own pointer.
     pub fn game_cursor_drawn(&self) -> bool {
         self.game_cursor_drawn
+    }
+
+    /// A standalone game with menus of its own takes Escape (true): the key comes to its `on_event` like any other, in play
+    /// and with its pointer free, and the engine neither pauses nor resumes on it. Off, Escape is the engine's pause.
+    pub fn set_game_takes_escape(&mut self, takes: bool) {
+        self.game_takes_escape = takes;
+    }
+
+    /// Whether the standalone game answers Escape itself.
+    pub fn game_takes_escape(&self) -> bool {
+        self.game_takes_escape
     }
 
     /// Whether that changed since the last call (the app's cue to re-sync the capture).
