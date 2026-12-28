@@ -96,6 +96,19 @@ impl SnowMap {
     }
 }
 
+/// The player's boot prints in what lies (snow_deep.wgsl `snow_tracks`): a ring of `PRINT_SIDE` x `PRINT_SIDE` cells of
+/// `PRINT_CELL` metres, one print of four floats to a cell, after the snowlines in the map's buffer. A print goes when
+/// another falls in its cell, or in one a whole ring (64 m) away.
+pub const PRINT_SIDE: usize = 128;
+pub const PRINT_CELL: f32 = 0.5;
+
+/// Where in the ring the print at `(x, z)` goes, in floats.
+#[must_use]
+pub fn print_slot(x: f32, z: f32) -> usize {
+    let cell = |v: f32| ((v / PRINT_CELL).floor() as i64).rem_euclid(PRINT_SIDE as i64) as usize;
+    (cell(z) * PRINT_SIDE + cell(x)) * 4
+}
+
 const MAGIC: &[u8; 8] = b"SNOWLN01";
 const HEADER: usize = 32;
 
@@ -176,6 +189,19 @@ mod tests {
         assert_eq!(map.fallen.words(), [0.05, 0.05, 0.05, 0.5, 0.0025, 4000.0, 0.0, 0.0]);
         map.fallen = Fallen { glitter: 0.7, ..Fallen::default() };
         assert_eq!((map.deep(off.0, off.1, off.2), map.away(5000.0, 5000.0), map.fallen.words()[7]), (0.0, 0.0, 0.7), "glass glitters and covers nothing");
+    }
+
+    #[test]
+    fn a_print_finds_its_cell_on_both_sides_of_the_origin() {
+        assert_eq!(print_slot(0.2, 0.2), 0);
+        assert_eq!(print_slot(0.7, 0.2), 4);
+        assert_eq!(print_slot(-0.2, 0.2), 127 * 4);
+        assert_eq!(print_slot(0.2, -0.2), 127 * 128 * 4);
+        // The shader's `cell & 127` on the same numbers.
+        for v in [-9000.3f32, -64.0, -0.5, 63.9, 8123.7] {
+            assert_eq!(print_slot(v, 0.0) / 4, (((v * 2.0).floor() as i32) & 127) as usize, "{v}");
+        }
+        assert!(print_slot(63.9, 63.9) + 4 <= PRINT_SIDE * PRINT_SIDE * 4);
     }
 
     #[test]

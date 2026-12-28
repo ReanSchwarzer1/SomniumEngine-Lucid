@@ -4,7 +4,7 @@
 //   p0 = (on, snowline m, full-cover height m, cos of the slope where snow stops sliding off)
 //   p1 = (shade bias, cos of the slope past which no snow holds, age 0 fresh .. 1 old and dirty, unused)
 //   p2 = (direction toward the sun, metres per pixel per metre of distance)
-//   p3 = (wind direction x, z, scour, unused)
+//   p3 = (wind direction x, z, scour, 1 once a boot has left a print: snow_deep.wgsl `snow_tracks`)
 //   p4 = (snowline map: x0, z0 in scene metres, 1 / cell, on), p5 = (its width, height, metres from the eye to it, the crystals ring round
 //        the sun: `crystal_ring`)
 //   p6 = (colour of what the weather laid down, how much of it lies 0..1), p7 = (more of it per metre of height over
@@ -130,6 +130,10 @@ fn snow_cover(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let local = snow_line_at(world.xz);
     let line = local.x;
     let full = line + max(snow_params.p0.z - snow_params.p0.y, 1.0);
+    // Far under the line nothing below can lift this point to it (all of them at their most): most of the mild lands.
+    if world.y + abs(snow_params.p1.x) * 150.0 + max(snow_params.p3.z, 0.0) * 120.0 + 190.0 < line {
+        return vec3<f32>(0.0, 1.0, footprint);
+    }
     let steep = length(n.xz);
     let fall = select(vec2<f32>(1.0, 0.0), n.xz / max(steep, 1e-4), steep > 1e-3);
     let flat_sun = snow_params.p2.xz / max(length(snow_params.p2.xz), 1e-4);
