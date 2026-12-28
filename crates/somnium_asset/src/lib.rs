@@ -416,6 +416,8 @@ pub struct LoadedScene {
     /// deliberate: the invariant is worth nothing if it holds in the skeleton
     /// and not in the vertices that index it.
     pub skeletons: Vec<somnium_anim::Skeleton>,
+    /// A streamed load's share of [`unpacked`]'s limit, given back when the scene is dropped, which is when its pixels go.
+    _room: Option<unpacked::Room>,
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
@@ -598,6 +600,19 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>, streamed: bool
     let wanted = parts.map(|parts| images_for_parts(&document, parts));
 
     let mut scene = LoadedScene::default();
+    if streamed {
+        let files: Vec<_> = document
+            .images()
+            .filter(|image| wanted.as_ref().is_none_or(|wanted| wanted.contains(&image.index())))
+            .filter_map(|image| ImageFile::of_gltf(&image, base_dir))
+            .map(|file| (image::image_dimensions(&file.path).map_or(0, |(w, h)| w as usize * h as usize * 4), file))
+            .collect();
+        // Asked again after each wait: another load may have had the same images remembered meanwhile.
+        scene._room = unpacked::take(|| {
+            let remembered = remembered();
+            files.iter().filter(|(_, file)| !remembered.contains_key(&file.id)).map(|(bytes, _)| bytes).sum()
+        });
+    }
 
     // 1. Textures → RGBA8 -----------------------------------------------
     scene.textures = decode_images(&document, base_dir, &buffers, wanted.as_ref(), streamed)?;
@@ -1854,6 +1869,90 @@ mod decoded {
             }
         }
         Ok(LoadedTexture { data: image.data.clone(), width: image.width, height: image.height, file: None })
+    }
+}
+
+/// Pixels streamed loads hold unpacked at one time. A dozen readers each unpack a model of their own: a ring slice of the
+/// Sinks names 15 pictures of 4096 x 4096, 1.3 GB, and fourteen slices at once left a machine with 0 GB free (Sunscar,
+/// 28 Dec 2026). So a streamed load waits while those before it hold more than `SOMNIUM_UNPACKED_MIB` (3072; 0 is no
+/// limit) together with its own.
+mod unpacked {
+    use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    static LIMIT: LazyLock<usize> = LazyLock::new(|| {
+        let mib = std::env::var("SOMNIUM_UNPACKED_MIB").ok().and_then(|mib| mib.trim().parse::<usize>().ok());
+        mib.unwrap_or(3072) << 20
+    });
+    /// No load waits longer: what holds the room may itself wait for a frame that waits for this one.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    static HELD: Mutex<usize> = Mutex::new(0);
+    static FREED: Condvar = Condvar::new();
+
+    /// The bytes one load holds, given back when it is dropped.
+    pub(super) struct Room(usize);
+
+    impl Drop for Room {
+        fn drop(&mut self) {
+            *HELD.lock().unwrap_or_else(PoisonError::into_inner) -= self.0;
+            FREED.notify_all();
+        }
+    }
+
+    /// Room for the bytes `need` names, asked anew after each wait; none for a load that unpacks nothing.
+    pub(super) fn take(need: impl Fn() -> usize) -> Option<Room> {
+        take_of(*LIMIT, PATIENCE, need)
+    }
+
+    pub(super) fn take_of(limit: usize, patience: Duration, need: impl Fn() -> usize) -> Option<Room> {
+        let started = Instant::now();
+        loop {
+            let bytes = need();
+            if bytes == 0 || limit == 0 {
+                return None;
+            }
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            // One larger than the limit goes alone.
+            if *held == 0 || *held + bytes <= limit || started.elapsed() >= patience {
+                *held += bytes;
+                return Some(Room(bytes));
+            }
+            drop(FREED.wait_timeout(held, Duration::from_millis(250)));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // One test, for the room is the whole process's; the other tests' streamed loads (a few megabytes) may hold some
+        // of it, so every size here is far over theirs.
+        #[test]
+        fn a_load_waits_for_room_and_never_for_ever() {
+            const GB: usize = 1 << 30;
+            let long = Duration::from_secs(60);
+            assert!(take_of(4 * GB, long, || 0).is_none(), "nothing to unpack, nothing held");
+            assert!(take_of(0, long, || GB).is_none(), "0 is no limit");
+            let first = take_of(4 * GB, Duration::ZERO, || 3 * GB).unwrap();
+            // It fits beside the first only when that has gone.
+            let (send, receive) = std::sync::mpsc::channel();
+            let second = std::thread::spawn(move || {
+                let room = take_of(4 * GB, long, || 2 * GB);
+                send.send(()).unwrap();
+                room
+            });
+            assert!(receive.recv_timeout(Duration::from_millis(600)).is_err(), "it waits while the first holds its room");
+            drop(first);
+            receive.recv_timeout(Duration::from_secs(10)).expect("and goes on when the first gives it back");
+            let second = second.join().unwrap().unwrap();
+            // What it waited for came into memory another way: nothing left to unpack.
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let need = || if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { 3 * GB } else { 0 };
+            assert!(take_of(4 * GB, long, need).is_none());
+            // Never for ever.
+            let third = take_of(4 * GB, Duration::from_millis(300), || 3 * GB).unwrap();
+            drop((second, third));
+        }
     }
 }
 
