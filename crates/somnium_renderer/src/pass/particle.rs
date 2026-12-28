@@ -38,10 +38,14 @@ pub enum Sheet {
     Fire = 4,
     /// A solid chip (splinter, straw, stone, ice): `a` how ragged, `b` its gloss. Give it the lit bit.
     Chip = 5,
+    /// The aura of a thing that spends its power, as the broken star's: veils that stream off it and are lost in the air.
+    /// The thing's radius is a third of the card's half. `a` its clock (faster streams faster), `b` how far it reaches, 0 to 1.
+    Aura = 6,
 }
 impl GpuParticle {
     /// A sheet between four corners in the world: `corners` old end side 0 and 1, then new end side 0 and 1. `flags`: 1
-    /// adds its light, 8 is lit by the sun and sky; without 8 its colour is its own light, cd/m2, seen as a fire is.
+    /// adds its light, 8 is lit by the sun and sky; without 8 its colour is its own light, cd/m2, seen as a fire is; with
+    /// `1 << 16` as strong at every exposure (magic).
     #[must_use]
     pub fn sheet(kind: Sheet, corners: [glam::Vec3; 4], color: [f32; 4], a: f32, b: f32, flags: u32) -> Self {
         let [p, q, r, s] = corners;
@@ -54,7 +58,7 @@ impl GpuParticle {
             uv_rect: [r.x, r.y, r.z, s.x],
             rotation: s.y,
             texture_index: -1,
-            flags: (flags & 9) | 1 << 11 | (kind as u32) << 12,
+            flags: (flags & (9 | 1 << 16)) | 1 << 11 | (kind as u32) << 12,
             flutter: s.z,
         }
     }
@@ -552,9 +556,9 @@ mod tests {
     #[test]
     fn a_sheet_holds_its_four_corners() {
         let c = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, glam::vec3(4.0, 5.0, 6.0)];
-        let s = GpuParticle::sheet(Sheet::Chip, c, [1.0; 4], 0.5, 0.25, 8 | 32);
+        let s = GpuParticle::sheet(Sheet::Chip, c, [1.0; 4], 0.5, 0.25, 8 | 32 | 1 << 16);
         assert_eq!((s.position, s.tip_tint), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
         assert_eq!((s.uv_rect, s.rotation, s.flutter), ([0.0, 0.0, 1.0, 4.0], 5.0, 6.0));
-        assert_eq!(s.flags, 8 | 1 << 11 | 5 << 12, "only what a sheet knows is kept");
+        assert_eq!(s.flags, 8 | 1 << 11 | 5 << 12 | 1 << 16, "only what a sheet knows is kept");
     }
 }
