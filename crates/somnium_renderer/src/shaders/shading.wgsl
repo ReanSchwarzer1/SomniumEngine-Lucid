@@ -4331,6 +4331,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 var through = shadow_factor;
                 if dot(surface.normal, light_dir) < 0.2 {
                     through = skin_visibility(hit_point, hit_point + light_dir * 400.0, 0.02 * skin);
+                    // A body drawn by its bones is in no traced scene, and there every shadow on its own face glowed: the
+                    // shadow maps hold it, asked from as far along the light as the scatter reaches.
+                    through = min(through, sample_shadow(hit_point + light_dir * (0.02 * skin), sun_normal, sun_depth, sun_pixel) * crown_light);
                 }
                 transmitted += skin_scatter(surface, light_dir, skin) * light_color * through;
             }
