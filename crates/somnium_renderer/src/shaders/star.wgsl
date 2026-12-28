@@ -71,6 +71,8 @@ struct VOut {
     @location(1) ray: vec3<f32>,
     /// The sky's luminance beside it, cd/m2.
     @location(2) @interpolate(flat) sky: f32,
+    /// That sky itself.
+    @location(3) @interpolate(flat) plain: vec3<f32>,
 }
 
 @vertex
@@ -90,6 +92,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VOut {
     let left = textureSampleLevel(env_cube, env_samp, normalize(view.sun_dir - 0.40 * right + 0.08 * up), 2.0).rgb;
     let beside = textureSampleLevel(env_cube, env_samp, normalize(view.sun_dir + 0.40 * right + 0.08 * up), 2.0).rgb;
     out.sky = 0.5 * dot(left + beside, luma);
+    out.plain = 0.5 * (left + beside);
     return out;
 }
 
@@ -116,15 +119,15 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let low = 1.0 - smoothstep(0.03, 0.30, view.sun_dir.y);
     // As bright to the eye at every hour, and always the brightest thing in its sky.
     let exposure = select(view.exposure, metered[0], view.auto_exposure > 0.5);
-    let level = clamp(STAR_LEVEL / max(exposure, 1e-9), 3.0 * in.sky, 34.0 * in.sky);
+    let level = clamp(STAR_LEVEL / max(exposure, 1e-9), 2.0 * in.sky, 34.0 * in.sky);
     let lived = star_live(in.p, Star(s.rgb, s.a), view.time, view.span_deg / max(view.size_deg, 0.1), i32(view.rocks), px, 0.85 * (1.0 - low));
     var light = min(lived.light, vec3<f32>(9.0));
     if view.bolts > 0.5 && low > 0.0 && dot(in.p, in.p) < 20.0 {
         light += vec3<f32>(1.0, 0.70, 0.42) * star_bolts(in.p, view.time, i32(view.bolts), px) * 0.12 * low * (1.0 - 0.8 * lived.cover);
     }
     light *= level * mix(vec3<f32>(1.0), view.tint, 0.6 * low);
-    // By day the air before it is as bright as the sky: little of that is hidden. By night no star shines through it.
-    var cover = lived.cover * mix(0.55, 0.95, low);
+    // Some of the day's air stands before it: not all of the sky is hidden. By night no star shines through it.
+    var cover = lived.cover * mix(0.82, 0.95, low);
     // Low down the air lies thicker in front of it.
     let dir = normalize(in.ray);
     let air = mix(0.55, 1.0, smoothstep(-0.02, 0.14, dir.y));
@@ -139,9 +142,14 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         light *= through;
         cover *= through;
     }
+    // The air's own glare round the sun is brighter than this body: left whole it bleached it to a pale moon in a haze
+    // (s10sun, 28 Dec). It is held back toward the sky beside it, most by the body, and not at all where the quad ends.
+    let calm = 0.80 * (1.0 - smoothstep(0.9, 4.3, length(in.p))) * (1.0 - cover);
+    light += in.plain * calm;
+    cover += calm;
     // The target holds no more than 65,504, and its sky is under this already.
     return vec4<f32>(min(light, vec3<f32>(40000.0)), cover);
 }
 
 /// The middle of its face, after the exposure.
-const STAR_LEVEL: f32 = 1.6;
+const STAR_LEVEL: f32 = 0.95;
