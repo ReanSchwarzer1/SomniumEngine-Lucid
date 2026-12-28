@@ -153,7 +153,12 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // Rain that stands still in the air is beads, no streaks: many of a millimetre and a few of a centimetre, and what
     // is too small to see far off stays unseen (drawn for its neighbours too, it was a field of white dots: snow).
     let still = select(0.0, 1.0 - smoothstep(0.3, 2.0, length(pp.velocity)), pp.kind < 0.5);
-    let diameter = pp.size * mix(mix(0.5, 2.2, big), mix(0.45, 2.4, k.x * k.x * k.x), still);
+    // Rain that climbs is no rain round the eye (a still of that is any rain: b12soot). It is threads drawn up out of the
+    // sea, each with its foot on the water, a finger thick and as tall as a tower; on the shore the air is dry.
+    // ponytail: the sea stands at 0 in every world so far; a level in the settings when a lake higher up climbs.
+    let climbs = select(0.0, smoothstep(0.5, 2.0, pp.velocity.y), pp.kind < 0.5);
+    let thread = climbs > 0.0 && k.y < 0.11;
+    let diameter = select(pp.size * mix(mix(0.5, 2.2, big), mix(0.45, 2.4, big), still), mix(0.007, 0.03, big), thread);
     fold = mix(fold, min(fold, 2.0), still);
     let fall = pp.velocity * mix(0.75, 1.3, big);
     // Its wander: a velocity for its streak, and that velocity's own integral for where it is, which stays within a
@@ -189,7 +194,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // Where it is: its own start, carried by its fall, wrapped into the box round the eye.
     let box = pp.extent * 2.0 * scale;
     let u = fract(h + (pp.fallen.xyz * mix(0.75, 1.3, big) + strayed) / box - pp.centre / box + 0.5) - 0.5;
-    let head = pp.centre + u * box - pp.camera_pos;
+    var head = pp.centre + u * box - pp.camera_pos;
     var fade = smoothstep(0.0, 0.15, 1.0 - 2.0 * max(max(abs(u.x), abs(u.y)), abs(u.z)));
     if layer > 0u {
         // Hollow: inside the box within it the smaller box's drops are already falling.
@@ -199,7 +204,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         }
     }
     // Under a roof or a canopy no drop falls: the picture's depth says so where it shows what is above.
-    fade *= open_above(head);
+    if !thread {
+        fade *= open_above(head) * (1.0 - climbs);
+    }
 
     // The streak: from where it was when the shutter opened to where it is.
     // Snow in a wind drawn over a film's whole shutter is a field of long dashes (the p3 stills): flakes are seen as
@@ -211,11 +218,42 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         // Grains are seen as short dashes along the wind, not threads.
         shutter = pp.exposure * 0.35;
     }
-    let travel = (velocity - pp.camera_velocity) * shutter;
+    var travel = (velocity - pp.camera_velocity) * shutter;
+    var torn = false;
+    if thread {
+        // Where it stands stays in the world; it grows, stands, tears off the water and is gone, then again elsewhere.
+        let turn = pp.time / (11.0 + 9.0 * k.x) + k.z * 7.0;
+        let spot = hash3(drop * 31u + u32(floor(turn)) * 977u);
+        let reach = 60.0 * scale * 2.0;
+        let v = fract(spot.xy - pp.centre.xz / reach + 0.5) - 0.5;
+        let tall = mix(14.0, 95.0, spot.z * spot.z);
+        let age = fract(turn);
+        let top = tall * smoothstep(0.0, 0.4, age);
+        let base = tall * 0.5 * smoothstep(0.7, 1.0, age);
+        torn = age > 0.7;
+        let foot = vec3<f32>(pp.centre.x + v.x * reach, base, pp.centre.z + v.y * reach) - pp.camera_pos;
+        let lean = (vec2<f32>(k.x, k.z) - 0.5) * 0.05 + pp.velocity.xz * 0.012;
+        travel = vec3<f32>(lean.x, 1.0, lean.y) * max(top - base, 0.05);
+        head = foot + travel;
+        fade = (1.0 - smoothstep(0.85, 1.0, age)) * (1.0 - smoothstep(0.42, 0.5, max(abs(v.x), abs(v.y))));
+        if layer > 0u && max(abs(v.x), abs(v.y)) < 0.14 {
+            fade = 0.0;
+        }
+        // Land stands in front of a foot that is not on the water. (With the foot under the picture nobody can tell: what
+        // is near is then taken for shore. ponytail: a map of the water when someone looks up from a hill inland.)
+        let q = to_screen(vec3<f32>(foot.x, 0.1 - pp.camera_pos.y, foot.z));
+        if q.w < 0.0 {
+            fade *= smoothstep(20.0, 40.0, length(foot.xz));
+        } else {
+            let d = textureLoad(scene_depth, clamp(vec2<i32>(q.xy), vec2<i32>(0), vec2<i32>(textureDimensions(scene_depth)) - 1), 0);
+            fade *= select(1.0, 0.0, d > q.z * 1.02);
+        }
+    }
     let tail = head - travel;
     let here = mix(head, tail, end);
     let distance = max(length(here), 0.05);
-    let width = max(diameter, MIN_PIXELS * pp.pixel_angle * distance);
+    // (A held drop is at least three pixels: with fewer its bright lower edge is lost, and it is a speck of dust.)
+    let width = max(diameter * select(1.0, 2.5, thread), mix(MIN_PIXELS, 3.0, still) * pp.pixel_angle * distance);
     let length_m = length(travel);
     var along = vec3<f32>(0.0, 1.0, 0.0);
     if length_m > 1e-4 {
@@ -234,7 +272,11 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // How much of the picture behind a point on the streak the drop covers: the share of the exposure it is over
     // that point, thinned again where it is drawn wider than it is.
     var cover = min(clamp(diameter / (length_m + diameter), 0.0, 1.0) * (diameter / width) * fold, 1.0) * fade;
-    cover = mix(cover, min(diameter * diameter / (width * width) * fold, 1.0) * fade, still);
+    // (Those smaller than a pixel go: a thousand white specks are dust in the air, no rain: s14look.)
+    cover = mix(cover, fade * smoothstep(0.7, 1.4, diameter / (pp.pixel_angle * distance)), still);
+    if thread {
+        cover = min(diameter * 2.5 / width * select(1.0, 2.2, layer > 0u), 1.0) * fade * climbs;
+    }
 
     // Its light. The sky and land all round it (a drop is a lens; a flake is lit by them), the sun where the clouds
     // let it through, and lightning.
@@ -385,6 +427,14 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     out.still = vec2<f32>(select(select(still, 2.0, scrap), -glass, glass > 0.0), pixels);
     out.toward = toward;
     out.aside = select(select(aside, k * 6.2832, scrap), thrown, glass > 0.0);
+    if thread {
+        // Against the sky it is the darker (it shows the land upside down), against the water and the hills the brighter.
+        out.radiance *= mix(1.35, 0.5, smoothstep(-0.01, 0.06, toward.y));
+        out.middle = diameter * 6.5 / (pp.pixel_angle * distance);
+        // (4: it has left the water, so it has no foot and ends in a point.)
+        out.still.x = select(3.0, 4.0, torn);
+        out.aside = vec3<f32>(length_m, diameter, k.x * 5.0 + k.z);
+    }
     out.sprite = vec2<f32>(pp.extra.z + min(floor(pick.x * pp.extra.w), max(pp.extra.w - 1.0, 0.0)), select(1.0, -1.0, pick.y < 0.5));
     return out;
 }
@@ -495,6 +545,46 @@ fn fs_main(in: VOut) -> FOut {
         if inside <= 0.0 {
             discard;
         }
+        return out;
+    }
+    if in.still.x > 2.5 {
+        // A thread of water: thick at its foot, waisted, and from about its middle up a string of beads, as any thin jet
+        // breaks (Plateau). Clear in its middle; the sky stands bright along one side of it and thin along the other.
+        let foot = in.along * 0.5 + 0.5;
+        let metres = foot * in.aside.x;
+        let seed = fract(in.aside.z);
+        let breaks = 0.25 + 0.5 * seed;
+        let step_m = in.aside.y * 6.5;
+        // (No two gaps alike: evenly set they were a dotted line. One in five is missing, and a few hang aside.)
+        let at = (metres + pp.time * 5.0) / step_m + in.aside.z * 40.0;
+        let own = hash3(u32(floor(at)) + 7919u * u32(in.aside.z * 40.0));
+        let clear_beads = smoothstep(2.0, 5.0, in.middle);
+        let fat = select(mix(0.35, 1.15, own.x), 0.0, own.y < 0.2);
+        let from_bead = (fract(at) - mix(0.3, 0.7, own.z)) * step_m / max(1.15 * in.aside.y * fat, 1e-5);
+        let whole = mix(0.42, 0.8, foot) * (0.84 + 0.16 * sin(metres / step_m * 6.2832 + in.aside.z)) + 0.2 * smoothstep(0.9, 1.0, foot);
+        let bead = sqrt(max(1.0 - from_bead * from_bead, 0.0)) * min(fat, 1.0);
+        // (The quad is two and a half times as wide as the thread: its last hand's breadth spreads on the water.)
+        let half_wide = mix(mix(0.5, bead, clear_beads), whole, smoothstep(breaks - 0.12, breaks + 0.12, foot))
+            * select(mix(1.0, 0.4, smoothstep(0.0, 0.35, in.aside.x - metres)), 0.4 * smoothstep(0.0, 1.5, in.aside.x - metres), in.still.x > 3.5);
+        let across = in.across + (own.y - 0.5) * 0.7 * (1.0 - smoothstep(breaks - 0.12, breaks + 0.12, foot)) * (1.0 - min(fat, 1.0));
+        let x = across / max(half_wide, 1e-3);
+        let soft = clamp(2.0 / max(in.still.y, 1.0), 0.05, 1.0);
+        // Higher up it is drops, then mist, then cloud.
+        let there = in.cover * smoothstep(0.0, soft, half_wide - abs(across) + 0.5 * soft * half_wide) * smoothstep(0.0, 0.5, foot);
+        if there <= 0.002 {
+            discard;
+        }
+        let edge = smoothstep(0.25, 0.95, abs(x));
+        let sideways = normalize(cross(vec3<f32>(0.0, -1.0, 0.0), in.toward) + vec3<f32>(1e-5, 0.0, 0.0));
+        let n = sideways * clamp(x, -1.0, 1.0) - in.toward * sqrt(max(1.0 - x * x, 0.0));
+        let toward_sun = normalize(normalize(pp.sun_direction) - in.toward);
+        // (Its skin ripples, so the sun's image is drawn out along it and breaks up.)
+        let near = max(dot(normalize(n.xz + vec2<f32>(1e-5, 0.0)), normalize(toward_sun.xz + vec2<f32>(1e-5, 0.0))), 0.0);
+        let sparks = pow(near, 60.0) * (0.35 + 0.65 * sin(metres * 71.0 + in.aside.z * 9.0) * sin(metres * 23.0));
+        let light = in.radiance * mix(0.55, 1.35, smoothstep(-0.6, 0.9, x)) + pp.sun_light * sun_through() * max(sparks, 0.0) * 0.6;
+        let hides = there * max(mix(0.22, 0.9, edge), min(1.6 / max(in.still.y, 1.0), 0.9));
+        out.colour = vec4<f32>(light * hides, hides);
+        out.reactive = vec4<f32>(clamp(hides * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
         return out;
     }
     if in.still.x > 1.5 {
