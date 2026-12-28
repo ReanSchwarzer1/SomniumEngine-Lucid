@@ -3306,6 +3306,12 @@ impl SomniumRenderer {
         self.shadow_caster_content_revision = self.shadow_caster_content_revision.wrapping_add(1);
     }
 
+    /// The EV100 the eye had adapted to a few frames ago (`auto_exposure`); nothing until one is read.
+    #[must_use]
+    pub fn metered_ev(&self) -> Option<f32> {
+        self.auto_exposure_pass.metered_ev().filter(|_| self.auto_exposure)
+    }
+
     /// Add a local light (Point or Spot) for this frame (Phase 13C). Past the cap the frame keeps the ones that
     /// matter most at the eye (`cluster::keep_most_seen`), not the first submitted.
     pub fn submit_local_light(&mut self, light: crate::cluster::GpuLocalLight) {
