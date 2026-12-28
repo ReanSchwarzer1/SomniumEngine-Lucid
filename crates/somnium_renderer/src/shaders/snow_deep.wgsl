@@ -703,7 +703,9 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         let thin = smoothstep(0.12, 0.5, way);
         // The player's own prints: holes with the snow's blue shade in them, shallow where the way is packed or little lies.
         if snow_params.p3.w > 0.5 && ground && dist < 40.0 && geo_n.y > 0.6 && amount > 0.0 {
-            print = snow_tracks(world.xz) * vec4<f32>(vec2<f32>(snow_fade(footprint, 0.09) * select(1.0, 0.18, snow_dye > 0.0)), vec2<f32>(snow_fade(footprint, 0.3))) * (1.0 - 0.45 * thin * (1.0 - snow_dye));
+            print = snow_tracks(world.xz) * vec4<f32>(vec2<f32>(snow_fade(footprint, 0.09) * select(1.0, 0.18, snow_dye > 0.0)), vec2<f32>(snow_fade(footprint, 0.3)));
+            // Packed snow gives less under a boot: a shallower hole. Its floor is no paler for that (below).
+            print = vec4<f32>(print.xy * (1.0 - 0.45 * thin * (1.0 - snow_dye)), print.zw);
         }
         let skin = snow_skin(world.xz, footprint, select(1.0, 1.7, dry)) * smoothstep(0.55, 0.85, geo_n.y) * (1.0 - 0.6 * thin) + lane.slope
             - bank.xy * 0.75 + print.xy;
@@ -713,7 +715,10 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face
         let packed = mix(mix(vec3<f32>(0.66, 0.66, 0.655), snow_params.p6.rgb * 0.8, snow_dye), mix(wet, SNOW_SLUSH, damp), lane.dirt * 0.62)
             * (1.0 - 0.36 * lane.hollow);
         s.albedo = mix(s.albedo, mix(wet, packed, amount), thin);
-        s.albedo *= mix(vec3<f32>(1.0), select(vec3<f32>(0.49, 0.54, 0.61), vec3<f32>(0.80), snow_dye > 0.0), print.z * amount);
+        // The floor of a print: in deep snow it lies in the hole's blue shade; thin snow is pressed until the wet ground
+        // shows through. (At half this the camera's shoulder ate it, and the print was one dark line: s23tracks.)
+        let floor_tint = select(mix(vec3<f32>(0.42, 0.47, 0.55), vec3<f32>(0.30, 0.30, 0.31), thin), vec3<f32>(0.80), snow_dye > 0.0);
+        s.albedo *= mix(vec3<f32>(1.0), floor_tint, print.z * amount);
         if dry {
             // Not one flat colour: thicker and thinner falls of it, and pale ash among the black.
             let tone = 1.0 + 0.5 * (snow_noise(world.xz, 1.7) - 0.5) * snow_fade(footprint, 1.7)
