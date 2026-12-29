@@ -53,6 +53,8 @@ struct VolumetricRange {
 
 /// Half the fire's sheet and the star's quad, body radii, and the sheet's side, texels.
 const REACH: f32 = 4.5;
+/// Half the quad of a raging star: the ember air reaches past its fire, as far as a storm's tear lets the eye see.
+const REACH_RAGE: f32 = 9.0;
 const FIRE_SIDE: f32 = 512.0;
 /// The sheet's middle and half its size, body radii: the body and the torn piece, no more.
 const SHEET_AT: vec2<f32> = vec2<f32>(0.62, -0.22);
@@ -117,7 +119,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VOut {
     let right = normalize(cross(view.sun_dir, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(1e-5, 0.0, 0.0));
     let up = cross(right, view.sun_dir);
     var out: VOut;
-    out.p = corner * REACH;
+    out.p = corner * select(REACH, REACH_RAGE, view.rage > 0.0);
     // On the plane a unit away the body's radius is its half width's tangent.
     let unit = tan(radians(0.5 * view.size_deg));
     out.ray = view.sun_dir + (right * out.p.x + up * out.p.y) * unit;
@@ -160,13 +162,19 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let level = clamp(mix(STAR_LEVEL, STAR_LEVEL_RAGE, clamp(view.rage, 0.0, 1.0)) / max(exposure, 1e-9), 2.0 * in.sky, 34.0 * in.sky);
     STAR_RAGE = clamp(view.rage, 0.0, 1.0);
     // What streams off it comes from its own sheet, but where the body cuts it, its edge is drawn as fine as the screen.
-    var fire: vec3<f32>;
-    if s.a > 0.003 || dot(in.p, in.p) < 1.10 {
+    let r = length(in.p);
+    var fire = vec3<f32>(0.0);
+    if r > REACH {
+        // Past its fire there is the air alone.
+    } else if s.a > 0.003 || dot(in.p, in.p) < 1.10 {
         fire = star_fire(in.p, view.time, star_reach_wide(), in.beat, star_day(), s.a);
     } else {
         fire = textureSampleLevel(fire_tex, sheet_samp, in.p / REACH * vec2<f32>(0.5, -0.5) + 0.5, 0.0).rgb;
     }
-    let lived = star_live_over(in.p, Star(s.rgb, s.a), view.time, star_reach_wide(), i32(view.rocks), px, star_day(), in.beat, fire);
+    var lived = Star(vec3<f32>(0.0), 0.0);
+    if r <= REACH {
+        lived = star_live_over(in.p, Star(s.rgb, s.a), view.time, star_reach_wide(), i32(view.rocks), px, star_day(), in.beat, fire);
+    }
     var light = min(lived.light, vec3<f32>(9.0));
     // A raging star's bolts are seen by day too.
     let bolts = max(low, 1.6 * STAR_RAGE);
@@ -196,7 +204,8 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // The air's own glare round the sun is brighter than this body: left whole it bleached it to a pale moon in a haze
     // (s10sun, 28 Dec). It is held back toward the sky beside it, most by the body, and not at all where the quad ends.
     // Round a raging one nearly all of it goes, or its flares are lost in white.
-    let calm = mix(0.80, 0.94, STAR_RAGE) * (1.0 - smoothstep(mix(0.9, 1.9, STAR_RAGE), 4.4, length(in.p))) * (1.0 - cover);
+    let fades = 1.0 - smoothstep(mix(0.9, 1.4, STAR_RAGE), mix(4.4, 8.8, STAR_RAGE), r);
+    let calm = mix(0.80, 0.94, STAR_RAGE) * mix(fades, fades * fades, STAR_RAGE) * (1.0 - cover);
     // And the air there is lit by its fire: a sullen ember sky, never a calm day's blue.
     light += in.plain * mix(vec3<f32>(1.0), vec3<f32>(0.92, 0.50, 0.32), STAR_RAGE) * calm;
     cover += calm;

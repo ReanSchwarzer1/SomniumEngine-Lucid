@@ -297,6 +297,13 @@ var<private> TEAR_ROUGH: f32 = 0.0;
 /// through, not a thinner lid (st1, 29 Dec: a lid lit through stood round the sun as one flat cream band, cut out).
 var<private> TEAR_VEIL: f32 = 1.0;
 const TEAR_VEIL_LEAST: f32 = 0.012;
+/// Along this ray, what the torn rim has of that water: fibres and gaps, for torn cloud is never one even film.
+var<private> TEAR_FRAY: f32 = 1.0;
+const TEAR_FRAY_THIN: f32 = 0.10;
+const TEAR_FRAY_THICK: f32 = 2.6;
+/// The most of the sun's light a cloud beside a raging sun sends on toward the eye (a knee, per unit of its light): its
+/// whole forward peak is a dozen times past white, and every shape in the rim was lost in one cream band (v2's bench).
+const TEAR_KNEE: f32 = 0.14;
 /// The least of its water the rim keeps for the sun's way through it (`light_march`). As thin to the sun as to the eye, it
 /// scattered the sun's whole light forward, far past white, and stood as one flat band (st1b, 29 Dec).
 const TEAR_VEIL_LIT: f32 = 0.035;
@@ -336,6 +343,9 @@ fn tear_ready(ray_dir: vec3<f32>) {
             let drift = vec3<f32>(at.x + cp.wind_offset.x, at.y, at.z + cp.wind_offset.y);
             TEAR_ROUGH = v.a.w * (textureSampleLevel(base_noise_tex, cloud_sampler, drift / 9700.0, 0.0).r
                 + 0.5 * textureSampleLevel(base_noise_tex, cloud_sampler, drift / 3100.0, 0.0).r - 0.95);
+            let fibre = 0.6 * textureSampleLevel(base_noise_tex, cloud_sampler, drift / 1900.0 + vec3<f32>(0.31, 0.0, 0.57), 0.0).r
+                + 0.4 * textureSampleLevel(base_noise_tex, cloud_sampler, drift / 610.0, 0.0).r;
+            TEAR_FRAY = mix(TEAR_FRAY_THIN, TEAR_FRAY_THICK, smoothstep(0.42, 0.82, fibre));
         }
     }
 }
@@ -351,7 +361,7 @@ fn storm_slab(at: vec3<f32>) -> f32 {
             keep = mix(1.0, TEAR_KEEPS, (1.0 - smoothstep(TEAR_A.x, TEAR_A.y, off)) * mix(TEAR_A.z, 1.0, SUN_TEAR));
             // Squared: a kilometre of cloud at a tenth of its water is still a wall.
             let thins = smoothstep(0.42, 1.0, keep);
-            TEAR_VEIL = max(mix(1.0, mix(TEAR_VEIL_LEAST, 1.0, thins * thins), SUN_TEAR), TEAR_VEIL_FLOOR);
+            TEAR_VEIL = max(mix(1.0, mix(TEAR_VEIL_LEAST * TEAR_FRAY, 1.0, thins * thins), SUN_TEAR), TEAR_VEIL_FLOOR);
         }
     }
     if !STORM_HOLES {
@@ -1434,7 +1444,10 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
             }
             optical_depth = slab_light;
         }
-        let sun_energy = sun_octaves(optical_depth, cos_theta);
+        var sun_energy = sun_octaves(optical_depth, cos_theta);
+        if TEAR_KEEPS < 1.0 {
+            sun_energy = mix(sun_energy, sun_energy / (1.0 + sun_energy / TEAR_KNEE), SUN_TEAR * smoothstep(0.55, 0.80, cos_theta));
+        }
 
         // Radiance arriving at the sample: the sun through its octaves, the sun again as diffused light (Lambertian,
         // half-lit on average, and only where the cloud is dense enough to diffuse: wisps stay single-scatter), and
