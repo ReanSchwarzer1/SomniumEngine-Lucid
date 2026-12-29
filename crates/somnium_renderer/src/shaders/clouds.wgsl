@@ -280,36 +280,76 @@ fn storm_rot(p: vec2<f32>, angle: f32) -> vec2<f32> {
     return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
-/// What the slab keeps of its coverage at a place: 1, less inside a storm's holes.
 /// How much of the tear round the sun the ray at hand sees: all of it for the eye, less for the ground's shadow (a storm
 /// is dark under the sun it lets through).
 var<private> SUN_TEAR: f32 = 1.0;
+/// The tear (B14), made ready once a ray by `tear_ready`: what it leaves of the cover (1, there is none), its volume's `a`
+/// (how far from the sun it is clear and where it ends, radians; the share of it the ground's shadow has; how ragged),
+/// its long way and its narrow way across the sky, and the clouds' noise that tears its edge along this ray.
+/// (Worked out at every step, and every step toward the sun, it cost as much as the clouds: the storm bench, 29 Dec.)
+var<private> TEAR_KEEPS: f32 = 1.0;
+var<private> TEAR_A: vec4<f32>;
+var<private> TEAR_SUN: vec3<f32>;
+var<private> TEAR_ALONG: vec3<f32>;
+var<private> TEAR_OVER: vec3<f32>;
+var<private> TEAR_ROUGH: f32 = 0.0;
+/// Whether any storm body stands, and any hole but the tear: with neither, no step looks through the volumes.
+var<private> STORM_BODIES: bool = true;
+var<private> STORM_HOLES: bool = true;
 
-fn storm_slab(at: vec3<f32>) -> f32 {
-    let world_xz = at.xz;
-    var keep = 1.0;
+fn tear_ready(ray_dir: vec3<f32>) {
+    STORM_BODIES = false;
+    STORM_HOLES = false;
     for (var i = 0u; i < storm.counts.x; i = i + 1u) {
         let v = storm.volumes[i];
-        if storm_is_modifier(v) && v.b.w > 0.5 {
-            // The tear round the sun (B14): a cone from the eye, so it is where the sun is at every height of the deck.
-            // a: how far from the sun it is clear and where it ends (radians), and the share of it the ground's shadow
-            // has. Its edge is torn by the clouds' own noise, or it is a bowl cut in a ceiling.
-            let sun = normalize(cp.sun_direction);
-            let way = normalize(at - cp.camera_pos);
-            if dot(way, sun) > 0.6 {
-                // A rift, not a hole: long across the sky and leaning, narrow up it.
-                let side = normalize(vec3<f32>(-sun.z, 0.0, sun.x) + vec3<f32>(1e-4, 0.0, 0.0));
-                let lean = normalize(side + 0.35 * cross(side, sun));
-                let along = dot(way, lean);
-                let over = dot(way, cross(lean, sun));
-                let drift = vec3<f32>(at.x + cp.wind_offset.x, at.y, at.z + cp.wind_offset.y);
-                let rough = textureSampleLevel(base_noise_tex, cloud_sampler, drift / 9700.0, 0.0).r + 0.5 * textureSampleLevel(base_noise_tex, cloud_sampler, drift / 3100.0, 0.0).r - 0.95;
-                let off = length(vec2<f32>(along * 0.42, over * 1.25)) + rough * v.a.w;
-                keep *= mix(1.0, clamp(v.size.z, 0.0, 1.0), (1.0 - smoothstep(v.a.x, v.a.y, off)) * mix(v.a.z, 1.0, SUN_TEAR));
-            }
-        } else if storm_is_modifier(v) {
+        if !storm_is_modifier(v) {
+            STORM_BODIES = true;
+            continue;
+        }
+        if v.b.w <= 0.5 {
+            STORM_HOLES = true;
+            continue;
+        }
+        TEAR_SUN = normalize(cp.sun_direction);
+        // An eye that looks well away from the sun meets none of it, and its cloud is lit as under a whole deck.
+        if dot(ray_dir, ray_dir) > 0.5 && dot(ray_dir, TEAR_SUN) < 0.45 {
+            continue;
+        }
+        TEAR_KEEPS = clamp(v.size.z, 0.0, 1.0);
+        TEAR_A = v.a;
+        // A rift, not a hole: long across the sky and leaning, narrow up it. A cone from the eye, so it is where the sun is
+        // at every height of the deck.
+        let side = normalize(vec3<f32>(-TEAR_SUN.z, 0.0, TEAR_SUN.x) + vec3<f32>(1e-4, 0.0, 0.0));
+        let lean = normalize(side + 0.35 * cross(side, TEAR_SUN));
+        TEAR_ALONG = lean * 0.42;
+        TEAR_OVER = cross(lean, TEAR_SUN) * 1.25;
+        if ray_dir.y > 0.01 && dot(ray_dir, TEAR_SUN) > 0.55 {
+            let at = cp.camera_pos + ray_dir * (max(cp.layer_bottom + 0.3 * cp.layer_thickness - cp.camera_pos.y, 50.0) / ray_dir.y);
+            let drift = vec3<f32>(at.x + cp.wind_offset.x, at.y, at.z + cp.wind_offset.y);
+            TEAR_ROUGH = v.a.w * (textureSampleLevel(base_noise_tex, cloud_sampler, drift / 9700.0, 0.0).r
+                + 0.5 * textureSampleLevel(base_noise_tex, cloud_sampler, drift / 3100.0, 0.0).r - 0.95);
+        }
+    }
+}
+
+/// What the slab keeps of its coverage at a place: 1, less inside a storm's holes and the tear round the sun.
+fn storm_slab(at: vec3<f32>) -> f32 {
+    var keep = 1.0;
+    if TEAR_KEEPS < 1.0 {
+        let way = normalize(at - cp.camera_pos);
+        if dot(way, TEAR_SUN) > 0.6 {
+            let off = length(vec2<f32>(dot(way, TEAR_ALONG), dot(way, TEAR_OVER))) + TEAR_ROUGH;
+            keep = mix(1.0, TEAR_KEEPS, (1.0 - smoothstep(TEAR_A.x, TEAR_A.y, off)) * mix(TEAR_A.z, 1.0, SUN_TEAR));
+        }
+    }
+    if !STORM_HOLES {
+        return keep;
+    }
+    for (var i = 0u; i < storm.counts.x; i = i + 1u) {
+        let v = storm.volumes[i];
+        if storm_is_modifier(v) && v.b.w <= 0.5 {
             // What a hole leaves of the cover in its middle (size.z; 0, all gone): a veil the sun burns through.
-            keep *= mix(clamp(v.size.z, 0.0, 1.0), 1.0, smoothstep(v.size.x, v.size.x + v.a.x, length(world_xz - v.pos.xz)));
+            keep *= mix(clamp(v.size.z, 0.0, 1.0), 1.0, smoothstep(v.size.x, v.size.x + v.a.x, length(at.xz - v.pos.xz)));
         }
     }
     return keep;
@@ -786,7 +826,7 @@ fn storm_sample(p: vec3<f32>, cheap: bool) -> StormSample {
 /// Density at a world point: the slab and every storm body.
 fn cloud_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
     var density = slab_density(world_pos, cheap);
-    if storm.counts.x > 0u {
+    if STORM_BODIES {
         density += storm_sample(world_pos, cheap).density;
     }
     return density;
@@ -1115,6 +1155,7 @@ struct CloudRay {
 fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool) -> CloudRay {
     let span = interval.y - interval.x;
     let steps = max(i32(cp.max_steps), 8);
+    tear_ready(ray_dir);
 
     // The storm bodies this ray crosses: where, and the finest step each asks for. Inside one the march steps by the
     // body's own size, not the slab's: a funnel is a hundred metres wide and the slab's long step is two hundred.
@@ -1587,6 +1628,7 @@ fn cloud_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     SUN_TEAR = 0.0;
+    tear_ready(vec3<f32>(0.0));
     let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(dims);
     let ground = vec2<f32>(
         cp.camera_pos.x + (uv.x * 2.0 - 1.0) * cp.shadow_extent,
