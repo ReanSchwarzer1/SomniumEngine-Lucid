@@ -184,7 +184,7 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
     // A storm's holes take coverage, so their rims dissolve as a cloud's edge does.
     // In a thin sky the last of the field stood as single scraps in clear air (over the Seter, the lead, 26 Dec 2026):
     // the cover falls away faster there. A full sky (`thin` 0) and an unheaped deck keep all of theirs.
-    let coverage = weather.r * mix(1.0, smoothstep(0.30, 0.50, weather.r), cp.thin) * storm_slab(world_pos.xz);
+    let coverage = weather.r * mix(1.0, smoothstep(0.30, 0.50, weather.r), cp.thin) * storm_slab(world_pos);
     if coverage <= 0.001 {
         return 0.0;
     }
@@ -281,11 +281,21 @@ fn storm_rot(p: vec2<f32>, angle: f32) -> vec2<f32> {
 }
 
 /// What the slab keeps of its coverage at a place: 1, less inside a storm's holes.
-fn storm_slab(world_xz: vec2<f32>) -> f32 {
+/// How much of the tear round the sun the ray at hand sees: all of it for the eye, less for the ground's shadow (a storm
+/// is dark under the sun it lets through).
+var<private> SUN_TEAR: f32 = 1.0;
+
+fn storm_slab(at: vec3<f32>) -> f32 {
+    let world_xz = at.xz;
     var keep = 1.0;
     for (var i = 0u; i < storm.counts.x; i = i + 1u) {
         let v = storm.volumes[i];
-        if storm_is_modifier(v) {
+        if storm_is_modifier(v) && v.b.w > 0.5 {
+            // The tear round the sun (B14): a cone from the eye, so it is where the sun is at every height of the deck.
+            // a: the cosines of its clear middle and of its end, and the share of it the ground's shadow has.
+            let c = dot(normalize(at - cp.camera_pos), normalize(cp.sun_direction));
+            keep *= mix(1.0, clamp(v.size.z, 0.0, 1.0), smoothstep(v.a.y, v.a.x, c) * mix(v.a.z, 1.0, SUN_TEAR));
+        } else if storm_is_modifier(v) {
             // What a hole leaves of the cover in its middle (size.z; 0, all gone): a veil the sun burns through.
             keep *= mix(clamp(v.size.z, 0.0, 1.0), 1.0, smoothstep(v.size.x, v.size.x + v.a.x, length(world_xz - v.pos.xz)));
         }
@@ -1317,7 +1327,7 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
         var underside = 1.0;
         if cp.heap > 0.0 && slab > 0.0 {
             let in_layer = clamp((p.y - cp.layer_bottom) / max(cp.layer_thickness, 1.0), 0.0, 1.0);
-            let in_heap = clamp(in_layer / heap_squash(weather_here.r * storm_slab(p.xz)), 0.0, 1.0);
+            let in_heap = clamp(in_layer / heap_squash(weather_here.r * storm_slab(p)), 0.0, 1.0);
             // The shade is the heap's mass over the sample, so a thin wisp keeps the sky's fill: at half fill its
             // light came to less than the sky it hides, and it read as a dark streak (C16, the lead's 15:15 look).
             let massed = select(1.0, 1.0 - exp(-4.0 * density), HEAP_UNDERSIDE);
@@ -1564,6 +1574,7 @@ fn cloud_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    SUN_TEAR = 0.0;
     let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(dims);
     let ground = vec2<f32>(
         cp.camera_pos.x + (uv.x * 2.0 - 1.0) * cp.shadow_extent,

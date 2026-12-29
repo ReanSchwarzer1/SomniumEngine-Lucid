@@ -52,13 +52,15 @@ fn wind_offset(
     let front = dot(pivot.xz, dir) * 0.09 - time * 0.9;
     let gust = 0.55 + 0.45 * (0.5 + 0.5 * sin(front)) * (0.6 + 0.4 * sin(time * 0.37 + phase));
     // Drag grows with speed and saturates: a gale does not lay a pine flat.
-    let drag = min(speed * 0.22, 1.6);
-    let sway = 0.7 + 0.3 * sin(time * 0.9 + phase);
+    // (A storm's does bend it: past nine metres a second the lean grows again, slower, to twice as much; B13.)
+    let gale = clamp((speed - 9.0) * 0.1, 0.0, 1.7);
+    let drag = min(speed * 0.22, 1.6) + gale;
+    let sway = 0.7 + 0.3 * sin(time * 0.9 + phase) + 0.09 * gale * sin(time * 3.1 + phase * 2.0);
     // Each plant leans its own way within about 40 degrees of downwind, and by its own share: one direction for every
     // tuft combed a meadow into lines running to the horizon when seen along the wind (Sunscar, 5 Nov 2026).
     let turn = 0.7 * sin(phase * 3.7);
     let own = vec2<f32>(dir.x * cos(turn) - dir.y * sin(turn), dir.x * sin(turn) + dir.y * cos(turn));
-    let lean = bend * h * h * drag * gust * sway * (0.75 + 0.25 * cos(phase * 2.3));
+    let lean = min(bend * h * h * drag * gust * sway * (0.75 + 0.25 * cos(phase * 2.3)), 0.7 * h);
     var out = vec3<f32>(own.x * lean, 0.0, own.y * lean);
     // A bent stem keeps its length, so its tip drops as it leans.
     out.y = -0.5 * lean * lean / max(h, 0.25);
