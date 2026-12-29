@@ -8621,7 +8621,13 @@ impl SomniumRenderer {
                 scene_present
             };
             // What is kept out of the retro picture is found from the visibility buffer and the paint words.
-            self.postprocess_pass.bind_mask(&ctx.device, &self.vis_pass.view, self.shading_pass.paint_buffer(), &self.vis_pass.depth_view);
+            self.postprocess_pass.bind_mask(
+                &ctx.device,
+                &self.vis_pass.view,
+                self.shading_pass.paint_buffer(),
+                &self.vis_pass.depth_view,
+                self.restir_gi_pass.radiance_view().expect("ReSTIR GI always allocates its radiance target"),
+            );
             if smaa_active {
                 self.profiler.begin(&mut encoder, "SMAA");
                 self.smaa_pass

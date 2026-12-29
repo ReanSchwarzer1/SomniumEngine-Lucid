@@ -31,7 +31,7 @@
 //! | `SOMNIUM_SUN_CLOSE` | off | The first 5 cm of the sun's ray, near the eye, meet other drawn things too (`restir_di.wgsl`). |
 //! | `SOMNIUM_GI_SECOND_BOUNCE` | 0 | 0 to 1: a ReSTIR GI hit on a mesh is also lit by that share of the light gathered last frame (`restir_gi.wgsl`). |
 //! | `SOMNIUM_LAMP_SOFT` | 0 | 0 to 1: metres; a lamp's shadow ray aims over a flame at least this large (`shading.wgsl` `lamp_aim`). |
-//! | `SOMNIUM_LOCAL_EXPOSURE` | 0 | 0 to 1: light far over middle grey is held back by that share of its stops (`postprocess.wgsl` `held_back`). |
+//! | `SOMNIUM_LOCAL_EXPOSURE` | 0 | 0 to 1: seen from inside a room, what lies outside is held back by that share of its stops over the room (`postprocess.wgsl` `outside_hold`). |
 //! | `SOMNIUM_LAMP_MEMORY` | 0 | N: a pixel keeps its lamps' shadows and traces each lamp every Nth frame (`shading.wgsl`). |
 //! | `SOMNIUM_SMOKE_BY_FIRE` | 0 | 1: smoke takes the planet's or the moon's light, and its own fire's (`particle.wgsl`). |
 //! | `SOMNIUM_SOFT_PUFFS` | 0 | 1: spray, dust and mist are torn veils that fade where they meet something (particle.wgsl). |
