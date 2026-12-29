@@ -313,7 +313,7 @@ const TEAR_FRAY_THICK: f32 = 2.6;
 const TEAR_KNEE: f32 = 0.14;
 /// The least of its water the rim keeps for the sun's way through it (`light_march`). As thin to the sun as to the eye, it
 /// was lit through from end to end and stood as one flat band (st1b, 29 Dec): a cloud is bright at its thin edge alone.
-const TEAR_VEIL_LIT: f32 = 0.6;
+const TEAR_VEIL_LIT: f32 = 1.0;
 var<private> TEAR_VEIL_FLOOR: f32 = 0.0;
 /// Whether any storm body stands, and any hole but the tear: with neither, no step looks through the volumes.
 var<private> STORM_BODIES: bool = true;
