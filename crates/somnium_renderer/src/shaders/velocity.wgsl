@@ -99,7 +99,15 @@ fn previous_world(id: u32, prim: u32, world: vec3<f32>) -> vec3<f32> {
     // The point's place on its triangle (barycentric), then the same place on last frame's triangle.
     let e0 = b - a;
     let e1 = c - a;
-    let e2 = world - a;
+    // The depth was drawn a jitter's step beside this pixel's ray, so `world` lies off a tilted triangle. Laid down on it
+    // square it came to stand beside the ray, and a still hand was said to move by up to half a pixel, another way each
+    // frame: the scaler's history of all that moves on its own jumped by a pixel at two of the jitter's eight steps, with
+    // black torn rims (player's count, 29 Dec 2026). So the point is taken where the pixel's own ray meets the triangle.
+    let eye = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
+    let ray = world - eye;
+    let normal = cross(e0, e1);
+    let along = dot(normal, a - eye) / dot(normal, ray);
+    let e2 = eye + ray * select(1.0, along, abs(along - 1.0) < 0.1) - a;
     let d00 = dot(e0, e0);
     let d01 = dot(e0, e1);
     let d11 = dot(e1, e1);
