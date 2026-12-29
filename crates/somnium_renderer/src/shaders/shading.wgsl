@@ -1293,19 +1293,18 @@ fn vis_barycentric(
 }
 
 /// Barycentrics of where the camera ray through `sample_ndc` meets the plane of the triangle `p0 p1 p2` (world
-/// space; from the eye with FROM_EYE). For gradients: `vis_barycentric` divides each vertex by its w, and a long triangle with a vertex near or
+/// space, or from the eye: `origin` is where the eye stands in it). For gradients: `vis_barycentric` divides each vertex by its w, and a long triangle with a vertex near or
 /// behind the eye (a 7.9 m corridor wall panel reaching past the player, 16 Oct) puts that vertex at an enormous NDC,
 /// so the difference between two neighbouring pixels' barycentrics was rounding noise: a mip chosen afresh per row
 /// and column, a plaid on the Office's entry wall. The ray form has no such division. `None` when the ray runs
 /// along the plane.
-fn ray_barycentric(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, sample_ndc: vec2<f32>) -> vec4<f32> {
+fn ray_barycentric(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, origin: vec3<f32>, sample_ndc: vec2<f32>) -> vec4<f32> {
     // From the eye itself, with a camera-relative direction: every ray of a perspective view starts at the eye
     // (this runs only for a vertex within a metre of the eye's plane, which an orthographic view never has), and
     // `inv_view_proj`'s columns cancel 15 km out (at x -15408: 154087.6 against -154103.0, ulp 2^-6), so a
     // direction built through it snapped every 21.6 px at 2560 wide: the "blocky ground" (Sunscar, 5 Nov 2026).
     // Depth 1 is the near plane (reversed-Z): a point on the ray, camera-relative, so the ray's direction.
     let on_ray = view.inv_view_proj_rel * vec4<f32>(sample_ndc, 1.0, 1.0);
-    let origin = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
     let dir = on_ray.xyz / on_ray.w;
     let e1 = p1 - p0;
     let e2 = p2 - p0;
@@ -1479,6 +1478,20 @@ fn eye_glint(surface: Surface, smooth_normal: vec3<f32>, surround: vec3<f32>) ->
     return vec3<f32>(1.0, 0.98, 0.95) * pow(n_dot_h, 350.0) * (level * 40.0 + 0.01);
 }
 
+/// The sky in the wet coat. Not by `evaluate_ibl_specular`: at the coat's roughness three quarters of that came from the
+/// cube's sharpest level, which is the bare sky without its clouds and with the sun in it (ibl.rs `set_cloud_capture`).
+/// Under a grey deck both eyes were blue-white mirrors, and with the sun behind him their corners were white. Level 1 has
+/// the clouds; what stands far over the sky's mean is the sun, whose image `eye_coat` takes beside this, with its shadow.
+fn eye_sky(surface: Surface, smooth_normal: vec3<f32>) -> vec3<f32> {
+    let n_dot_v = max(dot(smooth_normal, surface.view_dir), 1e-4);
+    let sky = textureSampleLevel(env_cube, env_sampler, reflect(-surface.view_dir, smooth_normal), 1.0).rgb;
+    let mean = textureSampleLevel(env_cube, env_sampler, smooth_normal, ENV_MAX_MIP).rgb;
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let held = min(1.0, 3.0 * dot(mean, luma) / max(dot(sky, luma), 1e-4));
+    return sky * env_brdf_approx(vec3<f32>(0.0255), 0.05, n_dot_v)
+        * (held * specular_occlusion(n_dot_v, surface.occlusion, 0.05) * gi_sky_seen);
+}
+
 /// What an eye mirrors besides the sun: `eye_glint`; living, the sky in its wet coat and the light by the lens as a
 /// photograph shows it. `place`: where on the ball this pixel lies, mm from the pupil along the tangent and up the
 /// bitangent. The lamp stands on the side the eye looks to, further off the lens the more the eye is seen from aside, so
@@ -1488,7 +1501,11 @@ fn eye_mirror(surface: Surface, smooth_normal: vec3<f32>, tbn: mat3x3<f32>, plac
     if !LIVING_FACES {
         return eye_glint(surface, smooth_normal, surround);
     }
-    let coat = evaluate_ibl_specular(eye_coat(surface, smooth_normal)) * light.ibl_intensity;
+    // The sky's cube has no land in it: an eye that looks level mirrored the bright horizon where houses, trees and ground
+    // stand, and under a white deck both eyes were silver. Land is taken as a seventh of the sky; the brow hides what is high.
+    let up = reflect(-surface.view_dir, smooth_normal).y;
+    let open = mix(0.15, 1.0, smoothstep(0.05, 0.35, up)) * (1.0 - 0.85 * smoothstep(0.5, 0.85, up));
+    let coat = eye_sky(surface, smooth_normal) * (light.ibl_intensity * open);
     let r = length(place);
     if r >= 6.1 {
         return coat;
@@ -3126,6 +3143,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var r1: vec3<f32>;
     var r2: vec3<f32>;
     var exact = false;
+    // An eye always takes its corners from the camera: its triangles are .6 mm wide, the world's grid out here .5 mm, and
+    // looked at closely the ball stood in steps, whose edges drew upright pale dashes across it (Caelan, 29 Dec 2026).
+    let from_eye = FROM_EYE || (LIVING_FACES && (material.flags & 8u) != 0u);
     // GPU grass (grass_pool.wgsl): the grass instance's triangle is a blade's, rebuilt as the grass draw built it,
     // in world space with its wind; its colour and root shade are the blade's own.
     let is_grass = grass_material(material);
@@ -3184,7 +3204,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             p0 += s0;
             p1 += s1;
             p2 += s2;
-            if FROM_EYE {
+            if from_eye {
                 let o = pivot - view.camera_pos;
                 r0 = (instance.model * vec4<f32>(m0, 0.0)).xyz + o + s0;
                 r1 = (instance.model * vec4<f32>(m1, 0.0)).xyz + o + s1;
@@ -3193,8 +3213,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     }
-    // The corners as everything below takes them: in world metres, or with FROM_EYE from the eye (`seen_from` = zero).
-    let seen_from = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
+    // The corners as everything below takes them: in world metres, or from the eye (`seen_from` = zero).
+    let seen_from = select(view.camera_pos, vec3<f32>(0.0), from_eye);
     if !exact {
         let o = view.camera_pos - seen_from;
         r0 = p0 - o;
@@ -3220,7 +3240,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // (`ray_barycentric`). Its neighbours below follow.
     let near_eye = min(c0.w, min(c1.w, c2.w)) < 1.0;
     if near_eye {
-        let rc = ray_barycentric(r0, r1, r2, target_ndc);
+        let rc = ray_barycentric(r0, r1, r2, seen_from, target_ndc);
         if rc.w > 0.0 {
             bary = rc.xyz;
         }
@@ -3268,8 +3288,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         var bary_x = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
         var bary_y = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
         if near_eye {
-            let rx = ray_barycentric(r0, r1, r2, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
-            let ry = ray_barycentric(r0, r1, r2, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
+            let rx = ray_barycentric(r0, r1, r2, seen_from, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
+            let ry = ray_barycentric(r0, r1, r2, seen_from, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
             if rx.w > 0.0 && ry.w > 0.0 {
                 bary_x = rx.xyz;
                 bary_y = ry.xyz;
