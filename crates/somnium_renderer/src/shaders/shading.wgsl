@@ -81,34 +81,28 @@ fn lamps_before(p: vec3<f32>) -> u32 {
     return 0u;
 }
 
-/// `shadowed_lamp` with what the pixel kept (`before`) and what it keeps now.
-fn remembered_lamp(lit: vec3<f32>, p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3<f32>, light: u32,
-    pixel: vec2<u32>, before: u32, kept: ptr<function, u32>) -> vec3<f32> {
+/// A lamp's bit in a pixel's word, 0 for one without a slot, and whether its ray is to be traced this frame.
+struct LampTurn {
+    bit: u32,
+    ask: bool,
+}
+
+fn lamp_turn(light: u32, pixel: vec2<u32>, before: u32) -> LampTurn {
     //!if LOCAL_SHADOWS
     let given = lamp_memory.slots[light];
     let slot = given & 31u;
     if slot < 16u {
-        let bit = 1u << slot;
-        if !(dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722)) > 1.0e-7) {
-            *kept |= before & bit;
-            return vec3<f32>(0.0);
-        }
         let tile = pixel / 16u;
-        if before != 0u && given < 32u && (slot + tile.x + 2u * tile.y + lamp_memory.frame) % max(LAMP_MEMORY, 1u) != 0u {
-            *kept |= before & bit;
-            return select(vec3<f32>(0.0), lit, (before & bit) != 0u);
-        }
-        let reaches = practical_visibility(p, geometric_normal, emitter);
-        *kept |= select(0u, bit, reaches > 0.5);
-        return lit * reaches;
+        return LampTurn(1u << slot, before == 0u || given > 31u
+            || (slot + tile.x + 2u * tile.y + lamp_memory.frame) % max(LAMP_MEMORY, 1u) == 0u);
     }
     //!endif
-    return shadowed_lamp(lit, p, geometric_normal, emitter);
+    return LampTurn(0u, true);
 }
 
 /// Direct practical shadows use the same built scene as indirect transport.
 /// One ray to the lamp's centre, for every lamp whose light here can be seen
-/// (`shadowed_lamp`). Finite-source penumbrae need a dedicated filter.
+/// (`lamp_seen`). Finite-source penumbrae need a dedicated filter.
 fn practical_visibility(p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3<f32>) -> f32 {
     //!if LOCAL_SHADOWS
     if (cluster_params.shading_mode & 16u) != 0u {
@@ -130,13 +124,10 @@ fn practical_visibility(p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3
     return 1.0;
 }
 
-/// A lamp's light at `p`, shadowed, with no ray for light too faint to see. NaN light is dropped too. 1e-7 is 2e-5
-/// on screen at the darkest exposure (EV100 -8), far under one 8-bit step.
-fn shadowed_lamp(lit: vec3<f32>, p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3<f32>) -> vec3<f32> {
-    if !(dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722)) > 1.0e-7) {
-        return vec3<f32>(0.0);
-    }
-    return lit * practical_visibility(p, geometric_normal, emitter);
+/// Whether a lamp's light here is worth a ray: no light too faint to see, and no NaN. 1e-7 is 2e-5 on screen at the
+/// darkest exposure (EV100 -8), far under one 8-bit step.
+fn lamp_seen(lit: vec3<f32>) -> bool {
+    return dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722)) > 1.0e-7;
 }
 
 /// One lamp's unshadowed light at `p`, and the point its shadow ray aims at. Zero where it cannot reach: out of
@@ -4608,12 +4599,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
 
                 let lamp = lamp_light(ll, surface, hit_point, bitangent, hair);
-                if remember {
-                    local_light_contrib += remembered_lamp(lamp.lit, hit_point, shadow_normal, lamp.at, light_idx,
-                        frag_coord, lamps_known, &lamps_kept);
-                } else {
-                    local_light_contrib += shadowed_lamp(lamp.lit, hit_point, shadow_normal, lamp.at);
-                }
+                var turn = LampTurn(0u, true);
+                if remember { turn = lamp_turn(light_idx, frag_coord, lamps_known); }
+                // One ray in the text for both ways: with three the pass took 2 ms more wherever a lamp shone.
+                var reaches = select(0.0, 1.0, (lamps_known & turn.bit) != 0u);
+                let seen = lamp_seen(lamp.lit);
+                if seen && turn.ask { reaches = practical_visibility(hit_point, shadow_normal, lamp.at); }
+                if seen { local_light_contrib += lamp.lit * reaches; }
+                if reaches > 0.5 { lamps_kept |= turn.bit; }
             }
             //!if LOCAL_SHADOWS
             if remember && all(frag_coord < lamp_memory.size) {
