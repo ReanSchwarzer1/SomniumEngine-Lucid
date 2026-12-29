@@ -181,13 +181,15 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     if view.bolts > 0.5 && bolts > 0.0 && dot(in.p, in.p) < 20.0 {
         light += vec3<f32>(1.0, 0.70, 0.42) * star_bolts(in.p, view.time, i32(view.bolts), px) * 0.12 * bolts * (1.0 - 0.8 * lived.cover);
     }
-    light *= level * mix(vec3<f32>(1.0), view.tint, 0.6 * low);
+    // By day a calm one is white to the eye; a raging one burns in the colour it gives the land, and deeper (th2, 29 Dec:
+    // lit gold all round it, its own body stood silver brown).
+    light *= level * mix(mix(vec3<f32>(1.0), view.tint, 0.6 * low), pow(view.tint, vec3<f32>(1.4)), STAR_RAGE * (1.0 - low));
     // Some of the day's air stands before it: not all of the sky is hidden. By night no star shines through it.
     // A raging one burns through all of it.
     var cover = lived.cover * mix(mix(0.82, 0.95, low), 0.98, STAR_RAGE);
     // Low down the air lies thicker in front of it.
     let dir = normalize(in.ray);
-    let air = mix(0.55, 1.0, smoothstep(-0.02, 0.14, dir.y));
+    let air = mix(mix(0.55, 0.90, STAR_RAGE), 1.0, smoothstep(-0.02, 0.14, dir.y));
     light *= air;
     cover *= air;
     // A fog with a top (a valley's, a dust storm's, a whiteout) hides it as shading lets it hide the sky.

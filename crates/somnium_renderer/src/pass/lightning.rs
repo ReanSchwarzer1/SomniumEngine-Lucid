@@ -109,7 +109,7 @@ fn channel(a: Vec3, b: Vec3, level: f32, from: f32, to: f32, branching: f32, ord
         } else if n < 8 {
             1.0
         } else {
-            (0.02 + 0.98 * ease(s / 0.07)) * if lands { 1.0 } else { 0.05 + 0.95 * ease((1.0 - s) / 0.25) }
+            (0.02 + 0.98 * ease(s / 0.16)) * if lands { 1.0 } else { 0.05 + 0.95 * ease((1.0 - s) / 0.25) }
         };
         out.push(Span { a: points[i], b: points[i + 1], level: level * fade, along: from + (to - from) * i as f32 / n as f32 });
     }

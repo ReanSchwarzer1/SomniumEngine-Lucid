@@ -214,6 +214,10 @@ const VOL_MAX_LOCAL: u32 = 12u;
 /// medium is a bulk average, and the damp air round a lamp in a sea fog is what
 /// the eye reads, so the halos are lifted until they read at street distance.
 const VOL_LOCAL_GAIN: f32 = 3.0;
+/// A light that reaches this far (metres) is lightning, not a lamp: it takes no lamp's gain, and the rain between dims it.
+/// With the lamps' gain and nothing between, one flash made a night's whole sky an even grey day (th2, 29 Dec 2026).
+const VOL_SKY_LIGHT: f32 = 5000.0;
+const VOL_SKY_LIGHT_THROUGH: f32 = 1200.0;
 
 /// In-scattered radiance per unit fog density from the local lights of the
 /// cluster containing `world_pos`, seen along `ray_dir`.
@@ -249,6 +253,9 @@ fn local_inscatter(world_pos: vec3<f32>, ray_dir: vec3<f32>, uv: vec2<f32>, view
         let fade = saturate(1.0 - r * r * r * r);
         let d = max(dist, 0.35);
         var atten = fade * fade / (d * d);
+        if l.light_type == 0u && l.range >= VOL_SKY_LIGHT {
+            atten *= exp(-dist / VOL_SKY_LIGHT_THROUGH) / VOL_LOCAL_GAIN;
+        }
         let dir = to_l / max(dist, 1e-4);
         if l.light_type == 1u {
             atten *= spot_shape(l.direction_ws, -dir, l.spot_cos_outer, l.spot_cos_inner, l._pad2);

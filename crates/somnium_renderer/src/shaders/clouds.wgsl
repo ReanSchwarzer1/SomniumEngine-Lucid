@@ -311,6 +311,8 @@ const TEAR_FRAY_THICK: f32 = 2.6;
 /// The most of the sun's light a cloud beside a raging sun sends on toward the eye (a knee, per unit of its light): its
 /// whole forward peak is a dozen times past white, and every shape in the rim was lost in one cream band (v2's bench).
 const TEAR_KNEE: f32 = 0.14;
+/// The colour of the fire in that rim, over the light's own.
+const TEAR_FIRE: vec3<f32> = vec3<f32>(1.0, 0.64, 0.38);
 /// The least of its water the rim keeps for the sun's way through it (`light_march`). As thin to the sun as to the eye, it
 /// was lit through from end to end and stood as one flat band (st1b, 29 Dec): a cloud is bright at its thin edge alone.
 const TEAR_VEIL_LIT: f32 = 1.0;
@@ -1467,6 +1469,9 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
         if above_air {
             // The sun at this sample, through the air above it and past the planet's shadow where it stands.
             sun_here = cloud_light_at(p, r, sun, 0.0047) * cp.sun_illuminance;
+        }
+        if TEAR_KEEPS < 1.0 {
+            sun_here *= mix(vec3<f32>(1.0), TEAR_FIRE, SUN_TEAR * smoothstep(0.80, 0.96, cos_theta));
         }
         if planet_night {
             sun_here = vec3<f32>(0.0);
