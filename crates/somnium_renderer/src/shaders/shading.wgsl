@@ -4564,7 +4564,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let hair = (material.flags & 16u) != 0u;
             var lamps_kept = 0u;
             var lamps_known = 0u;
-            if LAMP_MEMORY > 0u && cluster_data.count > 0u {
+            // Reading and writing it cost 1.5 ms of a frame: under three lamps a ray each is cheaper.
+            let remember = LAMP_MEMORY > 0u && cluster_data.count > 2u;
+            if remember {
                 lamps_known = lamps_before(hit_point);
             }
             for (var i = 0u; i < cluster_data.count; i++) {
@@ -4606,7 +4608,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
 
                 let lamp = lamp_light(ll, surface, hit_point, bitangent, hair);
-                if LAMP_MEMORY > 0u {
+                if remember {
                     local_light_contrib += remembered_lamp(lamp.lit, hit_point, shadow_normal, lamp.at, light_idx,
                         frag_coord, lamps_known, &lamps_kept);
                 } else {
@@ -4614,7 +4616,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
             }
             //!if LOCAL_SHADOWS
-            if LAMP_MEMORY > 0u && all(frag_coord < lamp_memory.size) {
+            if remember && all(frag_coord < lamp_memory.size) {
                 // Skin's lamps go their own way above and keep nothing.
                 lamp_memory.words[lamp_word(frag_coord, false)] =
                     select(lamps_kept | (lamp_depth_code(view_depth) << 16u), 0u, skin > 0.0);
