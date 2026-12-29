@@ -100,6 +100,25 @@ fn lamp_turn(light: u32, pixel: vec2<u32>, before: u32) -> LampTurn {
     return LampTurn(0u, true);
 }
 
+/// `SOMNIUM_LAMP_SOFT=<0..1>` (light_switches.rs; lane engine, 29 Dec 2026): the least radius in metres a lamp's shadow
+/// takes its softness from; a lamp whose own radius is larger keeps its own. Each pixel's one ray aims at another point
+/// of the flame each frame, and TAA gathers them. It counts frames by the lamps' memory (SOMNIUM_LAMP_MEMORY): without that
+/// the grain stands still. 0: every ray to the centre, a knife's edge, and nothing changes.
+const LAMP_SOFT: f32 = 0.0;
+
+/// A point of the disc of `radius` about `at` that faces `p`, this pixel's for this frame.
+fn lamp_aim(p: vec3<f32>, at: vec3<f32>, radius: f32, pixel: vec2<f32>, light_idx: u32) -> vec3<f32> {
+    let to = normalize(at - p);
+    let side = normalize(cross(to, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(to.y) > 0.9)));
+    var frame = light_idx * 7u;
+    //!if LOCAL_SHADOWS
+    frame += lamp_memory.frame;
+    //!endif
+    let turn = interleaved_gradient_noise(pixel, frame) * 6.2831853;
+    let out = radius * sqrt(interleaved_gradient_noise(pixel.yx + vec2<f32>(37.0, 17.0), frame));
+    return at + (side * cos(turn) + cross(to, side) * sin(turn)) * out;
+}
+
 /// Direct practical shadows use the same built scene as indirect transport.
 /// One ray to the lamp's centre, for every lamp whose light here can be seen
 /// (`lamp_seen`). Finite-source penumbrae need a dedicated filter.
@@ -4604,7 +4623,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 // One ray in the text for both ways: with three the pass took 2 ms more wherever a lamp shone.
                 var reaches = select(0.0, 1.0, (lamps_known & turn.bit) != 0u);
                 let seen = lamp_seen(lamp.lit);
-                if seen && turn.ask { reaches = practical_visibility(hit_point, shadow_normal, lamp.at); }
+                if seen && turn.ask {
+                    var at = lamp.at;
+                    if LAMP_SOFT > 0.0 && ll.light_type != 4u {
+                        at = lamp_aim(hit_point, at, max(ll.radius, LAMP_SOFT), in.clip_pos.xy, light_idx);
+                    }
+                    reaches = practical_visibility(hit_point, shadow_normal, at);
+                }
                 if seen { local_light_contrib += lamp.lit * reaches; }
                 if reaches > 0.5 { lamps_kept |= turn.bit; }
             }

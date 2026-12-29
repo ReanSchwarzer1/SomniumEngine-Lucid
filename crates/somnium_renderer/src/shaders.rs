@@ -573,6 +573,8 @@ mod tests {
             terrain_morph_fix: true,
             sun_close: true,
             lamp_memory: 3,
+            gi_second_bounce: 1.0,
+            lamp_soft: 0.1,
             fog_traced_far: true,
             sun_clip: true,
             impostor_leaf_fresnel: true,

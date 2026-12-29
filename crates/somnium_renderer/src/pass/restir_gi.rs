@@ -492,6 +492,17 @@ impl RestirGiPass {
                     },
                     count: None,
                 },
+                // Last frame's result, for the second bounce (`GI_SECOND_BOUNCE`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -833,6 +844,7 @@ impl RestirGiPass {
             Some((env, env_sampler)),
             Some(sky),
             Some((cloud_field, cloud_params)),
+            Some(before),
         ) = (
             self.layout.as_ref(),
             self.params.as_ref(),
@@ -843,6 +855,7 @@ impl RestirGiPass {
             self.environment.as_ref(),
             self.sky_view.as_ref(),
             self.cloud_shadow.as_ref(),
+            self.history_view.as_ref(),
         ) else {
             return;
         };
@@ -909,6 +922,10 @@ impl RestirGiPass {
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: cloud_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(before),
                 },
             ],
         }));

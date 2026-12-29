@@ -164,6 +164,15 @@ const GI_SKY_TRACED: bool = false;
 /// `SOMNIUM_GI_GROUND_ROOF=1` (lane engine, 26 Dec 2026, found by places-deep): a mesh hit with the terrain over it
 /// sees no sky (`gi_under_ground`). Given GI_HIT_SKY there, a cellar 20 m down glowed with noon. Off, nothing changes.
 const GI_GROUND_ROOF: bool = false;
+/// `SOMNIUM_GI_SECOND_BOUNCE=<0..1>` (light_switches.rs; lane engine, 29 Dec 2026): the share of the light this texel's
+/// place gathered last frame that a hit on a mesh is lit by as well. One bounce alone leaves a room whose walls no longer
+/// glow with a sky they cannot see too dark. 0, nothing changes.
+/// ponytail: the light at the place the ray came from stands for the light at the hit, right in a room, rough between two;
+/// look the hit up in last frame's picture if a doorway ever glows.
+const GI_SECOND_BOUNCE: f32 = 0.0;
+/// Last frame's result (`gi_accumulate.wgsl`, layer 0: the bounce, and the camera distance it was traced at, 0: none).
+@group(1) @binding(15) var gi_before: texture_2d_array<f32>;
+var<private> gi_gathered: vec3<f32> = vec3<f32>(0.0);
 /// How far that ray looks; past it the sky counts as open (a far hill shades no wall's sky that this term can show).
 const GI_SKY_RAY: f32 = 300.0;
 /// The most one escaped ray may count for against the sky's mean (`SOMNIUM_GI_SKY_CAP`): lower, fewer bright grains
@@ -437,6 +446,11 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
     // `light.color` is already premultiplied by intensity (see
     // `DirectionalLight` in the pool) — the sort of detail that silently costs
     // a factor of 100 000 if assumed rather than checked.
+    if GI_SECOND_BOUNCE > 0.0 && terrain_index < 0 {
+        // Held under the sum's own blow-up: a white wall sends on eight tenths at most.
+        return direct_albedo * ((1.0 / 3.14159265) * irradiance + sky)
+            + min(direct_albedo, vec3<f32>(0.8)) * gi_gathered * GI_SECOND_BOUNCE;
+    }
     return direct_albedo * ((1.0 / 3.14159265) * irradiance + sky);
 }
 
@@ -773,6 +787,9 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         // No candidate this frame: the far side's ray counted the sky and nothing else, and the reservoir, which
         // holds the near side's bounce, goes on from its history as it stands.
     } else if hit.hit && all(hit.emissive <= vec3<f32>(0.0)) {
+        if GI_SECOND_BOUNCE > 0.0 {
+            gi_gathered = textureLoad(gi_before, vec2<i32>(gid.xy), 0, 0).rgb;
+        }
         let radiance = gi_direct_at(hit.pos, hit.normal, hit.albedo, hit.terrain_index, hit.transmission, &seed);
         let p_hat = gi_luma(radiance);
         if p_hat > 0.0 {
