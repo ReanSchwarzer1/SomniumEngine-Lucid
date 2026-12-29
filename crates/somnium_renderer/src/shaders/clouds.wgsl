@@ -256,8 +256,12 @@ fn slab_density(world_pos: vec3<f32>, cheap: bool) -> f32 {
     // where it is evaporating. The cheap density (the light march, the ground's shadow, the search) keeps the old ramp's
     // weight, so the light through a heap is what it was.
     let edge = mix(DOME_EDGE_BASE, DOME_EDGE, smoothstep(0.1, 0.4, profile_height));
-    let heaped = clamp(inside / select(edge, 1.0, cheap), 0.0, 1.0) * coverage;
-    return mix(sheet, heaped, cp.heap) * cp.density * TEAR_VEIL;
+    let heaped = clamp(inside / select(mix(edge, 1.0, TEAR_TORN), 1.0, cheap), 0.0, 1.0) * coverage;
+    var water = mix(sheet, heaped, cp.heap);
+    if !cheap && TEAR_TORN > 0.0 {
+        water *= mix(1.0, pow(max(water, 1e-4), TEAR_THINS_OUT), TEAR_TORN);
+    }
+    return water * cp.density * TEAR_VEIL;
 }
 
 /// The margin over which a heap goes from clear at its surface to full: over its dome, and at its base.
@@ -296,7 +300,10 @@ var<private> TEAR_ROUGH: f32 = 0.0;
 /// How much of its water the cloud at hand keeps (`storm_slab`): at the tear's rim it is a torn veil the light comes
 /// through, not a thinner lid (st1, 29 Dec: a lid lit through stood round the sun as one flat cream band, cut out).
 var<private> TEAR_VEIL: f32 = 1.0;
-const TEAR_VEIL_LEAST: f32 = 0.012;
+/// How torn it is: 1 where the tear begins, 0 past its rim. A torn heap thins out to its edge; elsewhere it is crisp.
+var<private> TEAR_TORN: f32 = 0.0;
+const TEAR_THINS_OUT: f32 = 2.0;
+const TEAR_VEIL_LEAST: f32 = 0.0015;
 /// Along this ray, what the torn rim has of that water: fibres and gaps, for torn cloud is never one even film.
 var<private> TEAR_FRAY: f32 = 1.0;
 const TEAR_FRAY_THIN: f32 = 0.10;
@@ -305,8 +312,8 @@ const TEAR_FRAY_THICK: f32 = 2.6;
 /// whole forward peak is a dozen times past white, and every shape in the rim was lost in one cream band (v2's bench).
 const TEAR_KNEE: f32 = 0.14;
 /// The least of its water the rim keeps for the sun's way through it (`light_march`). As thin to the sun as to the eye, it
-/// scattered the sun's whole light forward, far past white, and stood as one flat band (st1b, 29 Dec).
-const TEAR_VEIL_LIT: f32 = 0.035;
+/// was lit through from end to end and stood as one flat band (st1b, 29 Dec): a cloud is bright at its thin edge alone.
+const TEAR_VEIL_LIT: f32 = 0.6;
 var<private> TEAR_VEIL_FLOOR: f32 = 0.0;
 /// Whether any storm body stands, and any hole but the tear: with neither, no step looks through the volumes.
 var<private> STORM_BODIES: bool = true;
@@ -354,14 +361,16 @@ fn tear_ready(ray_dir: vec3<f32>) {
 fn storm_slab(at: vec3<f32>) -> f32 {
     var keep = 1.0;
     TEAR_VEIL = 1.0;
+    TEAR_TORN = 0.0;
     if TEAR_KEEPS < 1.0 {
         let way = normalize(at - cp.camera_pos);
         if dot(way, TEAR_SUN) > 0.6 {
             let off = length(vec2<f32>(dot(way, TEAR_ALONG), dot(way, TEAR_OVER))) + TEAR_ROUGH;
             keep = mix(1.0, TEAR_KEEPS, (1.0 - smoothstep(TEAR_A.x, TEAR_A.y, off)) * mix(TEAR_A.z, 1.0, SUN_TEAR));
-            // Squared: a kilometre of cloud at a tenth of its water is still a wall.
+            // A power: a kilometre of cloud at a hundredth of its water is still a wall.
             let thins = smoothstep(0.42, 1.0, keep);
-            TEAR_VEIL = max(mix(1.0, mix(TEAR_VEIL_LEAST * TEAR_FRAY, 1.0, thins * thins), SUN_TEAR), TEAR_VEIL_FLOOR);
+            TEAR_TORN = (1.0 - thins) * SUN_TEAR;
+            TEAR_VEIL = max(mix(1.0, pow(TEAR_VEIL_LEAST * TEAR_FRAY, 1.0 - thins), SUN_TEAR), TEAR_VEIL_FLOOR);
         }
     }
     if !STORM_HOLES {
