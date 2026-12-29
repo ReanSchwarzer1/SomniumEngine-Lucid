@@ -582,6 +582,7 @@ mod tests {
             steady_streaks: true,
             living_faces: true,
             body_march: true,
+            dry_ground: true,
             cloud_haze: true,
             heap_underside: true,
             wet_shore: 0.8,

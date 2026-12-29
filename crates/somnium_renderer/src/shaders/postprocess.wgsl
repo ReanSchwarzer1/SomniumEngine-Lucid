@@ -609,35 +609,32 @@ fn sky_share(at: vec2<i32>) -> f32 {
     return select(1.0, saturate(sums.x / max(sums.y, 1.0e-6)), sums.y > 1.0e-6);
 }
 
+/// One of `outside_hold`'s 64 x 36 places: seen, under a roof, outside, and its stops by that. Its three reads hang on
+/// nothing, so they go out together: one after another, 2,304 times, they held the picture up for 4.5 ms.
+fn hold_place(i: u32) -> vec4<f32> {
+    let uv = (vec2<f32>(f32(i % 64u), f32(i / 64u)) + 0.5) / vec2<f32>(64.0, 36.0);
+    let at = vec2<i32>(uv * vec2<f32>(textureDimensions(gi_light)));
+    let near = textureLoad(gi_light, at, 0, 0).a;
+    let sums = textureLoad(gi_light, at, 1, 0);
+    let own = textureLoad(hdr_tex, vec2<u32>(uv * vec2<f32>(textureDimensions(hdr_tex))), 0).rgb;
+    // Nothing traced: the sky itself, which is all outside.
+    let share = select(1.0, saturate(sums.x / max(sums.y, 1.0e-6)), near > 0.0 && sums.y > 1.0e-6);
+    let w = smoothstep(0.15, 0.4, share);
+    return vec4<f32>(1.0, select(0.0, 1.0, share < 0.08), w, w * clamp(stops_over_grey(own * metered[0]), -4.0, 10.0));
+}
+
 /// Stops by which the outside is held back in this picture, from 64 x 36 places of it; 0 out of doors.
 fn outside_hold() -> f32 {
     if LOCAL_EXPOSURE <= 0.0 || pp.auto_exposure == 0u {
         return 0.0;
     }
-    let gdims = textureDimensions(gi_light);
-    let ddims = textureDimensions(scene_depth);
-    let hdims = textureDimensions(hdr_tex);
-    var seen = 0.0;
-    var roofed = 0.0;
-    var outside = 0.0;
-    var stops = 0.0;
-    for (var i = 0u; i < 2304u; i++) {
-        let uv = (vec2<f32>(f32(i % 64u), f32(i / 64u)) + 0.5) / vec2<f32>(64.0, 36.0);
-        var share = 1.0;
-        if !depth_is_sky(textureLoad(scene_depth, vec2<u32>(uv * vec2<f32>(ddims)), 0)) {
-            share = sky_share(vec2<i32>(uv * vec2<f32>(gdims)));
-            if share < 0.0 {
-                continue;
-            }
-        }
-        seen += 1.0;
-        roofed += select(0.0, 1.0, share < 0.08);
-        let w = smoothstep(0.15, 0.4, share);
-        outside += w;
-        stops += w * clamp(stops_over_grey(textureLoad(hdr_tex, vec2<u32>(uv * vec2<f32>(hdims)), 0).rgb * metered[0]), -4.0, 10.0);
+    var sum = vec4<f32>(0.0);
+    for (var i = 0u; i < 2304u; i += 8u) {
+        sum += hold_place(i) + hold_place(i + 1u) + hold_place(i + 2u) + hold_place(i + 3u)
+            + hold_place(i + 4u) + hold_place(i + 5u) + hold_place(i + 6u) + hold_place(i + 7u);
     }
-    let room = smoothstep(0.15, 0.35, roofed / max(seen, 1.0)) * saturate(outside / 4.0);
-    return LOCAL_EXPOSURE * room * max(stops / max(outside, 1.0e-3) - HELD_TO, 0.0);
+    let room = smoothstep(0.15, 0.35, sum.y / max(sum.x, 1.0)) * saturate(sum.z / 4.0);
+    return LOCAL_EXPOSURE * room * max(sum.w / max(sum.z, 1.0e-3) - HELD_TO, 0.0);
 }
 
 /// The factor for the exposed light `own` at `uv`, a surface `dist` metres from the eye (1e5: the sky).
@@ -653,6 +650,7 @@ fn held_back(uv: vec2<f32>, dist: f32, own: vec3<f32>, hold: f32) -> f32 {
     var nearest = 1.0e9;
     var share = 0.0;
     var beside = 0.0;
+    var farthest = 0.0;
     for (var k = 0; k < 9; k++) {
         let at = clamp(g + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), gdims - 1);
         let s = sky_share(at);
@@ -661,7 +659,9 @@ fn held_back(uv: vec2<f32>, dist: f32, own: vec3<f32>, hold: f32) -> f32 {
             continue;
         }
         beside = max(beside, s);
-        let off = abs(textureLoad(gi_light, at, 0, 0).a - dist);
+        let away = textureLoad(gi_light, at, 0, 0).a;
+        farthest = max(farthest, away);
+        let off = abs(away - dist);
         if off < nearest {
             nearest = off;
             share = s;
@@ -669,7 +669,9 @@ fn held_back(uv: vec2<f32>, dist: f32, own: vec3<f32>, hold: f32) -> f32 {
     }
     let known = nearest < 0.05 * dist + 0.1;
     let outside = select(0.0, smoothstep(0.1, 0.3, share), known);
-    let edge = min(hold * smoothstep(0.1, 0.3, beside), max(stops_over_grey(own), 0.0));
+    // Farther than all nine: seen through a slit too thin for the grid, which is a window as well. A bright one only.
+    let slit = select(0.0, 1.0, !known && dist > farthest * 1.05 + 0.1);
+    let edge = min(hold * max(smoothstep(0.1, 0.3, beside), slit), max(stops_over_grey(own), 0.0));
     return exp2(-max(hold * outside, edge * (1.0 - outside)));
 }
 
@@ -823,7 +825,8 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     if heated && pp.heat.y > 0.0 {
         hdr = inferior_mirage(hdr, ray);
     }
-    let bloom = textureSample(bloom_tex, hdr_samp, view_uv).rgb;
+    // By day a room's glare comes in at its window: held back as the window is, or it stands as a white cloud before it.
+    let bloom = textureSample(bloom_tex, hdr_samp, view_uv).rgb * select(exp2(-in.hold), 1.0, retro);
     // The photographic camera's lens keeps the energy: the share it spreads into the glare halo (the chain, which the
     // CPU scales by that share over its level count) leaves the image it came from. No threshold there.
     hdr = hdr * select(1.0, 1.0 - pp.photo.y, photo) + bloom * pp.bloom_intensity;

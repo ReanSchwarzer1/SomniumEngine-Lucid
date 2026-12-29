@@ -65,6 +65,14 @@ const SPECK_STEP: i32 = 1;
 /// start smooth, few enough that its own rays outweigh the loan within a quarter of a second.
 const BORROWED_FRAMES: f32 = 4.0;
 
+/// The switch of restir_gi.wgsl, the same words: under a roof the light comes through a window few rays find, and 64 frames
+/// of nine rays still stood as blotches on every wall. There the kept light is read a little blurred, every frame again,
+/// from four places round it on the same surface: over its memory that is a wide soft filter for the price of eight reads.
+/// Shadows by the furniture soften by some twelve pixels at most. Off, or out of doors, nothing changes.
+const GI_SKY_TRACED: bool = false;
+const ROOM_BLUR: f32 = 0.16;
+const ROOM_BLUR_TEXELS: f32 = 3.5;
+
 fn accumulate_luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -229,6 +237,33 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
                 frames = old_frames / weight;
                 if borrowed {
                     frames = min(frames, BORROWED_FRAMES);
+                }
+                old_bounce = old_bounce / weight;
+                old_sky = old_sky / weight;
+                weight = 1.0;
+                let roof = 1.0 - smoothstep(0.1, 0.35, old_sky.x / max(old_sky.y, 1.0e-6));
+                if GI_SKY_TRACED && roof > 0.0 && !borrowed {
+                    // Another turn each frame and each texel, so no star of four points shows.
+                    let turn = 6.2831853 * fract(52.9829189 * fract(dot(vec2<f32>(g) + 5.588238 * f32(acc.frame % 64u), vec2<f32>(0.06711056, 0.00583715))));
+                    let arm = ROOM_BLUR_TEXELS * vec2<f32>(cos(turn), sin(turn));
+                    var soft_bounce = old_bounce;
+                    var soft_sky = old_sky;
+                    var soft = 1.0;
+                    for (var k = 0; k < 4; k = k + 1) {
+                        let to = select(arm, vec2<f32>(-arm.y, arm.x), (k & 1) == 1) * select(1.0, -1.0, k > 1);
+                        let tap = nearest + vec2<i32>(round(to));
+                        if any(tap < vec2<i32>(0)) || any(tap >= dims) {
+                            continue;
+                        }
+                        let a = textureLoad(history, tap, 0, 0);
+                        if a.a > 0.0 && abs(a.a - expected) < 0.02 * expected + 0.03 {
+                            soft_bounce += a.rgb;
+                            soft_sky += textureLoad(history, tap, 1, 0);
+                            soft += 1.0;
+                        }
+                    }
+                    old_bounce = mix(old_bounce, soft_bounce / soft, ROOM_BLUR * roof);
+                    old_sky = mix(old_sky, soft_sky / soft, ROOM_BLUR * roof);
                 }
                 let keep_sky = 1.0 - 1.0 / min(frames + 1.0, max(acc.sky_frames, 1.0));
                 let keep_bounce = 1.0 - 1.0 / min(frames + 1.0, max(acc.bounce_frames, 1.0));

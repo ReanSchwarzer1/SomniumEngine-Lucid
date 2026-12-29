@@ -78,6 +78,12 @@ var<private> brdf_micro_shadow: bool = false;
 /// above; `shading.wgsl` sets it a pixel.
 var<private> brdf_leaf_card: bool = false;
 
+/// `SOMNIUM_DRY_GROUND=1` (light_switches.rs; lane engine, 29 Dec 2026, found by lane world-land): the same bound for every
+/// rough thing, in full from roughness .8, none under .6, so wet ground, worn stone and metal keep their shine. With plain
+/// Schlick a dark green hill seen towards the sun stood nearly white: colourless gloss of twice its own colour and more.
+/// Earth and rough stone are porous: at a grazing light their facets shade each other and no such film is there.
+const DRY_GROUND: bool = false;
+
 /// The split-sum scale/bias pair — Karis' mobile approximation, via Lazarov.
 ///
 /// Split out from `env_brdf_approx` (which now calls it) because `ab` *itself*
@@ -168,6 +174,19 @@ fn diffuse_hammon(
 // FRESNEL - Schlick approximation
 fn F_Schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(saturate(1.0 - v_dot_h), 5.0);
+}
+
+/// The Fresnel of a light's lobe on `surface`: Schlick's, bounded by roughness for `brdf_leaf_card` and `DRY_GROUND`.
+fn lobe_fresnel(surface: Surface, v_dot_h: f32) -> vec3<f32> {
+    var bound = select(0.0, 1.0, brdf_leaf_card);
+    if DRY_GROUND {
+        bound = max(bound, smoothstep(0.6, 0.8, surface.roughness));
+    }
+    if bound <= 0.0 {
+        return F_Schlick(surface.f0, v_dot_h);
+    }
+    let f90 = mix(vec3<f32>(1.0), max(vec3<f32>(1.0 - surface.roughness), surface.f0), bound);
+    return surface.f0 + (f90 - surface.f0) * pow(saturate(1.0 - v_dot_h), 5.0);
 }
 
 // DISTRIBUTION - Trowbridge-Reitz GGX
@@ -269,11 +288,7 @@ fn evaluate_brdf_area_lobe(surface: Surface, l: vec3<f32>, angular_radius: f32) 
 
     let D = D_GGX(angular.n_dot_h, spec_roughness);
     let V = V_SmithGGX(angular.n_dot_v, angular.n_dot_l, spec_roughness);
-    var F = F_Schlick(surface.f0, angular.v_dot_h);
-    if brdf_leaf_card {
-        let f90 = max(vec3<f32>(1.0 - surface.roughness), surface.f0);
-        F = surface.f0 + (f90 - surface.f0) * pow(saturate(1.0 - angular.v_dot_h), 5.0);
-    }
+    let F = lobe_fresnel(surface, angular.v_dot_h);
     var Fr = D * V * F * energy;
 
     let kS = F;

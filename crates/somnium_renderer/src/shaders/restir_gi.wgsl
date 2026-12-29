@@ -168,6 +168,9 @@ const GI_SKY_TRACED: bool = false;
 const GI_GROUND_ROOF: bool = false;
 const GI_ROOM_FROM: f32 = 0.1;
 const GI_ROOM_TO: f32 = 0.35;
+/// The least share of the sky a hit in a room sends on: the light of the many further bounces, which no ray here follows.
+/// Without it a hall lit through slits alone had black walls, and what little light came was all blotches.
+const GI_ROOM_FILL: f32 = 0.2;
 /// `SOMNIUM_GI_SECOND_BOUNCE=<0..1>` (light_switches.rs; lane engine, 29 Dec 2026): the share of the light gathered last
 /// frame at the hit's place that the hit sends on as well, in a room (`GI_ROOM_TO`). One bounce alone leaves a room whose
 /// walls no longer glow with a sky they cannot see too dark. 0, nothing changes.
@@ -428,7 +431,7 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
         let place = gi_place_at(p);
         let open = smoothstep(GI_ROOM_FROM, GI_ROOM_TO, place.a);
         if GI_SKY_TRACED {
-            seen = GI_HIT_SKY * mix(place.a, 1.0, open);
+            seen = GI_HIT_SKY * mix(max(place.a, GI_ROOM_FILL), 1.0, open);
         }
         gathered = place.rgb * (GI_SECOND_BOUNCE * (1.0 - open));
     }
