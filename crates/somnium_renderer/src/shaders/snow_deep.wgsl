@@ -595,20 +595,23 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
     }
     // Soot and ash are dry and light, so the wind has the laying of them: swept off in streaks, banked at a wall's foot.
     let dry = snow_dye > 0.0 && !melts && snow_params.p7.w < 0.3;
+    // As it goes on falling it piles up, and buries: no wind keeps the ground clear, no stone's top stands out, no foot treads
+    // it through (B14; at its most it lay in the joints alone and read as damp: the ground bench, 29 Dec).
+    let heaped = select(0.0, smoothstep(0.004, 0.028, snow_params.p7.x), dry);
     // A powder has no edge: it thins out over a hand's breadth to single crumbs. (Sharp, it was thawing snow: b12soot.)
     field.y += select(0.0, 0.20, dry);
     var bank = vec3<f32>(0.0);
     if dry && !made && deep > 0.0 {
         let wind = select(vec2<f32>(0.0, 1.0), normalize(snow_params.p3.xy), length(snow_params.p3.xy) > 1e-3);
         bank = snow_bank(world, geo_n, wind, dist);
-        deep = saturate(deep - 0.75 * snow_swept(world.xz, wind, footprint) * (1.0 - bank.z) + 0.6 * bank.z);
+        deep = saturate(deep - 0.75 * snow_swept(world.xz, wind, footprint) * (1.0 - bank.z) * (1.0 - 0.7 * heaped) + 0.6 * bank.z + 0.45 * heaped);
         // A dust falls into the cracks and is blown off the tops: where it thins out the ground's own relief parts it, crumb by
         // crumb. (By a noise alone its edge was spilled paint, and the cracks lay on it as pale threads: s24tracks.)
         if ground && deep > 0.0 {
             let relief = (terrain_relief_seen - 0.5) * snow_fade(footprint, 0.08);
             let crumb = 0.6 * (snow_noise(world.xz, 0.013) - 0.5) * snow_fade(footprint, 0.013)
                 + 0.4 * (snow_noise(world.zx + 4.1, 0.0047) - 0.5) * snow_fade(footprint, 0.0047);
-            deep = saturate(deep - clamp(1.3 * relief, -0.35, 0.35) + 0.45 * crumb);
+            deep = saturate(deep - (clamp(1.3 * relief, -0.35, 0.35) - 0.45 * crumb) * (1.0 - 0.75 * heaped));
         }
     }
     // What the smoothed ground adds to the snow's depth here, and its slope: the round of its edge against each stone.
@@ -770,7 +773,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
             // Between trodden stones it is the other way about: feet clear their tops and the joints keep it.
             let paved = select(0.0, saturate(way * 2.5), melts);
             // (Soot lies a finger deep: it softens them, and a bank hides them.)
-            let shows = select(0.88, 0.08 * (1.0 - bank.z), dry);
+            let shows = select(0.88, 0.08 * (1.0 - bank.z) * (1.0 - heaped), dry);
             amount *= 1.0 - shows * (1.0 - paved) * smoothstep(0.06, 0.26, geo_n.y - s.normal.y + fine * 0.10) * snow_fade(footprint, 0.19);
         }
         // Soot is dry: where it is trodden the ground is no darker, and no slush lies in it.
@@ -780,6 +783,8 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
         var wet = s.albedo;
         if way > 0.1 && amount > 0.0 {
             lane = snow_lane(world.xz, way, footprint);
+            lane.bare *= 1.0 - 0.9 * heaped;
+            lane.dirt *= 1.0 - 0.9 * heaped;
             // What shows is wet from the snow beside it: dark, and it shines a little in the hollows.
             s.albedo *= mix(1.0, 0.56, lane.bare * damp);
             wet = s.albedo;
@@ -796,7 +801,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
         let skin = snow_skin(world.xz, footprint, select(1.0, 1.7, dry)) * smoothstep(0.55, 0.85, geo_n.y) * (1.0 - 0.6 * thin) + lane.slope
             - bank.xy * 0.75 + print.xy;
         // What lies under still swells through it a little: a rut, a kerb, a stone.
-        let under = normalize(mix(geo_n, s.normal, 0.18 + 0.2 * thin + select(0.0, 0.30 * (1.0 - bank.z), dry)));
+        let under = normalize(mix(geo_n, s.normal, 0.18 + 0.2 * thin + select(0.0, 0.30 * (1.0 - bank.z), dry)) * (1.0 - 0.8 * heaped));
         s = snow_lay(s, amount, normalize(under - vec3<f32>(skin.x, 0.0, skin.y)), 0.0);
         let packed = mix(mix(vec3<f32>(0.66, 0.66, 0.655), snow_params.p6.rgb * 0.8, snow_dye), mix(wet, SNOW_SLUSH, damp), lane.dirt * 0.62)
             * (1.0 - 0.36 * lane.hollow);
@@ -810,7 +815,12 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
             let tone = 1.0 + 0.5 * (snow_noise(world.xz, 1.7) - 0.5) * snow_fade(footprint, 1.7)
                 + 0.5 * (snow_noise(world.xz.yx, 0.17) - 0.5) * snow_fade(footprint, 0.17)
                 + 0.25 * smoothstep(0.86, 0.96, snow_noise(world.xz, 0.019)) * snow_fade(footprint, 0.019);
-            let grain = 0.45 * (snow_noise(world.zx + 2.3, 0.0062) - 0.5) * snow_fade(footprint, 0.0062);
+            // Heaped it is a loose powder: flakes of pale ash and burnt black lie on it. (Smooth, it was wet clay.)
+            let turned = vec2<f32>(0.8 * world.x + 0.6 * world.z, 0.8 * world.z - 0.6 * world.x);
+            let strewn = 0.35 + 1.3 * snow_noise(world.xz + 3.0, 0.13);
+            let flakes = strewn * (0.8 * smoothstep(0.66, 0.98, snow_noise(turned, 0.0054)) - 0.6 * smoothstep(0.62, 0.95, snow_noise(world.zx + 5.0, 0.0075)));
+            let grain = (0.45 + 0.75 * heaped) * (snow_noise(world.zx + 2.3, 0.0062) - 0.5) * snow_fade(footprint, 0.0062)
+                + heaped * flakes * snow_fade(footprint, 0.0065);
             // Under a sole it is pressed smooth and close, and shines a little: one floor, no grain. (Lifted off in flecks it was
             // camouflage: both judges, s24tracks.)
             s.albedo *= mix(1.0, tone + grain * (1.0 - print.z), amount);
