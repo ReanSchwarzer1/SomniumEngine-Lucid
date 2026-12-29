@@ -982,7 +982,15 @@ fn cloud_light_at(p: vec3<f32>, r_eye: f32, toward: vec3<f32>, soft: f32) -> vec
         * smoothstep(horizon_at - soft, horizon_at + soft, mu_at);
 }
 
+/// Under a storm's thick deck (B14) the sun is lost a step or two into the march toward it. Past this optical depth (in the
+/// march's own units, a quarter of the lit sample's) what is left of the way inside the layer is taken as thick as the way so far: the sun's own
+/// octaves are nothing by then, and only the diffused light, which falls off slowly, still asks how much there is.
+const STORM_LIGHT_ENOUGH: f32 = 4.0;
+/// Behind cloud that leaves less than this of the view, a storm deck's sample keeps the light of the sample before it.
+const STORM_LIGHT_HELD: f32 = 0.6;
+
 fn light_march(origin: vec3<f32>, sun: vec3<f32>) -> f32 {
+    let enough = select(1e9, STORM_LIGHT_ENOUGH, storm.counts.x > 0u);
     let steps = max(i32(cp.light_steps), 1);
     // Spread across the layer rather than across the ray, for the same reason
     // the primary march does: a light ray at a shallow sun angle must not
@@ -1002,6 +1010,11 @@ fn light_march(origin: vec3<f32>, sun: vec3<f32>) -> f32 {
         t += step_len;
         let p = origin + sun * t + jitter;
         optical_depth += cloud_density(p, true) * step_len * 0.01;
+        if optical_depth > enough {
+            // What is left of the way is what is left of it inside the layer: a high sun's ray is soon out of the top.
+            let left = max(cp.layer_bottom + cp.layer_thickness - p.y, 0.0) / (max(sun.y, 0.02) * step_len);
+            return optical_depth * (1.0 + min(left, f32(steps - i - 1)) / f32(i + 1));
+        }
     }
     // One long tap far along the ray catches a distant bank that the short
     // cone misses entirely.
@@ -1270,6 +1283,9 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
     // The last optical depth marched toward the sun inside a storm body, and the samples since.
     var body_light = 0.0;
     var body_light_age = 99;
+    // The same for the layer's own light under a storm (`STORM_LIGHT_HELD`): whether this sample may keep it.
+    var slab_light = 0.0;
+    var slab_light_held = true;
     // Transmittance-weighted mean depth: a cloud has no single depth, and this
     // is what the aerial-perspective fetch and CONTROL-N's motion vectors both
     // need in place of one.
@@ -1404,7 +1420,11 @@ fn march_ray(ray_dir: vec3<f32>, interval: vec2<f32>, jitter: f32, flashes: bool
             }
             optical_depth = body_light;
         } else {
-            optical_depth = light_march(p, light_dir) * 4.0;
+            slab_light_held = !slab_light_held && storm.counts.x > 0u && transmittance < STORM_LIGHT_HELD;
+            if !slab_light_held {
+                slab_light = light_march(p, light_dir) * 4.0;
+            }
+            optical_depth = slab_light;
         }
         let sun_energy = sun_octaves(optical_depth, cos_theta);
 
