@@ -1378,6 +1378,26 @@ fn eye_coat(surface: Surface, smooth_normal: vec3<f32>) -> Surface {
     return coat;
 }
 
+/// Where on the eye's sheet the look through the cornea (index 1.336) meets the iris, a flat disc `CORNEA_DEEP` mm under
+/// the middle and nothing under at its rim. The sheet: pupil at .5, .5, one mm of the ball 1/34 of uv. `v`: to the eye, in the
+/// frame tangent (+u), bitangent (-v), smooth normal. That normal leans off the gaze by one radian in `CORNEA_LEAN` mm;
+/// the disc does not lean with it, or a round ball would show its pupil smaller, where a real cornea shows it larger.
+const CORNEA_DEEP: f32 = 2.0;
+const CORNEA_LEAN: f32 = 9.5;
+fn cornea_uv(uv: vec2<f32>, v: vec3<f32>) -> vec2<f32> {
+    let p = (uv - vec2<f32>(0.5)) * vec2<f32>(34.0, -34.0);
+    let r = length(p);
+    if r >= 6.1 { return uv; }
+    let e = p / max(r, 1.0e-4);
+    let c = cos(r / CORNEA_LEAN);
+    let s = sin(r / CORNEA_LEAN);
+    let q = -v.xy / 1.336;
+    let z = sqrt(1.0 - dot(q, q));
+    let o = dot(q, e);
+    let shift = (q + e * (c * o - s * z - o)) / max(c * z + s * o, 0.4) * CORNEA_DEEP * (1.0 - r * r / 37.21);
+    return uv + shift * vec2<f32>(1.0, -1.0) / 34.0;
+}
+
 /// The light an eye always has in it (`Material.flags & 8u`, glTF extras
 /// `somnium_eye`).
 ///
@@ -1390,12 +1410,13 @@ fn eye_coat(surface: Surface, smooth_normal: vec3<f32>) -> Surface {
 /// as bright as the eye's own surroundings (`surround`, the ambient light
 /// leaving it) so that it is a glint in a lit room and nearly nothing in a
 /// dark one.
-fn eye_glint(surface: Surface, surround: vec3<f32>) -> vec3<f32> {
+fn eye_glint(surface: Surface, smooth_normal: vec3<f32>, surround: vec3<f32>) -> vec3<f32> {
     let side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), surface.view_dir) + vec3<f32>(1.0e-4, 0.0, 0.0));
     // A little above and beside the line of sight: higher, and its reflection falls under the upper lid.
     let lamp = normalize(surface.view_dir * 0.92 + vec3<f32>(0.0, 0.16, 0.0) + side * 0.30);
     let h = normalize(lamp + surface.view_dir);
-    let n_dot_h = saturate(dot(surface.normal, h));
+    // The tear film's own normal, as `eye_coat`: on the iris' relief the one light broke into glitter.
+    let n_dot_h = saturate(dot(smooth_normal, h));
     let level = dot(surround, vec3<f32>(0.2126, 0.7152, 0.0722));
     return vec3<f32>(1.0, 0.98, 0.95) * pow(n_dot_h, 350.0) * (level * 40.0 + 0.01);
 }
@@ -2704,6 +2725,59 @@ fn contact_shadow(
     return saturate(1.0 - occluded * 4.0);
 }
 
+/// `SOMNIUM_BODY_MARCH=1` (light_switches.rs; lane engine, 29 Dec 2026, after lane faces' page): on skin, hair and eyes
+/// near the eye a short march to the sun through the depth buffer. A body drawn by its bones is in no traced scene, and
+/// the nearest shadow map has 5 mm a texel and lets the first 5 cm go, so the sun shone through his head: no shadow of
+/// the nose, red blotches in the shade. Off, nothing changes.
+const BODY_MARCH: bool = false;
+const BODY_MARCH_STEPS: i32 = 16;
+/// Metres; past it the shadow map hears again.
+const BODY_MARCH_LENGTH: f32 = 0.08;
+/// Metres behind what the picture shows that still count as inside it: half a head, so that a ray through his own
+/// head is a hit and not a way out behind it.
+const BODY_MARCH_THICK: f32 = 0.12;
+
+/// 0 where his own head, hair or hand stands in the sun's way, 1 where nothing does or past four metres from the eye.
+/// All of it relative to the camera: fifteen kilometres out a world metre has steps of 1 mm.
+fn body_march(at: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f32>, view_depth: f32, pixel: vec2<f32>) -> f32 {
+    let gone = smoothstep(3.0, 4.0, view_depth);
+    if gone >= 1.0 || max(light.color.r, max(light.color.g, light.color.b)) <= 1.0e-6 {
+        return 1.0;
+    }
+    var frame = 0u;
+    //!if LOCAL_SHADOWS
+    frame = lamp_memory.frame;
+    //!endif
+    let jitter = interleaved_gradient_noise(pixel, frame);
+    let start = at - view.camera_pos + normal * 0.0012;
+    let dims = vec2<f32>(textureDimensions(scene_depth));
+    for (var i = 0; i < BODY_MARCH_STEPS; i = i + 1) {
+        // Dense at the skin, where a lid or a lip throws its shadow.
+        let t = BODY_MARCH_LENGTH * pow((f32(i) + jitter) / f32(BODY_MARCH_STEPS), 1.5) + 0.0015;
+        let ray = start + light_dir * t;
+        // The camera itself lies at (0, 0, near, 0) in clip space: x, y and w of a point relative to it need no translation.
+        let clip = view.view_proj * vec4<f32>(ray, 0.0);
+        if clip.w <= 0.0 {
+            break;
+        }
+        let ndc = clip.xy / clip.w;
+        if any(abs(ndc) >= vec2<f32>(1.0)) {
+            break;
+        }
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let z = textureLoad(scene_depth, vec2<i32>(uv * dims), 0);
+        if z <= 0.0 {
+            continue;
+        }
+        let seen = view.inv_view_proj_rel * vec4<f32>(ndc, z, 1.0);
+        let diff = (view.view * vec4<f32>(seen.xyz / seen.w - ray, 0.0)).z;
+        if diff > 0.0012 + 0.15 * t && diff < BODY_MARCH_THICK {
+            return gone;
+        }
+    }
+    return 1.0;
+}
+
 /// Shadow factor in [0,1]; 1.0 = fully lit.
 ///
 /// Blends across the cascade boundary rather than switching at it. An abrupt
@@ -3363,6 +3437,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let dpdv = (edge1 * duv0.x - edge0 * duv1.x) / tbn_det;
         uv = parallax_uv(material.height_map, uv, view_dir_early, geo_normal, dpdu, dpdv,
             material.height_depth, uv_ddx, uv_ddy);
+    }
+    // After the gradients: they stay those of the unshifted place, right to a factor of two.
+    if LIVING_FACES && (material.flags & 8u) != 0u && abs(tbn_det) > 1.0e-12 {
+        uv = cornea_uv(uv, view_dir_early * tbn);
     }
 
     // PBR surface setup
@@ -4119,6 +4197,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             * terrain_parallax_shadow_factor;
     }
     shadow_factor *= crown_light;
+    var body_lit = 1.0;
+    if BODY_MARCH && (material.subsurface > 0.0 || (material.flags & 24u) != 0u) {
+        body_lit = body_march(hit_point, geo_normal, normalize(light.direction), view_depth, in.clip_pos.xy);
+        shadow_factor = min(shadow_factor, body_lit);
+    }
     // Phase TSUSHIMA-F1: micro-shadowing. Folded in here for the same reason
     // the relief self-shadow is — one definition of how much direct light
     // reaches this point, which every direct term below then reads without
@@ -4480,6 +4563,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     // A body drawn by its bones is in no traced scene, and there every shadow on its own face glowed: the
                     // shadow maps hold it, asked from as far along the light as the scatter reaches.
                     through = min(through, sample_shadow(hit_point + light_dir * (0.02 * skin), sun_normal, sun_depth, sun_pixel) * crown_light);
+                    through = min(through, body_lit);
                 }
                 transmitted += skin_scatter(surface, light_dir, skin) * light_color * through;
                 // Skin shines twice: the broad sheen the map's roughness gives, and a thin film of oil over it, sharper and
@@ -4517,7 +4601,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 //!endif
         var ambient = evaluate_ibl(surface, gi_texel);
         if (material.flags & 8u) != 0u {
-            ambient += eye_glint(surface, ambient);
+            ambient += eye_glint(surface, geo_normal, ambient);
             if LIVING_FACES { ambient += evaluate_ibl_specular(eye_coat(surface, geo_normal)) * light.ibl_intensity; }
         }
         if LIVING_FACES && (material.flags & 16u) != 0u { ambient += hair_sky(surface, bitangent); }
@@ -4582,7 +4666,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if path_traced {
             ambient = evaluate_ibl(surface, untraced_light());
             if (material.flags & 8u) != 0u {
-                ambient += eye_glint(surface, ambient);
+                ambient += eye_glint(surface, geo_normal, ambient);
             }
         }
 
