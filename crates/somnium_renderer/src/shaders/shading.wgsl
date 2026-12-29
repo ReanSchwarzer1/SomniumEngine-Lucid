@@ -4665,6 +4665,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     // shadow maps hold it, asked from as far along the light as the scatter reaches.
                     through = min(through, sample_shadow(hit_point + light_dir * (0.02 * skin), sun_normal, sun_depth, sun_pixel) * crown_light);
                     through = min(through, body_lit);
+                    // The ray and the maps know no clouds: under a deck his jaw, lips and nose glowed in the whole sun.
+                    through *= cloud_shadow_at(hit_point);
                 }
                 transmitted += skin_scatter(surface, light_dir, skin) * light_color * through;
                 // Skin shines twice: the broad sheen the map's roughness gives, and a thin film of oil over it, sharper and
