@@ -3717,6 +3717,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // plain Fresnel on it, to compare in one exe.
     brdf_leaf_card = ((material.flags & 1u) != 0u || (IMPOSTOR_LEAF_FRESNEL && material.wind_bend > 0.0))
         && material.alpha_cutoff > 0.0 && dbg != 48.0;
+    // Far off one leaf's normal stands for many leaves at every angle, and together they are rough (DRY_GROUND, brdf.wgsl):
+    // flat rosettes 25 m away flashed white against the sun on ground that no longer did (gl2, 29 Dec 2026).
+    if DRY_GROUND && surface.metallic < 0.5 && ((material.flags & 3u) != 0u || material.wind_bend > 0.0) {
+        surface.roughness = max(surface.roughness, 0.92 * smoothstep(8.0, 25.0, distance(hit_point, view.camera_pos)));
+    }
 
     // ── Terrain (Phase 25A-2) ────────────────────────────────────────────────
     //

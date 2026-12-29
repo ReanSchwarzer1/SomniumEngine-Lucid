@@ -170,7 +170,7 @@ const GI_ROOM_FROM: f32 = 0.1;
 const GI_ROOM_TO: f32 = 0.35;
 /// The least share of the sky a hit in a room sends on: the light of the many further bounces, which no ray here follows.
 /// Without it a hall lit through slits alone had black walls, and what little light came was all blotches.
-const GI_ROOM_FILL: f32 = 0.2;
+const GI_ROOM_FILL: f32 = 0.35;
 /// `SOMNIUM_GI_SECOND_BOUNCE=<0..1>` (light_switches.rs; lane engine, 29 Dec 2026): the share of the light gathered last
 /// frame at the hit's place that the hit sends on as well, in a room (`GI_ROOM_TO`). One bounce alone leaves a room whose
 /// walls no longer glow with a sky they cannot see too dark. 0, nothing changes.

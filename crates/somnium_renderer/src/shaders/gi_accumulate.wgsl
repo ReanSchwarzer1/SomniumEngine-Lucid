@@ -89,6 +89,13 @@ fn same_region(dist: f32, other: f32) -> bool {
     return other > 0.0 && abs(other - dist) < 0.08 * min(dist, other) + 0.3;
 }
 
+/// Two places at equal steps either side of one lie on its plane: over a flat face the reciprocal of the distance runs
+/// even across the picture, over a fold it does not. A window's reveal is as far away as the wall beside it and full of
+/// sky; without this its light spread on the wall as a white rim (rm2, 29 Dec 2026).
+fn one_plane(dist: f32, a: f32, b: f32) -> bool {
+    return a > 0.0 && b > 0.0 && abs(dist / a + dist / b - 2.0) < 0.004;
+}
+
 /// Where a GI texel sits on the full-resolution picture: the middle of its block, not the pixel it traced this frame
 /// (restir_gi.wgsl `gi_full_coord`, which walks the block), and with no jitter. A camera that holds still then finds
 /// each texel's history exactly on a texel: nothing is resampled, so nothing blurs however long the history.
@@ -118,6 +125,9 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     var count = 1;
     var sky = textureLoad(sky_in, g, 0);
     var sky_n = 1.0;
+    // Under a roof the nine keep to one plane; out of doors a crown's texels are at every depth and must gather.
+    let before_sky = textureLoad(history, g, 1, 0);
+    let indoors = GI_SKY_TRACED && acc.history_valid > 0.5 && before_sky.x < 0.35 * before_sky.y;
     for (var k = 0; k < 9; k = k + 1) {
         if k == 4 {
             continue;
@@ -127,6 +137,12 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let t = textureLoad(gi_in, at, 0);
+        if indoors {
+            let over = clamp(2 * g - at, vec2<i32>(0), dims - 1);
+            if !one_plane(c.a, t.a, textureLoad(gi_in, over, 0).a) {
+                continue;
+            }
+        }
         if same_surface(c.a, t.a) {
             near[count] = vec4<f32>(t.rgb, accumulate_luma(t.rgb));
             count = count + 1;
@@ -249,17 +265,19 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
                     var soft_bounce = old_bounce;
                     var soft_sky = old_sky;
                     var soft = 1.0;
-                    for (var k = 0; k < 4; k = k + 1) {
-                        let to = select(arm, vec2<f32>(-arm.y, arm.x), (k & 1) == 1) * select(1.0, -1.0, k > 1);
-                        let tap = nearest + vec2<i32>(round(to));
-                        if any(tap < vec2<i32>(0)) || any(tap >= dims) {
+                    for (var k = 0; k < 2; k = k + 1) {
+                        let to = vec2<i32>(round(select(arm, vec2<f32>(-arm.y, arm.x), k == 1)));
+                        let there = nearest + to;
+                        let over = nearest - to;
+                        if any(min(there, over) < vec2<i32>(0)) || any(max(there, over) >= dims) {
                             continue;
                         }
-                        let a = textureLoad(history, tap, 0, 0);
-                        if a.a > 0.0 && abs(a.a - expected) < 0.02 * expected + 0.03 {
-                            soft_bounce += a.rgb;
-                            soft_sky += textureLoad(history, tap, 1, 0);
-                            soft += 1.0;
+                        let a = textureLoad(history, there, 0, 0);
+                        let b = textureLoad(history, over, 0, 0);
+                        if one_plane(expected, a.a, b.a) && same_surface(expected, a.a) {
+                            soft_bounce += a.rgb + b.rgb;
+                            soft_sky += textureLoad(history, there, 1, 0) + textureLoad(history, over, 1, 0);
+                            soft += 2.0;
                         }
                     }
                     old_bounce = mix(old_bounce, soft_bounce / soft, ROOM_BLUR * roof);
