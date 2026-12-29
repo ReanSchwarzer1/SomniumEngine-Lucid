@@ -96,7 +96,8 @@ fn vs_main(in: VIn) -> VOut {
         out.place = vec3<f32>(0.0, 0.5 * span, span);
     } else {
         // Wide enough for the glow, and past both ends by as much: a span's glow rounds its ends.
-        let wide = max(GLOW_METRES, GLOW_MIN * sigma);
+        // A cold one's reads by its colour, so it is wide in the picture as well (st1, 29 Dec: pale hairs by day).
+        let wide = max(GLOW_METRES, GLOW_MIN * mix(1.0, 1.7, smoothstep(0.1, 0.6, share)) * sigma);
         let reach = GLOW_REACH * wide;
         let past = (in.a.w * 2.0 - 1.0) * reach;
         out.clip = lp.view_proj * vec4<f32>(here + along * past + side * (in.b.w * reach), 1.0);

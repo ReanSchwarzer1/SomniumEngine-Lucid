@@ -1,9 +1,9 @@
 //! Lightning channels (Sunscar weather, 11 Nov 2026): the bolt itself, drawn as light.
 //!
 //! A [`Bolt`] is a channel between two world points. Its path is grown here the way a channel looks: straight over
-//! kilometres, crooked over tens of metres (each span's middle is pushed aside by a share of its length, again and
-//! again down to about 14 m), with forks that leave it at 25-45 degrees, run a third to a half as far and carry a
-//! third of the light. The pass draws every span as a ribbon facing the eye, additive into the HDR scene after the
+//! kilometres, crooked at every size (each span's middle is pushed aside by a share of its length, again and again down
+//! to about 9 m, and never by next to nothing), with a few hair-thin forks that carry a twentieth of the light and lose
+//! it to nothing at their tips. At the cloud it fades in, as the cloud lets it out. The pass draws every span as a ribbon facing the eye, additive into the HDR scene after the
 //! cloud composite and behind the scene's own depth. A channel is centimetres wide and far away, so the ribbon is
 //! never thinner than a pixel and its radiance is the channel's light per metre spread over the width drawn: the
 //! light that reaches the eye is the same at any distance, and bloom does the rest.
@@ -73,30 +73,71 @@ fn aside(dir: Vec3, rng: &mut Rng) -> Vec3 {
     u * c + v * s
 }
 
-#[allow(clippy::too_many_arguments)]
-fn channel(a: Vec3, b: Vec3, level: f32, from: f32, to: f32, branching: f32, forks_left: u32, rng: &mut Rng, out: &mut Vec<Span>) {
+/// The bends of a path from `a` to `b`: every point after `a`, down to spans of [`FINEST`].
+fn path(a: Vec3, b: Vec3, bend: f32, rng: &mut Rng, out: &mut Vec<Vec3>) {
     let length = a.distance(b);
     if length < FINEST * 2.0 || out.len() >= MAX_SPANS {
-        out.push(Span { a, b, level, along: from });
+        out.push(b);
         return;
     }
-    let dir = (b - a) / length;
-    let side = aside(dir, rng);
-    let middle = (a + b) * 0.5 + side * (length * 0.16 * rng.spread());
-    let half = (from + to) * 0.5;
-    channel(a, middle, level, from, half, branching, forks_left, rng, out);
-    // A fork leaves the bend on its outer side, still heading mostly the channel's way.
-    if forks_left > 0 && length > 60.0 && rng.next() < branching * 0.70 {
-        let angle = (25.0 + 20.0 * rng.next()).to_radians();
-        let way = (dir * angle.cos() + aside(dir, rng) * angle.sin()).normalize();
-        let reach = length * (0.45 + 0.45 * rng.next());
-        channel(middle, middle + way * reach, level * 0.22, half, half + (to - half) * 0.6, branching, forks_left - 1, rng, out);
+    // Never by next to nothing: a bend left out at any size shows as a ruled piece of line.
+    let push = rng.spread();
+    let push = (0.35 + 0.65 * push.abs()).copysign(push);
+    let middle = (a + b) * 0.5 + aside((b - a) / length, rng) * (length * bend * push);
+    path(a, middle, bend, rng, out);
+    path(middle, b, bend, rng, out);
+}
+
+/// A channel at `level` that exists from `from` to `to` along the bolt, and its forks: `order` 0 the bolt itself, 1 a fork
+/// of it, 2 a fork's own. (Until 29 Dec 2026 any bend forked, at a fifth of the light: a trunk full of thorns as bright as
+/// itself. In photographs one channel burns and its forks are hairs.)
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn channel(a: Vec3, b: Vec3, level: f32, from: f32, to: f32, branching: f32, order: u32, rng: &mut Rng, out: &mut Vec<Span>) {
+    let mut points = vec![a];
+    path(a, b, if order == 0 { 0.17 } else { 0.21 }, rng, &mut points);
+    let (n, whole) = (points.len() - 1, a.distance(b));
+    // One that comes to no ground (a crawl along the cloud's base) dies away at its far end too.
+    let lands = (a.y - b.y).abs() > 0.3 * whole;
+    let ease = |t: f32| t.clamp(0.0, 1.0) * t.clamp(0.0, 1.0) * (3.0 - 2.0 * t.clamp(0.0, 1.0));
+    for i in 0..n {
+        if out.len() >= MAX_SPANS {
+            return;
+        }
+        let s = (i as f32 + 0.5) / n as f32;
+        let fade = if order > 0 {
+            (1.0 - s).powf(1.4)
+        } else if n < 8 {
+            1.0
+        } else {
+            (0.02 + 0.98 * ease(s / 0.07)) * if lands { 1.0 } else { 0.05 + 0.95 * ease((1.0 - s) / 0.25) }
+        };
+        out.push(Span { a: points[i], b: points[i + 1], level: level * fade, along: from + (to - from) * i as f32 / n as f32 });
     }
-    channel(middle, b, level, half, to, branching, forks_left, rng, out);
+    if order > 1 {
+        return;
+    }
+    let want = branching * if order == 0 { 4.0 + whole / 400.0 } else { 1.2 + whole / 300.0 };
+    for i in 1..n {
+        let s = i as f32 / n as f32;
+        // More of them high up, where the leader was still looking for its way.
+        let odds = want / n as f32 * if order == 0 { 1.5 - s } else { 1.0 };
+        if s > 0.93 || rng.next() >= odds {
+            continue;
+        }
+        let here = (points[(i + 4).min(n)] - points[i.saturating_sub(4)]).normalize_or(Vec3::NEG_Y);
+        let dir = (here + 0.6 * (b - a) / whole).normalize_or(here);
+        let angle = (28.0 + 30.0 * rng.next()).to_radians();
+        let way = (dir * angle.cos() + aside(dir, rng) * angle.sin()).normalize();
+        let long = rng.next();
+        let reach = whole * (0.10 + 0.42 * long * long) * (1.05 - 0.6 * s);
+        let share = if order == 0 { 0.03 + 0.09 * rng.next() } else { 0.45 };
+        let half = from + (to - from) * s;
+        channel(points[i], points[i] + way * reach, level * share, half, half + (to - half) * 0.6, branching, order + 1, rng, out);
+    }
 }
 
 impl Bolt {
-    /// Its spans, in order along it (forks after the bend they leave).
+    /// Its spans: the channel in order along it, then its forks.
     pub fn grow(&self, out: &mut Vec<Span>) {
         // A bolt with an end that is not a place is no bolt: its length is never under the finest span, so the
         // recursion below would not end.
@@ -109,7 +150,7 @@ impl Bolt {
         }
         let start = out.len();
         let mut rng = Rng(self.seed.max(1).wrapping_mul(0x9E37_79B9) | 1);
-        channel(self.from, self.to, 1.0, 0.0, 1.0, self.branching.clamp(0.0, 1.0), 3, &mut rng, out);
+        channel(self.from, self.to, 1.0, 0.0, 1.0, self.branching.clamp(0.0, 1.0), 0, &mut rng, out);
         if self.grown < 1.0 {
             let grown = self.grown.max(0.0);
             let mut kept = start;
@@ -381,7 +422,7 @@ mod tests {
         let bolt = strike();
         let mut spans = Vec::new();
         bolt.grow(&mut spans);
-        let main: Vec<&Span> = spans.iter().filter(|s| s.level == 1.0).collect();
+        let main: Vec<&Span> = spans.iter().take(1 + spans.iter().position(|s| s.b == bolt.to).unwrap()).collect();
         assert!(main.len() > 40, "{} spans", main.len());
         assert!(main[0].a.distance(bolt.from) < 1e-3 && main.last().unwrap().b.distance(bolt.to) < 1e-3);
         for pair in main.windows(2) {
@@ -422,11 +463,20 @@ mod tests {
         bolt.grow(&mut one);
         bolt.grow(&mut two);
         assert_eq!(one, two);
-        assert!(one.iter().any(|s| s.level < 1.0), "a branching bolt forks");
+        let main = 1 + one.iter().position(|s| s.b == bolt.to).unwrap();
+        assert!(one.len() > main, "a branching bolt forks");
+        // A fork is a hair beside the channel, and out of the cloud the channel burns whole.
+        assert!(one[main..].iter().all(|s| s.level < 0.13));
+        assert!(one[main / 5..main].iter().all(|s| s.level == 1.0));
         assert!(one.iter().all(|s| s.level <= 1.0 && s.level > 0.0));
         let mut plain = Vec::new();
         Bolt { branching: 0.0, ..bolt }.grow(&mut plain);
-        assert!(plain.iter().all(|s| s.level == 1.0));
+        assert_eq!(plain.len(), main);
+        // At the cloud it fades in; a crawl, which comes to no ground, dies away at its far end as well.
+        assert!(plain[0].level < 0.1 && plain[main - 1].level == 1.0);
+        let mut crawl = Vec::new();
+        Bolt { to: Vec3::new(900.0, 1190.0, 0.0), branching: 0.0, ..bolt }.grow(&mut crawl);
+        assert!(crawl[0].level < 0.1 && crawl[crawl.len() - 1].level < 0.1 && crawl[crawl.len() / 2].level == 1.0);
         assert!(one.len() <= MAX_SPANS);
     }
 

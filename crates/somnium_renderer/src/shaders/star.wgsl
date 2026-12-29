@@ -48,7 +48,12 @@ struct VolumetricRange {
 @group(0) @binding(8) var<uniform> volumetric_range: VolumetricRange;
 /// `[0]`: what the last frame's light was multiplied by.
 @group(0) @binding(9) var<storage, read> metered: array<f32, 2>;
+/// What streams off it (`fs_fire`).
+@group(0) @binding(10) var fire_tex: texture_2d<f32>;
 
+/// Half the fire's sheet and the star's quad, body radii, and the sheet's side, texels.
+const REACH: f32 = 4.5;
+const FIRE_SIDE: f32 = 512.0;
 /// The sheet's middle and half its size, body radii: the body and the torn piece, no more.
 const SHEET_AT: vec2<f32> = vec2<f32>(0.62, -0.22);
 const SHEET_HALF: vec2<f32> = vec2<f32>(1.80, 1.26);
@@ -66,6 +71,33 @@ fn fs_sheet(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(min(s.light, vec3<f32>(9.0)), s.cover);
 }
 
+@fragment
+fn fs_fire(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = (at.xy / FIRE_SIDE * 2.0 - 1.0) * vec2<f32>(1.0, -1.0) * REACH;
+    // Past its reach there is nothing, and close in the body's own pixels draw it (`fs_main`).
+    let r = length(p);
+    if r > 4.4 || r < 0.94 {
+        return vec4<f32>(0.0);
+    }
+    STAR_RAGE = clamp(view.rage, 0.0, 1.0);
+    let fire = star_fire(p, view.time, star_reach_wide(), star_beat(view.time), star_day(), 0.0);
+    return vec4<f32>(min(fire, vec3<f32>(9.0)), 1.0);
+}
+
+/// 0 a high sun .. 1 one near the horizon.
+fn star_low() -> f32 {
+    return 1.0 - smoothstep(0.03, 0.30, view.sun_dir.y);
+}
+
+fn star_day() -> f32 {
+    return 0.85 * (1.0 - star_low());
+}
+
+/// The ring's half width, body radii.
+fn star_reach_wide() -> f32 {
+    return view.span_deg / max(view.size_deg, 0.1);
+}
+
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     /// Body radii from its middle, x right, y up.
@@ -75,6 +107,8 @@ struct VOut {
     @location(2) @interpolate(flat) sky: f32,
     /// That sky itself.
     @location(3) @interpolate(flat) plain: vec3<f32>,
+    /// The core's beat.
+    @location(4) @interpolate(flat) beat: f32,
 }
 
 @vertex
@@ -83,7 +117,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VOut {
     let right = normalize(cross(view.sun_dir, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(1e-5, 0.0, 0.0));
     let up = cross(right, view.sun_dir);
     var out: VOut;
-    out.p = corner * 4.5;
+    out.p = corner * REACH;
     // On the plane a unit away the body's radius is its half width's tangent.
     let unit = tan(radians(0.5 * view.size_deg));
     out.ray = view.sun_dir + (right * out.p.x + up * out.p.y) * unit;
@@ -95,6 +129,8 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VOut {
     let beside = textureSampleLevel(env_cube, env_samp, normalize(view.sun_dir + 0.40 * right + 0.08 * up), 2.0).rgb;
     out.sky = 0.5 * dot(left + beside, luma);
     out.plain = 0.5 * (left + beside);
+    STAR_RAGE = clamp(view.rage, 0.0, 1.0);
+    out.beat = star_beat(view.time);
     return out;
 }
 
@@ -118,12 +154,19 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             s += 0.25 * textureSampleLevel(sheet_tex, sheet_samp, q / SHEET_HALF * vec2<f32>(0.5, -0.5) + 0.5, 0.0);
         }
     }
-    let low = 1.0 - smoothstep(0.03, 0.30, view.sun_dir.y);
+    let low = star_low();
     // As bright to the eye at every hour, and always the brightest thing in its sky.
     let exposure = select(view.exposure, metered[0], view.auto_exposure > 0.5);
-    let level = clamp(STAR_LEVEL / max(exposure, 1e-9), 2.0 * in.sky, 34.0 * in.sky);
+    let level = clamp(mix(STAR_LEVEL, STAR_LEVEL_RAGE, clamp(view.rage, 0.0, 1.0)) / max(exposure, 1e-9), 2.0 * in.sky, 34.0 * in.sky);
     STAR_RAGE = clamp(view.rage, 0.0, 1.0);
-    let lived = star_live(in.p, Star(s.rgb, s.a), view.time, view.span_deg / max(view.size_deg, 0.1), i32(view.rocks), px, 0.85 * (1.0 - low));
+    // What streams off it comes from its own sheet, but where the body cuts it, its edge is drawn as fine as the screen.
+    var fire: vec3<f32>;
+    if s.a > 0.003 || dot(in.p, in.p) < 1.10 {
+        fire = star_fire(in.p, view.time, star_reach_wide(), in.beat, star_day(), s.a);
+    } else {
+        fire = textureSampleLevel(fire_tex, sheet_samp, in.p / REACH * vec2<f32>(0.5, -0.5) + 0.5, 0.0).rgb;
+    }
+    let lived = star_live_over(in.p, Star(s.rgb, s.a), view.time, star_reach_wide(), i32(view.rocks), px, star_day(), in.beat, fire);
     var light = min(lived.light, vec3<f32>(9.0));
     // A raging star's bolts are seen by day too.
     let bolts = max(low, 1.6 * STAR_RAGE);
@@ -132,7 +175,8 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
     light *= level * mix(vec3<f32>(1.0), view.tint, 0.6 * low);
     // Some of the day's air stands before it: not all of the sky is hidden. By night no star shines through it.
-    var cover = lived.cover * mix(0.82, 0.95, low);
+    // A raging one burns through all of it.
+    var cover = lived.cover * mix(mix(0.82, 0.95, low), 0.98, STAR_RAGE);
     // Low down the air lies thicker in front of it.
     let dir = normalize(in.ray);
     let air = mix(0.55, 1.0, smoothstep(-0.02, 0.14, dir.y));
@@ -151,8 +195,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
     // The air's own glare round the sun is brighter than this body: left whole it bleached it to a pale moon in a haze
     // (s10sun, 28 Dec). It is held back toward the sky beside it, most by the body, and not at all where the quad ends.
-    let calm = 0.80 * (1.0 - smoothstep(0.9, 4.3, length(in.p))) * (1.0 - cover);
-    light += in.plain * calm;
+    // Round a raging one nearly all of it goes, or its flares are lost in white.
+    let calm = mix(0.80, 0.94, STAR_RAGE) * (1.0 - smoothstep(mix(0.9, 1.9, STAR_RAGE), 4.4, length(in.p))) * (1.0 - cover);
+    // And the air there is lit by its fire: a sullen ember sky, never a calm day's blue.
+    light += in.plain * mix(vec3<f32>(1.0), vec3<f32>(0.92, 0.50, 0.32), STAR_RAGE) * calm;
     cover += calm;
     // The target holds no more than 65,504, and its sky is under this already.
     return vec4<f32>(min(light, vec3<f32>(40000.0)), cover);
@@ -160,3 +206,5 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 
 /// The middle of its face, after the exposure.
 const STAR_LEVEL: f32 = 0.95;
+/// A raging one's: lower, so that its fire keeps its colour and only what is white-hot is white.
+const STAR_LEVEL_RAGE: f32 = 0.62;

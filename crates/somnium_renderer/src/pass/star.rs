@@ -3,7 +3,9 @@
 //! the clouds.
 //!
 //! The body and the piece cost milliseconds and change over minutes, so they live in a sheet (one texture) redrawn a
-//! tile a frame; all that moves is drawn live over it. A frame pays that tile and one quad on the sky, and nothing at
+//! tile a frame. What streams off it is soft, so it has a sheet too, coarser than the screen, half of it drawn a frame
+//! (29 Dec 2026: drawn at every pixel a raging one cost 1.6 ms); all else that moves is drawn live over both. A frame
+//! pays that tile, that half and one quad on the sky, and nothing at
 //! all when no clock asks for form 4: the pass is made the first time one does. Shading holds the device's 16 sampled textures already, hence a pass of its own.
 
 /// The star's shape, from the clock (`TimeOfDay`).
@@ -28,6 +30,9 @@ impl Default for StarShape {
 const SHEET: (u32, u32) = (1280, 896);
 const TILE: (u32, u32) = (80, 64);
 const TILES: u32 = (SHEET.0 / TILE.0) * (SHEET.1 / TILE.1);
+
+/// The fire's sheet, texels a side (`FIRE_SIDE`): a half is a frame behind the other, less than a texel of its motion.
+const FIRE: u32 = 512;
 
 /// `star.wgsl`'s `StarView`.
 #[repr(C)]
@@ -71,6 +76,10 @@ pub struct StarFrame<'a> {
 pub struct StarPass {
     sheet_pipeline: wgpu::RenderPipeline,
     sheet_bind: wgpu::BindGroup,
+    fire_pipeline: wgpu::RenderPipeline,
+    fire: wgpu::TextureView,
+    /// The half of the fire's sheet to draw next.
+    half: u32,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
@@ -124,6 +133,7 @@ impl StarPass {
                     wgpu::ShaderStages::FRAGMENT,
                     wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
                 ),
+                entry(10, wgpu::ShaderStages::FRAGMENT, texture(wgpu::TextureViewDimension::D2, light)),
             ],
         });
         let pipeline = |label, layout: &wgpu::BindGroupLayout, vs, fs, format, blend| {
@@ -159,10 +169,10 @@ impl StarPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let sheet = device
+        let sheet = |label, (width, height)| device
             .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Star Sheet"),
-                size: wgpu::Extent3d { width: SHEET.0, height: SHEET.1, depth_or_array_layers: 1 },
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -172,6 +182,9 @@ impl StarPass {
             })
             .create_view(&wgpu::TextureViewDescriptor::default());
         Self {
+            fire_pipeline: pipeline("Star Fire", &sheet_layout, "vs_sheet", "fs_fire", SHEET_FORMAT, None),
+            fire: sheet("Star Fire", (FIRE, FIRE)),
+            half: 0,
             sheet_pipeline: pipeline("Star Sheet", &sheet_layout, "vs_sheet", "fs_sheet", SHEET_FORMAT, None),
             sheet_bind: device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Star Sheet BG"),
@@ -181,7 +194,7 @@ impl StarPass {
             pipeline: pipeline("Star", &layout, "vs_main", "fs_main", target, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
             layout,
             params,
-            sheet,
+            sheet: sheet("Star Sheet", SHEET),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Star Sampler"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -237,6 +250,17 @@ impl StarPass {
                 pass.draw(0..3, 0..1);
             }
         }
+        {
+            // Both halves when the sheet holds nothing of this moment.
+            let mut pass = begin(encoder, "Star Fire", &self.fire);
+            pass.set_pipeline(&self.fire_pipeline);
+            pass.set_bind_group(0, &self.sheet_bind, &[]);
+            if count == 1 {
+                pass.set_scissor_rect(0, self.half * FIRE / 2, FIRE, FIRE / 2);
+            }
+            pass.draw(0..3, 0..1);
+            self.half ^= 1;
+        }
         self.tile = (first + count) % TILES;
         self.drawn = Some((shape, frame.time));
 
@@ -257,6 +281,7 @@ impl StarPass {
                 sampler(7, frame.fog.1),
                 wgpu::BindGroupEntry { binding: 8, resource: frame.fog.2.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: frame.exposure.2.as_entire_binding() },
+                view(10, &self.fire),
             ],
         });
         let mut pass = begin(encoder, "Star", hdr);
@@ -300,6 +325,7 @@ mod tests {
     #[test]
     fn the_params_are_laid_out_as_the_shader_reads_them() {
         let text = crate::shaders::Shaders::new().source_or_panic("star.wgsl");
+        assert!(text.contains(&format!("const FIRE_SIDE: f32 = {FIRE}.0;")));
         for (member, at) in [
             ("camera_pos", std::mem::offset_of!(Params, camera_pos)),
             ("sun_dir", std::mem::offset_of!(Params, sun_dir)),
