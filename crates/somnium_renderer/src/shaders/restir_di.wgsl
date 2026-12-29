@@ -54,7 +54,14 @@ struct Reservoir {
     p_hat: f32,
     w: f32,
     m: f32,
-    _pad: f32,
+}
+
+/// What the next frame reads of one. The direction and the total were kept too, 32 bytes a pixel and 225 MB at
+/// 2560 x 1440, and nothing ever read them: the history is not traced again (29 Dec 2026).
+struct KeptReservoir {
+    p_hat: f32,
+    w: f32,
+    m: f32,
 }
 
 // Group 0 is the shared global pool (the scene's instances, materials and meshes), as for ReSTIR GI: a sun ray from
@@ -63,8 +70,8 @@ struct Reservoir {
 @group(1) @binding(1) var depth_tex:  texture_depth_2d;
 @group(1) @binding(2) var out_tex:    texture_storage_2d<rgba16float, write>;
 @group(1) @binding(3) var<uniform> params: RestirParams;
-@group(1) @binding(4) var<storage, read>       prev_reservoirs: array<Reservoir>;
-@group(1) @binding(5) var<storage, read_write> curr_reservoirs: array<Reservoir>;
+@group(1) @binding(4) var<storage, read>       prev_reservoirs: array<KeptReservoir>;
+@group(1) @binding(5) var<storage, read_write> curr_reservoirs: array<KeptReservoir>;
 @group(1) @binding(6) var grain_masks: texture_2d_array<f32>;
 /// For `rt_alpha.wgsl`'s cut-out test.
 @group(1) @binding(7) var default_sampler: sampler;
@@ -72,7 +79,7 @@ struct Reservoir {
 @group(1) @binding(8) var vis_tex: texture_2d<u32>;
 
 fn empty_reservoir() -> Reservoir {
-    return Reservoir(vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0.0);
+    return Reservoir(vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
 }
 
 /// Weighted reservoir sampling: keep `candidate` with probability
@@ -227,7 +234,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if depth <= 0.0 {
         // Sky (reversed-Z's cleared 0) is unshadowed by definition.
         textureStore(out_tex, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
-        curr_reservoirs[index] = empty_reservoir();
+        curr_reservoirs[index] = KeptReservoir(0.0, 0.0, 0.0);
         return;
     }
 
@@ -307,7 +314,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let prev_m = min(prev.m, M_CAP);
             reservoir_update(
                 &combined,
-                prev.sample_dir,
+                r.sample_dir,   // the history's own is not kept, and nothing asks for it after this
                 prev.p_hat,
                 prev.p_hat * prev.w * prev_m,
                 rand(&seed),
@@ -320,7 +327,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    curr_reservoirs[index] = r;
+    curr_reservoirs[index] = KeptReservoir(r.p_hat, r.w, r.m);
 
     // Visibility in [0,1]. The reservoir's weight already carries the
     // resampling normalisation, so this is the fraction of the sun's disc the

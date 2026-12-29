@@ -10,8 +10,8 @@
 /// same plumbing, and widening a format later means touching every consumer.
 const VIS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// Matches `Reservoir` in `restir_di.wgsl`: 8 floats, 32 bytes.
-const RESERVOIR_BYTES: u64 = 32;
+/// Matches `KeptReservoir` in `restir_di.wgsl`: 3 floats.
+const RESERVOIR_BYTES: u64 = 12;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
