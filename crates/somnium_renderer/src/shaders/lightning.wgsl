@@ -76,7 +76,7 @@ fn vs_main(in: VIn) -> VOut {
     // A stroke's own channel burns wider on any film than its forks do, near or far (a photograph's is four to eight pixels
     // across, its forks a hair): by its light a metre.
     let burnt = smoothstep(2.0e5, 1.6e6, max(in.light.r, max(in.light.g, in.light.b)));
-    let sigma = max(CHANNEL_METRES * mix(0.5, 2.0, burnt), MIN_PIXELS * mix(1.0, 2.6, burnt) * lp.pixel_angle * distance);
+    let sigma = max(CHANNEL_METRES * mix(0.5, 2.0, burnt), MIN_PIXELS * mix(1.0, 1.5, burnt) * lp.pixel_angle * distance);
     // Square to the span and to the line of sight.
     let along = normalize(b - a);
     var side = cross(along, here / distance);

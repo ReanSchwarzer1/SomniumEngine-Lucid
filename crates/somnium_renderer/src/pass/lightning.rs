@@ -42,9 +42,9 @@ pub struct Span {
 }
 
 /// Spans a frame may draw: a heavily forked two-kilometre channel is about 600.
-pub const MAX_SPANS: usize = 4096;
+pub const MAX_SPANS: usize = 12_288;
 /// Below this length a span is drawn straight.
-const FINEST: f32 = 14.0;
+const FINEST: f32 = 9.0;
 
 struct Rng(u32);
 
@@ -86,11 +86,11 @@ fn channel(a: Vec3, b: Vec3, level: f32, from: f32, to: f32, branching: f32, for
     let half = (from + to) * 0.5;
     channel(a, middle, level, from, half, branching, forks_left, rng, out);
     // A fork leaves the bend on its outer side, still heading mostly the channel's way.
-    if forks_left > 0 && length > 60.0 && rng.next() < branching * 0.55 {
+    if forks_left > 0 && length > 60.0 && rng.next() < branching * 0.70 {
         let angle = (25.0 + 20.0 * rng.next()).to_radians();
         let way = (dir * angle.cos() + aside(dir, rng) * angle.sin()).normalize();
-        let reach = length * (0.35 + 0.25 * rng.next());
-        channel(middle, middle + way * reach, level * 0.35, half, half + (to - half) * 0.6, branching, forks_left - 1, rng, out);
+        let reach = length * (0.45 + 0.45 * rng.next());
+        channel(middle, middle + way * reach, level * 0.22, half, half + (to - half) * 0.6, branching, forks_left - 1, rng, out);
     }
     channel(middle, b, level, half, to, branching, forks_left, rng, out);
 }
@@ -143,7 +143,7 @@ struct Corner {
 /// The share of a channel's light drawn as a glow round it, from its colour: a hot channel is white and is its core
 /// alone (bloom glows it); a cold one is coloured (a slow discharge in charged air, a meteor's train) and is mostly
 /// glow, which is what keeps its colour on a picture exposed for the land. By how far from white it is: none under a
-/// third, nine tenths from six tenths.
+/// third, seven tenths from six tenths.
 #[must_use]
 pub fn glow_share(candela_per_metre: Vec3) -> f32 {
     let (low, high) = (candela_per_metre.min_element().max(0.0), candela_per_metre.max_element());
@@ -151,7 +151,7 @@ pub fn glow_share(candela_per_metre: Vec3) -> f32 {
         return 0.0;
     }
     let t = ((1.0 - low / high - 0.33) / (0.6 - 0.33)).clamp(0.0, 1.0);
-    (0.9 * t * t * (3.0 - 2.0 * t)).max(HALO)
+    (0.7 * t * t * (3.0 - 2.0 * t)).max(HALO)
 }
 
 /// The least glow a channel has: the violet air round a white one.
@@ -365,8 +365,8 @@ mod tests {
     #[test]
     fn a_hot_channel_is_its_core_and_a_cold_one_mostly_glow() {
         assert_eq!(glow_share(Vec3::new(0.86, 0.90, 1.0) * 2.0e7), HALO);
-        assert!(glow_share(Vec3::new(0.62, 0.42, 1.0) * 1.0e5) > 0.7);
-        assert!(glow_share(Vec3::new(1.0, 0.24, 0.20)) > 0.89);
+        assert!(glow_share(Vec3::new(0.62, 0.42, 1.0) * 1.0e5) > 0.5);
+        assert!(glow_share(Vec3::new(1.0, 0.24, 0.20)) > 0.69);
         assert_eq!(glow_share(Vec3::ZERO), 0.0);
         assert_eq!(glow_share(Vec3::splat(f32::NAN)), 0.0);
     }

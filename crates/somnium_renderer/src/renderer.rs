@@ -138,6 +138,11 @@ const OVERLAY_VIEW_SLOT: u64 = VIEW_SLOTS - 1;
 
 /// Whether the scene draws with FSR's sub-pixel offset. `SOMNIUM_SCENE_JITTER=0` puts back the frame before
 /// 24 Dec 2026 (never jittered, FSR told that it was), to compare the two in one program.
+/// A raging sun's light: from its own white to a furnace's orange, dimmer for it.
+fn rage_tint(rage: f32) -> glam::Vec3 {
+    glam::Vec3::ONE.lerp(glam::Vec3::new(1.0, 0.72, 0.48), rage.clamp(0.0, 1.0))
+}
+
 fn scene_jitter() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("SOMNIUM_SCENE_JITTER").as_deref() != Ok("0"));
@@ -3240,13 +3245,14 @@ impl SomniumRenderer {
     /// The sun the sky, the clouds and the fog are lit by: above the air under `sky_above_air` (they do their own
     /// transmittance), else the light on the ground, as always.
     fn sky_sun(&self) -> glam::Vec3 {
-        if self.sky_above_air { self.sun_above_air } else { self.light_color }
+        // `light_color` has the raging sun's colour already (`set_directional_light` or whoever sets it).
+        if self.sky_above_air { self.sun_above_air * rage_tint(self.sun_rage) } else { self.light_color }
     }
 
     /// Set the directional light parameters for this frame.
     pub fn set_directional_light(&mut self, direction: glam::Vec3, color: glam::Vec3) {
         self.light_direction = direction.normalize();
-        self.light_color = color;
+        self.light_color = color * rage_tint(self.sun_rage);
     }
 
     /// Preserve the per-light authored shadow choice.

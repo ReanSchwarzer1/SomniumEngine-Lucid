@@ -144,8 +144,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         let uv = in.clip.xy / vec2<f32>(textureDimensions(scene_depth));
         let through = textureSampleLevel(volumetrics, volumetric_samp, vec3<f32>(uv, 1.0 - 0.5 / slices), 0.0).a
             * exp(-fog_depth_beyond(dir, 1.0e6));
-        light *= through;
-        cover *= through;
+        // A raging one burns through dust as a coal, red for the way it comes.
+        let burns = pow(max(through, 1e-6), mix(1.0, 0.38, STAR_RAGE));
+        light *= burns * mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.45, 0.20), 1.0 - smoothstep(0.0, 0.7, burns));
+        cover *= burns;
     }
     // The air's own glare round the sun is brighter than this body: left whole it bleached it to a pale moon in a haze
     // (s10sun, 28 Dec). It is held back toward the sky beside it, most by the body, and not at all where the quad ends.

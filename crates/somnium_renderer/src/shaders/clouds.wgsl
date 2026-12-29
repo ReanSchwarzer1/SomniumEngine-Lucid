@@ -292,9 +292,21 @@ fn storm_slab(at: vec3<f32>) -> f32 {
         let v = storm.volumes[i];
         if storm_is_modifier(v) && v.b.w > 0.5 {
             // The tear round the sun (B14): a cone from the eye, so it is where the sun is at every height of the deck.
-            // a: the cosines of its clear middle and of its end, and the share of it the ground's shadow has.
-            let c = dot(normalize(at - cp.camera_pos), normalize(cp.sun_direction));
-            keep *= mix(1.0, clamp(v.size.z, 0.0, 1.0), smoothstep(v.a.y, v.a.x, c) * mix(v.a.z, 1.0, SUN_TEAR));
+            // a: how far from the sun it is clear and where it ends (radians), and the share of it the ground's shadow
+            // has. Its edge is torn by the clouds' own noise, or it is a bowl cut in a ceiling.
+            let sun = normalize(cp.sun_direction);
+            let way = normalize(at - cp.camera_pos);
+            if dot(way, sun) > 0.6 {
+                // A rift, not a hole: long across the sky and leaning, narrow up it.
+                let side = normalize(vec3<f32>(-sun.z, 0.0, sun.x) + vec3<f32>(1e-4, 0.0, 0.0));
+                let lean = normalize(side + 0.35 * cross(side, sun));
+                let along = dot(way, lean);
+                let over = dot(way, cross(lean, sun));
+                let drift = vec3<f32>(at.x + cp.wind_offset.x, at.y, at.z + cp.wind_offset.y);
+                let rough = textureSampleLevel(base_noise_tex, cloud_sampler, drift / 9700.0, 0.0).r + 0.5 * textureSampleLevel(base_noise_tex, cloud_sampler, drift / 3100.0, 0.0).r - 0.95;
+                let off = length(vec2<f32>(along * 0.42, over * 1.25)) + rough * v.a.w;
+                keep *= mix(1.0, clamp(v.size.z, 0.0, 1.0), (1.0 - smoothstep(v.a.x, v.a.y, off)) * mix(v.a.z, 1.0, SUN_TEAR));
+            }
         } else if storm_is_modifier(v) {
             // What a hole leaves of the cover in its middle (size.z; 0, all gone): a veil the sun burns through.
             keep *= mix(clamp(v.size.z, 0.0, 1.0), 1.0, smoothstep(v.size.x, v.size.x + v.a.x, length(world_xz - v.pos.xz)));
