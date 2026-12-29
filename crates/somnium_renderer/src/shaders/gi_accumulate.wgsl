@@ -72,6 +72,11 @@ const BORROWED_FRAMES: f32 = 4.0;
 const GI_SKY_TRACED: bool = false;
 const ROOM_BLUR: f32 = 0.16;
 const ROOM_BLUR_TEXELS: f32 = 3.5;
+const ROOM_BLUR_SKY: f32 = 0.06;
+
+fn sky_seen(sums: vec4<f32>) -> f32 {
+    return saturate(sums.x / max(sums.y, 1.0e-6));
+}
 
 fn accumulate_luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -274,9 +279,14 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
                         }
                         let a = textureLoad(history, there, 0, 0);
                         let b = textureLoad(history, over, 0, 0);
-                        if one_plane(expected, a.a, b.a) && same_surface(expected, a.a) {
+                        let a_sky = textureLoad(history, there, 1, 0);
+                        let b_sky = textureLoad(history, over, 1, 0);
+                        // A post two centimetres proud of the wall passes for its plane, but it sees the sky: what sees
+                        // far more or less of it than this place does is another face, and its light stays there (g22a).
+                        let step = max(abs(sky_seen(a_sky) - sky_seen(old_sky)), abs(sky_seen(b_sky) - sky_seen(old_sky)));
+                        if one_plane(expected, a.a, b.a) && same_surface(expected, a.a) && step < ROOM_BLUR_SKY {
                             soft_bounce += a.rgb + b.rgb;
-                            soft_sky += textureLoad(history, there, 1, 0) + textureLoad(history, over, 1, 0);
+                            soft_sky += a_sky + b_sky;
                             soft += 2.0;
                         }
                     }

@@ -667,12 +667,25 @@ fn held_back(uv: vec2<f32>, dist: f32, own: vec3<f32>, hold: f32) -> f32 {
             share = s;
         }
     }
+    // The window's own frame and reveal lie some pixels from the glass and the sun stands on them: a strip one pixel wide
+    // is in the grid at one row and not at the next, a line of white dashes down the bar (h22, 29 Dec 2026). So whatever
+    // is brighter than the street comes to be, within eight texels of it, is brought down to it; the wall round the window
+    // is darker than that and stays.
+    let over = max(stops_over_grey(own) - HELD_TO, 0.0);
+    var around = 0.0;
+    for (var k = 0; k < 49 && over > 0.0; k++) {
+        let away = vec2<i32>(k % 7 - 3, k / 7 - 3) * 2;
+        let s = sky_share(clamp(g + away, vec2<i32>(0), gdims - 1));
+        let reach = length(vec2<f32>(g + away) + 0.5 - uv * vec2<f32>(gdims));
+        around = max(around, select(smoothstep(0.1, 0.3, s), 1.0, s < 0.0) * (1.0 - smoothstep(4.0, 8.0, reach)));
+    }
     let known = nearest < 0.05 * dist + 0.1;
     let outside = select(0.0, smoothstep(0.1, 0.3, share), known);
     // Farther than all nine: seen through a slit too thin for the grid, which is a window as well. A bright one only.
     let slit = select(0.0, 1.0, !known && dist > farthest * 1.05 + 0.1);
     let edge = min(hold * max(smoothstep(0.1, 0.3, beside), slit), max(stops_over_grey(own), 0.0));
-    return exp2(-max(hold * outside, edge * (1.0 - outside)));
+    let sunlit = min(hold * around, over);
+    return exp2(-max(hold * outside, max(edge * (1.0 - outside), sunlit)));
 }
 
 fn tonemap(hdr: vec3<f32>) -> vec3<f32> {
