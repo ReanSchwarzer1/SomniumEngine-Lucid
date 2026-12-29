@@ -575,6 +575,7 @@ mod tests {
             lamp_memory: 3,
             gi_second_bounce: 1.0,
             lamp_soft: 0.1,
+            local_exposure: 0.6,
             fog_traced_far: true,
             sun_clip: true,
             impostor_leaf_fresnel: true,

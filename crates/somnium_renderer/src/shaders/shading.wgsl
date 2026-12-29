@@ -977,7 +977,8 @@ fn apply_decals(surface: ptr<function, Surface>, world_pos: vec3<f32>, froxel: u
 const ENV_MAX_MIP: f32 = 5.0;
 
 /// `SOMNIUM_GI_CONTACT=1` (light_switches.rs, 4 Dec 2026): GTAO darkens the traced bounce by half (`gathered_light`).
-/// Only the bounce: the sky's share is already bounded by `traced.contact`. Off, nothing changes.
+/// The sky's share is bounded by `traced.contact` already; but in a room that bound never bites (a share of a twentieth
+/// is under any contact), so where little sky comes in GTAO multiplies it: a table stands on its shadow. Off, nothing changes.
 const GI_CONTACT_BOUNCE: bool = false;
 /// `SOMNIUM_NIGHT_TRACED=1`: by night (the sun more than 6 degrees under, renderer.rs's restir record) the traced
 /// ray goes to the planet or the moon and the night's light takes its shadow; without it that light came through
@@ -1971,13 +1972,15 @@ fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) ->
     gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
 //!endif
     var bounce = traced.bounce;
+    var share = min(traced.sky, traced.contact);
     if GI_CONTACT_BOUNCE {
         bounce *= mix(1.0, traced.contact, 0.5);
+        share *= mix(traced.contact, 1.0, smoothstep(0.1, 0.3, traced.sky));
     }
 //!if GROUND_BLEND
-    var gathered = sky * mix(min(traced.sky, traced.contact), 1.0, ground_blend_open) + bounce;
+    var gathered = sky * mix(share, 1.0, ground_blend_open) + bounce;
 //!else
-    var gathered = sky * min(traced.sky, traced.contact) + bounce;
+    var gathered = sky * share + bounce;
 //!endif
     if traced.through > 0.0 {
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb

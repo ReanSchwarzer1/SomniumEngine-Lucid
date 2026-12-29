@@ -582,6 +582,40 @@ const SUN_CLIP: bool = false;
 const SUN_CLIP_FROM: f32 = 38000.0;
 const SUN_CLIP_TO: f32 = 53500.0;
 
+/// `SOMNIUM_LOCAL_EXPOSURE=<0..1>` (light_switches.rs; lane engine, 29 Dec 2026): an eye in a dark room still sees the
+/// street through its window; one exposure for the whole picture showed it white. Light more than `HELD_FROM` stops over
+/// middle grey is held back by this share of the stops beyond, measured over the bright place it lies in and not at the
+/// pixel, so the place keeps its own contrast. 0: off.
+const LOCAL_EXPOSURE: f32 = 0.0;
+/// A sunlit pale wall stands about 2 stops over middle grey out of doors: what the meter was set for is not touched.
+const HELD_FROM: f32 = 2.25;
+
+fn stops_over_grey(exposed: vec3<f32>) -> f32 {
+    return log2(max(dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722)), 1.0e-6) / 0.18);
+}
+
+/// The factor for the exposed light `own` at `uv`: a mean of the stops round it over taps as bright as itself, so the
+/// dark bars of a window and the wall beside it take no part and no halo stands round them.
+fn held_back(uv: vec2<f32>, own: vec3<f32>, exposure: f32) -> f32 {
+    let here = stops_over_grey(own);
+    if here < HELD_FROM - 1.0 {
+        return 1.0;
+    }
+    let dims = vec2<f32>(textureDimensions(hdr_tex));
+    var sum = here;
+    var weight = 1.0;
+    for (var i = 0; i < 12; i++) {
+        let turn = f32(i) * 2.3999632;
+        let reach = 0.05 * sqrt((f32(i) + 0.5) / 12.0);
+        let at = uv + vec2<f32>(cos(turn) * dims.y / dims.x, sin(turn)) * reach;
+        let there = stops_over_grey(textureSampleLevel(hdr_tex, hdr_samp, at, 0.0).rgb * exposure);
+        let w = exp(-0.5 * (there - here) * (there - here));
+        sum += there * w;
+        weight += w;
+    }
+    return exp2(-LOCAL_EXPOSURE * max(sum / weight - HELD_FROM, 0.0));
+}
+
 fn tonemap(hdr: vec3<f32>) -> vec3<f32> {
     switch pp.tonemapper {
         case 1u: { return aces_film(hdr); }
@@ -752,6 +786,9 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let scene_hue = hdr / scene_max;
     let exposure = select(pp.exposure, metered[0], pp.auto_exposure != 0u);
     hdr *= exposure;
+    if LOCAL_EXPOSURE > 0.0 && pp.tonemapper != 15u && !retro {
+        hdr *= held_back(scene_uv, hdr, exposure);
+    }
     // The photographic camera grades the exposed light before the curve, then the sensor adds its noise at the ISO
     // this exposure would take.
     if photo {
