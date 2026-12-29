@@ -76,6 +76,15 @@ fn lamps_before(p: vec3<f32>) -> u32 {
     let word = lamp_memory.words[lamp_word(vec2<u32>(at), true)];
     // Within 2 %: a floor's next pixel at 40 m, not another wall.
     if abs(i32(word >> 16u) - i32(lamp_depth_code(clip.w))) > 58 { return 0u; }
+    // Where the lamps differ next to it the word may be the neighbour's: a saw's teeth 2 cm before a lit wall took the
+    // wall's and sparkled as the picture turned (29 Dec 2026). Every edge of a thing or of a shadow is traced.
+    let last = lamp_memory.size - vec2<u32>(1u);
+    let here = vec2<u32>(at);
+    let beside = lamp_memory.words[lamp_word(vec2<u32>(min(here.x + 1u, last.x), here.y), true)];
+    let before = lamp_memory.words[lamp_word(vec2<u32>(max(here.x, 1u) - 1u, here.y), true)];
+    let above = lamp_memory.words[lamp_word(vec2<u32>(here.x, max(here.y, 1u) - 1u), true)];
+    let below = lamp_memory.words[lamp_word(vec2<u32>(here.x, min(here.y + 1u, last.y)), true)];
+    if (((word ^ beside) | (word ^ before) | (word ^ above) | (word ^ below)) & 0xffffu) != 0u { return 0u; }
     return word;
     //!endif
     return 0u;
