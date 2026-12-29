@@ -2648,7 +2648,7 @@ mod normal_scale_tests {
         assert_eq!(loaded.materials[0].height_depth, -1.2);
         assert!(loaded.materials[0].height_map.is_none());
         std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
