@@ -3508,6 +3508,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let source_normal = nm_sample * 2.0 - vec3<f32>(1.0);
         var tangent_n = source_normal;
         tangent_n = vec3<f32>(tangent_n.xy * material.normal_scale, tangent_n.z);
+        // Fine detail too small for the material's own maps (`pool.rs` `detail_flags`): the metal's or the other kind's
+        // sheet, laid on the map's normal. It fades with distance by itself: its mips average to a flat normal.
+        if (material.flags >> 10u) != 0u && material.height_map >= 0 && analytic_grad {
+            let steel = surface.metallic > 0.5;
+            let tiles = f32(select(material.flags >> 21u, (material.flags >> 10u) & 2047u, steel));
+            if tiles > 0.0 {
+                let sheet = textureSampleGrad(textures[material.height_map], default_sampler, uv * tiles,
+                    uv_ddx * tiles, uv_ddy * tiles) * 2.0 - 1.0;
+                let slope = select(sheet.ba, sheet.rg, steel);
+                tangent_n = vec3<f32>(tangent_n.xy + slope, tangent_n.z);
+                // A scratch's or a pore's walls are rougher than what lies between them.
+                surface.roughness = min(surface.roughness + 0.3 * dot(slope, slope), 1.0);
+            }
+        }
         surface.normal = normalize(tbn * tangent_n);
 
         // Phase 24F: specular anti-aliasing. A normal-map texel that averages

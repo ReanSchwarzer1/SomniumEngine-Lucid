@@ -2598,7 +2598,8 @@ impl SomniumRenderer {
                         } else {
                             0
                         } | crate::material::pool::water_flag(&mat.name)
-                            | crate::material::pool::worn_flag(&mat.name),
+                            | crate::material::pool::worn_flag(&mat.name)
+                            | crate::material::pool::detail_flags(mat.detail),
                         // Linear, not colour: listed with the data maps above.
                         height_map: resolve_tex(mat.height_map),
                         height_depth: mat.height_depth,

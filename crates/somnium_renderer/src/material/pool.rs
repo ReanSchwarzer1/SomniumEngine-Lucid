@@ -142,6 +142,19 @@ pub fn worn_flag(name: &str) -> u32 {
     if name.ends_with("_worn") { MATERIAL_FLAG_WORN } else { 0 }
 }
 
+/// `GpuMaterial::flags` bits 10-20 and 21-31: how often the fine detail sheet in `height_map` repeats over one UV unit
+/// where the material is metal and where it is not (`somnium_asset::LoadedMaterial::detail`), 0 for none. Nothing unless
+/// `SOMNIUM_MATERIAL_DETAIL=1`. `shading.wgsl` reads them where it takes the normal map.
+#[must_use]
+pub fn detail_flags(tiles: [u32; 2]) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("SOMNIUM_MATERIAL_DETAIL").is_ok_and(|v| v.trim() == "1")) { pack_detail(tiles) } else { 0 }
+}
+
+fn pack_detail([metal, other]: [u32; 2]) -> u32 {
+    metal.min(2047) << 10 | other.min(2047) << 21
+}
+
 impl GpuMaterial {
     /// Rebuild the frozen 80-byte runtime payload from an authored material.
     /// Texture asset ids are resolved by the caller because only the runtime
@@ -422,6 +435,14 @@ pub fn cutout_threshold(mode: somnium_asset::AlphaMode, cutoff: f32) -> f32 {
 mod material_flag_tests {
     use super::*;
     use somnium_asset::AlphaMode;
+
+    /// The two tilings read back as `shading.wgsl` reads them, and touch none of the ten flags under them.
+    #[test]
+    fn detail_tilings_sit_above_the_flags() {
+        let flags = MATERIAL_FLAG_WORN | MATERIAL_FLAG_DOUBLE_SIDED | pack_detail([32, 5000]);
+        assert_eq!(((flags >> 10) & 2047, flags >> 21, flags & 1023), (32, 2047, MATERIAL_FLAG_WORN | MATERIAL_FLAG_DOUBLE_SIDED));
+        assert_eq!(pack_detail([0, 0]), 0);
+    }
 
     #[test]
     fn only_a_cut_out_or_wind_edit_changes_what_a_shadow_map_draws() {

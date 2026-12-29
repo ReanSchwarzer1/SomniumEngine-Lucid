@@ -849,6 +849,7 @@ mod tests {
                 double_sided: false,
                 height_map: None,
                 height_depth: 0.0,
+                detail: [0; 2],
             }],
             ..Default::default()
         };
