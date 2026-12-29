@@ -242,6 +242,60 @@ fn lamp_light(ll: GpuLocalLight, surface: Surface, p: vec3<f32>, strand: vec3<f3
     return out;
 }
 
+/// `SOMNIUM_ROOM_MIRROR=1` (light_switches.rs; lane engine, 29 Dec 2026): still water, ice and polished metal under a roof
+/// mirror the room. They mirrored the sky alone, by the share of it they see, and a cave's pool was a flat black patch
+/// (places-deep's lv3). One ray, for smooth pixels that see little sky only; what it hits is lit by the lamps that reach
+/// this pixel, each behind its own shadow ray, and by the light gathered here.
+/// ponytail: the lamps of the pool's cell, not of the place hit: a lamp that lights only the far wall is missing there.
+const ROOM_MIRROR: bool = false;
+
+fn room_mirror(surface: Surface, p: vec3<f32>, face: vec3<f32>, gathered: vec3<f32>, first: u32, count: u32) -> vec3<f32> {
+    //!if LOCAL_SHADOWS
+    let dir = reflect(-surface.view_dir, surface.normal);
+    var rq: ray_query;
+    rayQueryInitialize(&rq, local_shadow_accel, RayDesc(0x1u, 0x5u, 0.01, 60.0, p + face * 0.012, dir));
+    rayQueryProceed(&rq);
+    let found = rayQueryGetCommittedIntersection(&rq);
+    if found.kind == RAY_QUERY_INTERSECTION_NONE {
+        return textureSampleLevel(env_cube, env_sampler, dir, surface.roughness * ENV_MAX_MIP).rgb * light.ibl_intensity;
+    }
+    let inst = instances[found.instance_custom_data];
+    let mat = materials[inst.material_id];
+    let base = inst.index_offset + found.primitive_index * 3u;
+    let a = vertices[inst.vertex_offset + indices[base]];
+    let b = vertices[inst.vertex_offset + indices[base + 1u]];
+    let c = vertices[inst.vertex_offset + indices[base + 2u]];
+    let w = vec3<f32>(1.0 - found.barycentrics.x - found.barycentrics.y, found.barycentrics);
+    let n_own = vec3<f32>(a.norm_x, a.norm_y, a.norm_z) * w.x + vec3<f32>(b.norm_x, b.norm_y, b.norm_z) * w.y
+        + vec3<f32>(c.norm_x, c.norm_y, c.norm_z) * w.z;
+    var hit: Surface;
+    hit.normal = normalize((inst.model * vec4<f32>(n_own, 0.0)).xyz);
+    hit.normal = select(hit.normal, -hit.normal, dot(hit.normal, dir) > 0.0);
+    hit.albedo = select(mat.base_color.rgb, vec3<f32>(0.3), mat.terrain_index >= 0);
+    if mat.albedo_map >= 0 && mat.terrain_index < 0 {
+        let uv = vec2<f32>(a.u, a.v) * w.x + vec2<f32>(b.u, b.v) * w.y + vec2<f32>(c.u, c.v) * w.z;
+        hit.albedo *= textureSampleLevel(textures[mat.albedo_map], default_sampler, uv, 2.0).rgb;
+    }
+    hit.roughness = 1.0;
+    hit.metallic = 0.0;
+    hit.view_dir = -dir;
+    hit.f0 = vec3<f32>(0.02);
+    hit.occlusion = 1.0;
+    hit.bent_normal = hit.normal;
+    let at = p + face * 0.012 + dir * found.t;
+    var lit = vec3<f32>(mat.emissive_r, mat.emissive_g, mat.emissive_b) + hit.albedo * gathered;
+    for (var i = 0u; i < count; i++) {
+        let ll = local_lights[light_index_list[first + i]];
+        if max(ll.color.x, max(ll.color.y, ll.color.z)) <= 0.0 { continue; }
+        let lamp = lamp_light(ll, hit, at, hit.normal, false);
+        if lamp_seen(lamp.lit) { lit += lamp.lit * practical_visibility(at, hit.normal, lamp.at); }
+    }
+    return lit;
+    //!else
+    return vec3<f32>(0.0);
+    //!endif
+}
+
 /// Whether light from `emitter` reaches `p` once whatever lies within `reach`
 /// metres of `p` on the way is taken as passed through (skin, `skin_scatter`).
 ///
@@ -1003,6 +1057,10 @@ const IMPOSTOR_LEAF_FRESNEL: bool = false;
 /// is drawn out into dark streaks. So the map is asked from outside the crown, where only other things shade it, and the
 /// crown shades itself as one soft ellipsoid (`impostor_crown`).
 const IMPOSTOR_CROWN_SHADE: f32 = 0.0;
+/// `SOMNIUM_IMPOSTOR_CROWN_SKY=1` (lane engine, 29 Dec 2026), with IMPOSTOR_CROWN_SHADE: seen towards the sun a wood of far
+/// trees was flat grey discs (c296): their cards let no sun through and took the sky's light alike from top to foot. The
+/// crown's thin edge lets the sun through, and the sky falls through the crown from above: light on top, dark beneath.
+const IMPOSTOR_CROWN_SKY: bool = false;
 /// `SOMNIUM_STEADY_STREAKS=1` (lane engine, 25 Dec 2026): rain streaks, the damp line and a far face's beds take their
 /// pattern from the place alone. Off, they measure along the wall from the world's origin, 7,500 m off in the city: a
 /// triangle whose normal leans 0.001 more than its neighbour's shifted its streaks by 7 m, so they broke at its edges.
@@ -1383,7 +1441,7 @@ fn eye_coat(surface: Surface, smooth_normal: vec3<f32>) -> Surface {
 /// frame tangent (+u), bitangent (-v), smooth normal. That normal leans off the gaze by one radian in `CORNEA_LEAN` mm;
 /// the disc does not lean with it, or a round ball would show its pupil smaller, where a real cornea shows it larger.
 const CORNEA_DEEP: f32 = 2.0;
-const CORNEA_LEAN: f32 = 9.5;
+const CORNEA_LEAN: f32 = 7.8;
 fn cornea_uv(uv: vec2<f32>, v: vec3<f32>) -> vec2<f32> {
     let p = (uv - vec2<f32>(0.5)) * vec2<f32>(34.0, -34.0);
     let r = length(p);
@@ -1419,6 +1477,33 @@ fn eye_glint(surface: Surface, smooth_normal: vec3<f32>, surround: vec3<f32>) ->
     let n_dot_h = saturate(dot(smooth_normal, h));
     let level = dot(surround, vec3<f32>(0.2126, 0.7152, 0.0722));
     return vec3<f32>(1.0, 0.98, 0.95) * pow(n_dot_h, 350.0) * (level * 40.0 + 0.01);
+}
+
+/// What an eye mirrors besides the sun: `eye_glint`; living, the sky in its wet coat and the light by the lens as a
+/// photograph shows it. `place`: where on the ball this pixel lies, mm from the pupil along the tangent and up the
+/// bitangent. The lamp stands on the side the eye looks to, further off the lens the more the eye is seen from aside, so
+/// its image stays on the cornea to 60 degrees. It is small and round with an edge, and as bright on the iris as on the
+/// pupil, for a mirror does not ask what lies behind it: by the light round about, not by what the pixel sends back.
+fn eye_mirror(surface: Surface, smooth_normal: vec3<f32>, tbn: mat3x3<f32>, place: vec2<f32>, surround: vec3<f32>) -> vec3<f32> {
+    if !LIVING_FACES {
+        return eye_glint(surface, smooth_normal, surround);
+    }
+    let coat = evaluate_ibl_specular(eye_coat(surface, smooth_normal)) * light.ibl_intensity;
+    let r = length(place);
+    if r >= 6.1 {
+        return coat;
+    }
+    let e = place / max(r, 1.0e-4);
+    let lean = r / CORNEA_LEAN;
+    let gaze = smooth_normal * cos(lean) - (tbn[0] * e.x + tbn[1] * e.y) * sin(lean);
+    let side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), surface.view_dir) + vec3<f32>(1.0e-4, 0.0, 0.0));
+    let aside = dot(gaze, side);
+    let lamp = normalize(surface.view_dir * 0.92 + vec3<f32>(0.0, 0.16, 0.0)
+        + side * (clamp((aside + 0.15) * 8.0, -1.0, 1.0) * mix(0.30, 0.67, smoothstep(0.45, 0.85, abs(aside)))));
+    let sky = textureSampleLevel(env_cube, env_sampler, smooth_normal, ENV_MAX_MIP).rgb * light.ibl_intensity;
+    let falls = dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722)) * surface.occlusion * gi_sky_seen;
+    return coat + vec3<f32>(1.0, 0.98, 0.95) * (smoothstep(0.9973, 0.9984, dot(smooth_normal, normalize(lamp + surface.view_dir)))
+        * (1.0 - smoothstep(5.6, 6.1, r)) * falls * 3.2);
 }
 
 /// Specular occlusion from baked AO (Lagarde & de Rousiers).
@@ -3439,7 +3524,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             material.height_depth, uv_ddx, uv_ddy);
     }
     // After the gradients: they stay those of the unshifted place, right to a factor of two.
+    var eye_place = vec2<f32>(99.0);
     if LIVING_FACES && (material.flags & 8u) != 0u && abs(tbn_det) > 1.0e-12 {
+        eye_place = (uv - vec2<f32>(0.5)) * vec2<f32>(34.0, -34.0);
         uv = cornea_uv(uv, view_dir_early * tbn);
     }
 
@@ -4029,6 +4116,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 //!endif
     surface.f0       = mix(vec3<f32>(0.04), surface.albedo, surface.metallic);
+    // Under the wet coat no air touches the iris: it has no mirror of its own (two made every pupil grey under a pale sky).
+    if LIVING_FACES && (material.flags & 8u) != 0u { surface.f0 = vec3<f32>(0.0); }
     if material.terrain_index >= 0 {
         surface.f0 = surface.f0 + vec3<f32>(terrain_wet_f0);
     } else {
@@ -4171,11 +4260,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var traced = textureLoad(restir_vis, pixel_coords, 0);
     // A far tree's impostor, by the same marks as `brdf_leaf_card`: a one-sided cut-out the wind bends.
     var crown_light = 1.0;
+    var crown_sky = 1.0;
+    var crown_through = 0.0;
     if IMPOSTOR_CROWN_SHADE > 0.0 && (material.flags & 1u) == 0u && material.alpha_cutoff > 0.0 && material.wind_bend > 0.0 {
         let to_sun = normalize(light.direction);
         let crown = impostor_crown(hit_point, p0, p1, p2, to_sun);
         sun_at += to_sun * crown.x;
         crown_light = exp(-IMPOSTOR_CROWN_SHADE * crown.y);
+        if IMPOSTOR_CROWN_SKY {
+            crown_sky = 1.25 * exp(-0.45 * impostor_crown(hit_point, p0, p1, p2, vec3<f32>(0.0, 1.0, 0.0)).y);
+            crown_through = 0.3;
+        }
     }
 //!if GROUND_BLEND
     if ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
@@ -4552,6 +4647,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // The first form is every other surface's, word for word (shaders_validate reads it for the shadow factor).
             transmitted = transmitted_light(
                 surface, light_dir, light_color, material.transmission) * shadow_factor;
+            if crown_through > 0.0 { transmitted += transmitted_light(surface, light_dir, light_color, crown_through) * shadow_factor; }
             if grass_real {
                 var blade_surface = surface;
                 blade_surface.normal = geo_normal;
@@ -4604,10 +4700,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 gi_texel.through);
         }
 //!endif
-        var ambient = evaluate_ibl(surface, gi_texel);
+        var ambient = evaluate_ibl(surface, gi_texel) * crown_sky;
         if (material.flags & 8u) != 0u {
-            ambient += eye_glint(surface, geo_normal, ambient);
-            if LIVING_FACES { ambient += evaluate_ibl_specular(eye_coat(surface, geo_normal)) * light.ibl_intensity; }
+            ambient += eye_mirror(surface, geo_normal, tbn, eye_place, ambient);
         }
         if LIVING_FACES && (material.flags & 16u) != 0u { ambient += hair_sky(surface, bitangent); }
         let extra_flags = bitcast<u32>(lighting_extra.x);
@@ -4671,7 +4766,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if path_traced {
             ambient = evaluate_ibl(surface, untraced_light());
             if (material.flags & 8u) != 0u {
-                ambient += eye_glint(surface, geo_normal, ambient);
+                ambient += eye_mirror(surface, geo_normal, tbn, eye_place, ambient);
             }
         }
 
@@ -4755,6 +4850,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     select(lamps_kept | (lamp_depth_code(view_depth) << 16u), 0u, skin > 0.0);
             }
             //!endif
+        }
+
+        if ROOM_MIRROR && surface.roughness < 0.3 && gi_sky_seen < 0.5 && skin <= 0.0
+            && (cluster_params.shading_mode & 16u) != 0u && (material.flags & 24u) == 0u {
+            var first = 0u;
+            var count = 0u;
+            if cluster_params.num_local_lights > 0u {
+                let tile = vec2<u32>(in.clip_pos.xy) / vec2(cluster_params.tile_size);
+                let cell = cluster_offsets[tile.x + tile.y * cluster_params.grid_width
+                    + compute_depth_slice(view_depth) * cluster_params.grid_width * cluster_params.grid_height];
+                first = cell.offset;
+                count = cell.count;
+            }
+            let much = (1.0 - gi_sky_seen * 2.0) * (1.0 - smoothstep(0.15, 0.3, surface.roughness));
+            ambient += room_mirror(surface, hit_point, shadow_normal, gi_texel.bounce, first, count) * much
+                * env_brdf_approx(surface.f0, surface.roughness, max(dot(surface.normal, surface.view_dir), 1e-4));
         }
 
         // Phase 24T: self-emitted light. Independent of every light in the
