@@ -286,7 +286,8 @@ fn storm_slab(world_xz: vec2<f32>) -> f32 {
     for (var i = 0u; i < storm.counts.x; i = i + 1u) {
         let v = storm.volumes[i];
         if storm_is_modifier(v) {
-            keep *= smoothstep(v.size.x, v.size.x + v.a.x, length(world_xz - v.pos.xz));
+            // What a hole leaves of the cover in its middle (size.z; 0, all gone): a veil the sun burns through.
+            keep *= mix(clamp(v.size.z, 0.0, 1.0), 1.0, smoothstep(v.size.x, v.size.x + v.a.x, length(world_xz - v.pos.xz)));
         }
     }
     return keep;

@@ -73,7 +73,10 @@ fn vs_main(in: VIn) -> VOut {
     let here = mix(a, b, in.a.w);
     let distance = max(length(here), 1.0);
     // Its profile's standard deviation in metres: the channel's own, or the least a pixel can show.
-    let sigma = max(CHANNEL_METRES * 0.5, MIN_PIXELS * lp.pixel_angle * distance);
+    // A stroke's own channel burns wider on any film than its forks do, near or far (a photograph's is four to eight pixels
+    // across, its forks a hair): by its light a metre.
+    let burnt = smoothstep(2.0e5, 1.6e6, max(in.light.r, max(in.light.g, in.light.b)));
+    let sigma = max(CHANNEL_METRES * mix(0.5, 2.0, burnt), MIN_PIXELS * mix(1.0, 2.6, burnt) * lp.pixel_angle * distance);
     // Square to the span and to the line of sight.
     let along = normalize(b - a);
     var side = cross(along, here / distance);
@@ -98,7 +101,9 @@ fn vs_main(in: VIn) -> VOut {
         let past = (in.a.w * 2.0 - 1.0) * reach;
         out.clip = lp.view_proj * vec4<f32>(here + along * past + side * (in.b.w * reach), 1.0);
         out.across = in.b.w * reach / sigma;
-        out.glow = vec4<f32>(in.light.rgb * share / (wide * 2.5066283), wide);
+        // The air round a white channel glows violet: nitrogen's own lines.
+        let white = 1.0 - smoothstep(0.1, 0.3, share);
+        out.glow = vec4<f32>(in.light.rgb * mix(vec3<f32>(1.0), vec3<f32>(0.62, 0.52, 1.0), white) * share / (wide * 2.5066283), wide);
         out.place = vec3<f32>(in.b.w * reach, in.a.w * span + past, span);
     }
     // Candela per metre over the width it is spread across: a Gaussian of that sigma has area sigma * sqrt(2 pi).

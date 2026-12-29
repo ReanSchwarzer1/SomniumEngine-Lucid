@@ -417,6 +417,92 @@ fn star_grains(p: vec2<f32>, ang: f32, rr: f32, sec: f32, band: f32, px: f32, sa
     return (1.0 - smoothstep(0.5 * grown, 1.3 * grown, distance(p, at))) * min(size * size / (grown * grown) * 3.0, 1.0);
 }
 
+/// How the star rages, 0 a calm day's to 1 a storm's (the developer, 29 Dec 2026: every violent weather comes of it). Set by
+/// the pass before `star_live`; at 0 not one line of the rage runs.
+var<private> STAR_RAGE: f32 = 0.0;
+
+/// Loops of burning gas that stand on the limb: each rises over some seconds, its fire runs along it from foot to foot, and
+/// it tears open at the top and falls back. `p` body radii, `sec` seconds.
+fn star_loops(p: vec2<f32>, sec: f32) -> vec3<f32> {
+    let r = length(p);
+    if r < 0.90 || r > 2.1 {
+        return vec3<f32>(0.0);
+    }
+    let ang = atan2(p.y, p.x);
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 7u; i = i + 1u) {
+        let life = 17.0 + 12.0 * star_hash(9100u + i);
+        let turn = sec / life + star_hash(9200u + i) * 9.0;
+        let k = 9300u + i * 37u + u32(floor(turn)) * 131u;
+        let age = fract(turn);
+        // Spread round the limb, each somewhere in its own seventh.
+        let at = (f32(i) + 0.15 + 0.7 * star_hash(k)) * 0.8976 - 3.14159;
+        var off = ang - at;
+        off = off - 6.2831853 * round(off / 6.2831853);
+        let half_wide = mix(0.12, 0.42, star_hash(k + 1u) * star_hash(k + 1u));
+        let tall = mix(0.16, 0.66, star_hash(k + 2u) * star_hash(k + 2u)) * smoothstep(0.0, 0.45, age) * (1.0 + 0.35 * age);
+        let lean = (star_hash(k + 3u) - 0.5) * 0.7;
+        let up = r - 0.965;
+        let near = 1.0 - smoothstep(1.75, 2.08, r);
+        if up < -0.06 || up > tall * 1.5 + 0.1 || abs(off) > half_wide * 2.6 + 0.2 {
+            continue;
+        }
+        let bent = 0.11 * star_noise(vec3<f32>(p * 3.2 + f32(i) * 7.0, sec * 0.11));
+        let q = vec2<f32>((off * r - lean * up + bent) / half_wide, (up + 0.5 * bent) / max(tall, 0.03));
+        let e = length(q);
+        // How far from the loop's line, body radii, and how far along it.
+        let d = (e - 1.0) * min(half_wide, tall) * mix(1.0, 1.7, saturate(q.y));
+        let along = atan2(q.y, q.x);
+        // A band of fire, stretched along its run: broad tongues, never one drawn thread.
+        let strand = saturate(0.55 + 0.95 * star_fbm(vec3<f32>(along * 1.5 - sec * 0.42, d * 6.5 + 3.0 * bent, f32(i) * 3.7 + sec * 0.05), 5));
+        let thick = (0.045 + 0.075 * star_hash(k + 4u)) * (0.55 + 0.45 * smoothstep(0.1, 0.9, tall));
+        let line = exp(-pow(abs(d) / thick, 1.3)) + 0.34 * exp(-abs(d) / (thick * 4.0));
+        // Torn at the top as it dies.
+        let whole = 1.0 - smoothstep(0.62, 1.0, age) * smoothstep(0.2, 0.9, q.y + 0.6 * (strand - 0.5));
+        let on = smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.86, 1.0, age));
+        let fire = line * saturate(1.7 * strand - 0.35) * whole * on * smoothstep(-0.06, 0.0, up) * near;
+        sum += star_glow(0.40 + 0.50 * strand * exp(-abs(d) / thick) - 0.14 * saturate(q.y)) * fire * 2.1;
+    }
+    return sum;
+}
+
+/// What it throws off: from the wound's side, every half minute or so, a torn front of fire that swells as it goes, trailing
+/// filaments back to the body, and is gone four body radii out.
+fn star_burst(p: vec2<f32>, sec: f32) -> vec3<f32> {
+    let r = length(p);
+    if r < 0.85 || r > 4.4 {
+        return vec3<f32>(0.0);
+    }
+    let ray = p / r;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let life = 23.0 + 9.0 * star_hash(9700u + i);
+        let turn = sec / life + f32(i) * 0.37;
+        let k = 9800u + i * 41u + u32(floor(turn)) * 137u;
+        let age = fract(turn);
+        // The first two out of the torn side, the third anywhere.
+        let side = atan2(STAR_TORN.y, STAR_TORN.x);
+        let at = select(side + (star_hash(k) - 0.5) * 1.5, star_hash(k) * 6.2831853, i == 2u);
+        let c = dot(ray, vec2<f32>(cos(at), sin(at)));
+        let wide = mix(0.86, 0.60, star_hash(k + 1u));
+        let cone = smoothstep(wide, 1.0, c);
+        if cone <= 0.0 {
+            continue;
+        }
+        let front = 0.92 + 3.2 * pow(age, 0.72) * mix(0.75, 1.0, cone);
+        let sway = vec2<f32>(star_noise(vec3<f32>(p * 1.9, sec * 0.13 + f32(i) * 5.0)), star_noise(vec3<f32>(p * 1.9 + 7.0, sec * 0.11)));
+        let behind = front - r + 0.34 * sway.x;
+        let web = star_ridge(vec3<f32>(ray * 4.6 + 0.55 * sway, log(r) * 2.1 - age * 2.6 + f32(i) * 9.0), 5);
+        let knots = star_ridge(vec3<f32>(p * 2.3 + 0.7 * sway, f32(i) * 4.0 + age * 1.4), 4);
+        let shell = exp(-behind * behind / (0.012 + 0.10 * age)) * step(0.0, behind + 0.5);
+        let trail = smoothstep(-0.05, 0.25, behind) * exp(-max(behind, 0.0) * mix(1.9, 0.9, age));
+        let left = smoothstep(0.0, 0.05, age) * pow(1.0 - age, 1.35);
+        let heat = 1.02 - 0.72 * age - 0.10 * max(behind, 0.0);
+        sum += cone * left * (star_glow(heat) * shell * saturate(1.9 * knots - 0.35) * 3.0 + star_glow(heat - 0.18) * trail * saturate(2.1 * web - 0.55) * 2.2);
+    }
+    return sum;
+}
+
 /// The live part, drawn anew each frame over the slow one (`s`): the core that boils in the wound and its light on the torn
 /// walls, matter drawn to the piece, the ring that goes round, the energy that streams off and is lost in the air, the
 /// glare. `sec` seconds; `reach` the ring's half width, body radii; `day` 1 a high sun, 0 a low one.
@@ -431,7 +517,12 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
     let dp = length(away);
     let to = away / max(dp, 1e-3);
     // The core's beat: never even, never still.
-    let beat = 0.60 * star_noise(vec3<f32>(sec * 0.50, 3.0, 1.0)) + 0.40 * star_noise(vec3<f32>(sec * 1.35, 9.0, 4.0));
+    var beat = 0.60 * star_noise(vec3<f32>(sec * 0.50, 3.0, 1.0)) + 0.40 * star_noise(vec3<f32>(sec * 1.35, 9.0, 4.0));
+    let rage = STAR_RAGE;
+    if rage > 0.0 {
+        // A raging heart throbs and surges, never on a count.
+        beat += rage * (0.45 + 0.85 * star_noise(vec3<f32>(sec * 0.9, 21.0, 6.0)) + 0.5 * star_noise(vec3<f32>(sec * 2.7, 33.0, 2.0)));
+    }
 
     // Its limb is burning gas, and ends in tufts that lick outward.
     if r > 0.90 && r < 1.0 && dot(p - STAR_PIECE, p - STAR_PIECE) > 0.62 {
@@ -450,6 +541,17 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
     if r < 1.0 {
         let n = normalize(transpose(m) * vec3<f32>(p, -sqrt(1.0 - r * r)));
         let inside = smoothstep(0.0, 0.05, star_wound(n));
+        if rage > 0.0 && inside < 1.0 {
+            // Its whole face is at war: fields of white fire swell, run together and sink, and what lies between them burns
+            // a deep red. Soft at every edge: a line on it is a crack in a shell, and that looked drawn (B8).
+            let stir = vec3<f32>(star_noise(n * 2.6 + sec * 0.06), star_noise(n * 2.6 + 9.0 - sec * 0.05), star_noise(n * 2.6 + 19.0));
+            let field = star_fbm(n * 2.1 + 0.8 * stir + vec3<f32>(0.0, sec * 0.018, 0.0), 5);
+            let grain = star_ridge(n * 7.0 + 1.3 * stir + vec3<f32>(0.0, 0.0, sec * 0.10), 4);
+            let hot = smoothstep(-0.02, 0.34, field + 0.22 * (grain - 0.5) + 0.05 * beat);
+            let mask = rage * (1.0 - inside) * cover;
+            let sullen = star_glow(0.44 + 0.30 * grain) * (0.75 + 0.5 * grain);
+            light = mix(light, mix(sullen, star_glow(0.84 + 0.42 * hot * grain) * 1.25, hot), 0.80 * mask);
+        }
         if inside > 0.0 {
             // Its light on the walls: brighter fronts that run outward from it.
             let front = star_fbm(vec3<f32>(to * 1.5, dp * 4.2 - sec * 0.75), 3);
@@ -475,6 +577,12 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
             light = mix(light, star_glow(heat) * vec3<f32>(1.0, 1.04, 1.12), body * inside);
             light += vec3<f32>(1.0, 0.66, 0.34) * inside * (0.42 * exp(-l * l * 0.9) + 0.13 * exp(-l * 0.9)) * (1.0 + 0.5 * beat);
         }
+    }
+
+    if rage > 0.0 {
+        // Anger is red: what is not white-hot burns deeper.
+        let l = dot(light, vec3<f32>(0.2126, 0.7152, 0.0722));
+        light *= mix(vec3<f32>(1.0), mix(vec3<f32>(1.02, 0.62, 0.34), vec3<f32>(1.30, 1.18, 1.05), smoothstep(0.55, 1.9, l)), rage * cover);
     }
 
     // Matter drawn out of the bite to the piece, running.
@@ -503,6 +611,20 @@ fn star_live(p: vec2<f32>, s: Star, sec: f32, reach: f32, rocks: i32, px: f32, d
         // White fire at its foot, then rose, then a last violet: as thin hot gas goes out.
         let hue = mix(mix(vec3<f32>(1.0, 0.62, 0.30), vec3<f32>(1.0, 0.42, 0.26), smoothstep(0.0, 0.35, up)), vec3<f32>(0.72, 0.40, 0.62), smoothstep(0.4, 1.9, up));
         light += hue * share * left * smoothstep(0.80, 1.0, r) * (1.0 - 0.85 * cover) * (1.0 + 0.5 * beat) * (1.0 - smoothstep(2.6, 4.3, r));
+    }
+
+    if rage > 0.0 {
+        // It stands in its own fire: loops on the limb, matter thrown off, and long streamers the calm star does not have.
+        light += star_loops(p, sec) * rage * (1.0 - 0.80 * cover);
+        let boil = star_ridge(vec3<f32>(ray * 6.0, max(r - 0.95, 0.0) * 5.0 - sec * 0.45), 5);
+        light += star_glow(0.86 - 0.9 * max(r - 0.95, 0.0)) * saturate(2.0 * boil - 0.30) * exp(-max(r - 0.95, 0.0) / 0.085) * smoothstep(0.88, 0.97, r) * (1.0 - 0.7 * cover) * rage * 1.5;
+        light += star_burst(p, sec) * rage * (1.0 - 0.75 * cover);
+        if r > 0.9 {
+            let sway = vec2<f32>(star_noise(vec3<f32>(ray * 1.3, sec * 0.05)), star_noise(vec3<f32>(ray * 1.3 + 4.0, sec * 0.045)));
+            let beam = star_ridge(vec3<f32>(ray * 2.6 + 0.30 * sway, log(r) * 0.55 - sec * 0.06), 4);
+            light += mix(vec3<f32>(1.0, 0.44, 0.15), vec3<f32>(0.80, 0.15, 0.07), smoothstep(1.0, 2.6, r)) * saturate(2.0 * beam - 0.80)
+                * exp(-(r - 0.9) * 0.95) * (1.0 - smoothstep(3.0, 4.4, r)) * (1.0 - cover) * rage * 0.75 * (1.0 + 0.4 * beat);
+        }
     }
 
     // The ring, going round: dust, grains and rocks. What is behind the body is hidden, what is before it stands dark.

@@ -169,7 +169,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // Gusts: the wind's share of the fall swells and slackens, mostly together, so the slant breathes.
     let gust_w = 0.7 + 0.3 * k.z;
     let gust_a = pp.time * gust_w + k.y * 1.2;
-    let wind_xz = vec3<f32>(fall.x, 0.0, fall.z) * 0.35;
+    // A gale's gusts are harder, and all the rain leans into them together.
+    let gale = smoothstep(6.0, 15.0, length(pp.velocity.xz)) * select(0.0, 1.0, pp.kind < 1.5 || pp.kind > 2.5) * step(0.0, pp.fallen.w);
+    let wind_xz = vec3<f32>(fall.x, 0.0, fall.z) * mix(0.35, 0.60, gale);
     velocity += wind_xz * sin(gust_a);
     strayed += -wind_xz * cos(gust_a) / gust_w;
     // A flake flutters: a small fast spiral on its slow wander, and it glints as it turns.
@@ -206,6 +208,15 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
     // Under a roof or a canopy no drop falls: the picture's depth says so where it shows what is above.
     if !thread {
         fade *= open_above(head) * (1.0 - climbs);
+    }
+    // And it comes in sheets, thick and thin, that run downwind faster than a horse: seen as grey curtains crossing.
+    if gale > 0.0 && fade > 0.0 {
+        let blow = normalize(pp.velocity.xz);
+        let ground = (head + pp.camera_pos).xz;
+        let down = dot(ground, blow) - pp.time * length(pp.velocity.xz) * 1.4;
+        let across = dot(ground, vec2<f32>(-blow.y, blow.x));
+        let sheet = sin(down * 0.21 + 1.7 * sin(across * 0.045 + pp.time * 0.13)) + 0.6 * sin(down * 0.083 + 1.1 + 0.9 * sin(across * 0.10 - pp.time * 0.21));
+        fold *= mix(1.0, 0.30 + 2.1 * smoothstep(-0.7, 1.3, sheet), gale);
     }
 
     // The streak: from where it was when the shutter opened to where it is.

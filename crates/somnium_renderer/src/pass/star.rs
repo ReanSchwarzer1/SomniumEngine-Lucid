@@ -45,7 +45,8 @@ struct Params {
     sheet: [f32; 2],
     exposure: f32,
     auto_exposure: f32,
-    pad: [f32; 2],
+    rage: f32,
+    pad: f32,
 }
 
 /// What a frame hands the pass.
@@ -54,6 +55,8 @@ pub struct StarFrame<'a> {
     pub view_proj: glam::Mat4,
     pub camera_pos: glam::Vec3,
     pub time: f32,
+    /// 0 a calm day's star .. 1 a storm's: flares, matter thrown off, a face at war.
+    pub rage: f32,
     /// Toward the sun.
     pub sun_dir: glam::Vec3,
     /// The sun's light after the air.
@@ -218,7 +221,8 @@ impl StarPass {
             sheet: [SHEET.0 as f32, SHEET.1 as f32],
             exposure: frame.exposure.0,
             auto_exposure: f32::from(u8::from(frame.exposure.1)),
-            pad: [0.0; 2],
+            rage: if frame.rage.is_finite() { frame.rage.clamp(0.0, 1.0) } else { 0.0 },
+            pad: 0.0,
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 

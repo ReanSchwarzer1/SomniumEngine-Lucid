@@ -27,7 +27,9 @@ struct StarView {
     /// The exposure set by hand, and whether the eye's own (`metered`) stands in its place.
     exposure: f32,
     auto_exposure: f32,
-    pad: vec2<f32>,
+    /// 0 a calm day's star .. 1 a storm's (`STAR_RAGE`).
+    rage: f32,
+    pad: f32,
 }
 
 struct VolumetricRange {
@@ -120,10 +122,13 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // As bright to the eye at every hour, and always the brightest thing in its sky.
     let exposure = select(view.exposure, metered[0], view.auto_exposure > 0.5);
     let level = clamp(STAR_LEVEL / max(exposure, 1e-9), 2.0 * in.sky, 34.0 * in.sky);
+    STAR_RAGE = clamp(view.rage, 0.0, 1.0);
     let lived = star_live(in.p, Star(s.rgb, s.a), view.time, view.span_deg / max(view.size_deg, 0.1), i32(view.rocks), px, 0.85 * (1.0 - low));
     var light = min(lived.light, vec3<f32>(9.0));
-    if view.bolts > 0.5 && low > 0.0 && dot(in.p, in.p) < 20.0 {
-        light += vec3<f32>(1.0, 0.70, 0.42) * star_bolts(in.p, view.time, i32(view.bolts), px) * 0.12 * low * (1.0 - 0.8 * lived.cover);
+    // A raging star's bolts are seen by day too.
+    let bolts = max(low, 1.6 * STAR_RAGE);
+    if view.bolts > 0.5 && bolts > 0.0 && dot(in.p, in.p) < 20.0 {
+        light += vec3<f32>(1.0, 0.70, 0.42) * star_bolts(in.p, view.time, i32(view.bolts), px) * 0.12 * bolts * (1.0 - 0.8 * lived.cover);
     }
     light *= level * mix(vec3<f32>(1.0), view.tint, 0.6 * low);
     // Some of the day's air stands before it: not all of the sky is hidden. By night no star shines through it.

@@ -151,8 +151,11 @@ pub fn glow_share(candela_per_metre: Vec3) -> f32 {
         return 0.0;
     }
     let t = ((1.0 - low / high - 0.33) / (0.6 - 0.33)).clamp(0.0, 1.0);
-    0.9 * t * t * (3.0 - 2.0 * t)
+    (0.9 * t * t * (3.0 - 2.0 * t)).max(HALO)
 }
+
+/// The least glow a channel has: the violet air round a white one.
+const HALO: f32 = 0.05;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -361,7 +364,7 @@ mod tests {
 
     #[test]
     fn a_hot_channel_is_its_core_and_a_cold_one_mostly_glow() {
-        assert_eq!(glow_share(Vec3::new(0.86, 0.90, 1.0) * 2.0e7), 0.0);
+        assert_eq!(glow_share(Vec3::new(0.86, 0.90, 1.0) * 2.0e7), HALO);
         assert!(glow_share(Vec3::new(0.62, 0.42, 1.0) * 1.0e5) > 0.7);
         assert!(glow_share(Vec3::new(1.0, 0.24, 0.20)) > 0.89);
         assert_eq!(glow_share(Vec3::ZERO), 0.0);

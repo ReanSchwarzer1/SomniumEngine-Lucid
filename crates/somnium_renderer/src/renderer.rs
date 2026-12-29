@@ -734,6 +734,8 @@ pub struct SomniumRenderer {
     pub sun_wreck_span_deg: f32,
     /// The broken star's shape (form 4), and its pass, made the first time a clock asks for that form.
     pub sun_star: crate::pass::star::StarShape,
+    /// How it rages, 0 (the default) calm .. 1 a storm's cause: flares, matter thrown off, a face at war.
+    pub sun_rage: f32,
     star_pass: Option<crate::pass::star::StarPass>,
     /// Phase CONTROL-O: deferred decals, binned through the same froxel grid
     /// as the local lights.
@@ -1978,6 +1980,7 @@ impl SomniumRenderer {
             sun_wreck: None,
             sun_wreck_span_deg: 2.0,
             sun_star: crate::pass::star::StarShape::default(),
+            sun_rage: 0.0,
             star_pass: None,
             decal_grid,
             decals: Vec::new(),
@@ -7969,6 +7972,7 @@ impl SomniumRenderer {
                     view_proj: self.view_proj_rel,
                     camera_pos: self.camera_pos,
                     time: self.time,
+                    rage: self.sun_rage,
                     sun_dir: self.light_direction,
                     light: self.light_color,
                     exposure: (self.exposure, self.auto_exposure, self.auto_exposure_pass.exposure_buffer()),
