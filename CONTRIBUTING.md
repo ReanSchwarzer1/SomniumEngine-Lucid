@@ -9,7 +9,7 @@ There are two engines with a shared past:
 
 - **[Somnium Engine](https://github.com/ReanSchwarzer1/SomniumEngine)**, the original, serves *The Somnus Fracture*
   (small first-person levels). It alone has packed game data (`somnium_vfs`).
-- **Lucid** (this repository) serves open worlds: Sunscar and Rimeborn. GPU grass, weather, crash reports and model
+- **Lucid** (this repository) serves an open world, *Rimeborn: Sunscar*. GPU grass, weather, crash reports and model
   validation started here, and its world streaming goes further.
 
 Open the pull request where the code you change lives. A fix that both engines need goes to one of them first and is
