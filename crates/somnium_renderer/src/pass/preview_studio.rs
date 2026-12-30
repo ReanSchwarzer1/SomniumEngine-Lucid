@@ -64,7 +64,7 @@ pub struct StudioRequest {
     pub view: Mat4,
     pub proj: Mat4,
     pub eye: Vec3,
-    /// Linear colour behind the subject: the panel it is shown in.
+    /// Linear colour behind the subject: the panel it is shown in. A negative red is none: the picture is clear there.
     pub backdrop: [f32; 3],
 }
 

@@ -30,9 +30,107 @@ enable wgpu_ray_query;
 @group(1) @binding(29) var local_shadow_accel: acceleration_structure;
 //!endif
 
+/// `SOMNIUM_LAMP_MEMORY` (light_switches.rs): each lamp costs a ray on every pixel its light meets, and a room by night
+/// has five (12 of a frame's 29 ms in the wreckers' hull, 29 Dec 2026). At N a pixel keeps whether each lamp reached
+/// it, finds that again where last frame's camera saw the same point, and traces each lamp every Nth frame, 0 = always.
+/// All pixels of a 16 x 16 tile trace the same lamps: where neighbours took turns, each group the card shades together
+/// still waited for every lamp's ray, and nothing was gained.
+/// A lamp that moved or just came, a point not seen before and all within 2 m of the eye are traced as ever.
+const LAMP_MEMORY: u32 = 0u;
+
+/// What `ShadingPass::remember_lamps` writes, then two frames of one word a pixel: bits 0 to 15 the lamps' slots that
+/// reach it, 16 to 31 its distance (`lamp_depth_code`; 0 = nothing kept).
+struct LampMemory {
+    /// The camera-relative point of now to last frame's clip space (velocity.wgsl `prev_view_proj`).
+    prev_view_proj: mat4x4<f32>,
+    size: vec2<u32>,
+    frame: u32,
+    valid: u32,
+    _pad: array<vec4<u32>, 3>,
+    /// By the lamp's place in `local_lights`: its slot, of which no two lamps that meet share one; + 32: it was not
+    /// there last frame, trace it; 16: none, trace it always.
+    slots: array<u32, 256>,
+    words: array<u32>,
+}
+//!if LOCAL_SHADOWS
+@group(1) @binding(38) var<storage, read_write> lamp_memory: LampMemory;
+
+fn lamp_word(pixel: vec2<u32>, last_frame: bool) -> u32 {
+    let second = ((lamp_memory.frame & 1u) == 1u) != last_frame;
+    return pixel.y * lamp_memory.size.x + pixel.x + select(0u, lamp_memory.size.x * lamp_memory.size.y, second);
+}
+
+/// 2,048 steps for each doubling of the distance; never 0.
+fn lamp_depth_code(metres: f32) -> u32 {
+    return u32(clamp(log2(max(metres, 1.0)) * 2048.0 + 1.0, 1.0, 65535.0));
+}
+//!endif
+
+/// What the pixel that saw `p` last frame kept, 0 where nothing did.
+fn lamps_before(p: vec3<f32>) -> u32 {
+    //!if LOCAL_SHADOWS
+    let clip = lamp_memory.prev_view_proj * vec4<f32>(p - view.camera_pos, 1.0);
+    if lamp_memory.valid == 0u || clip.w < 2.0 { return 0u; }
+    let at = (clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(lamp_memory.size);
+    if any(at < vec2<f32>(0.0)) || any(at >= vec2<f32>(lamp_memory.size)) { return 0u; }
+    let word = lamp_memory.words[lamp_word(vec2<u32>(at), true)];
+    // Within 2 %: a floor's next pixel at 40 m, not another wall.
+    if abs(i32(word >> 16u) - i32(lamp_depth_code(clip.w))) > 58 { return 0u; }
+    // Where the lamps differ next to it the word may be the neighbour's: a saw's teeth 2 cm before a lit wall took the
+    // wall's and sparkled as the picture turned (29 Dec 2026). Every edge of a thing or of a shadow is traced.
+    let last = lamp_memory.size - vec2<u32>(1u);
+    let here = vec2<u32>(at);
+    let beside = lamp_memory.words[lamp_word(vec2<u32>(min(here.x + 1u, last.x), here.y), true)];
+    let before = lamp_memory.words[lamp_word(vec2<u32>(max(here.x, 1u) - 1u, here.y), true)];
+    let above = lamp_memory.words[lamp_word(vec2<u32>(here.x, max(here.y, 1u) - 1u), true)];
+    let below = lamp_memory.words[lamp_word(vec2<u32>(here.x, min(here.y + 1u, last.y)), true)];
+    if (((word ^ beside) | (word ^ before) | (word ^ above) | (word ^ below)) & 0xffffu) != 0u { return 0u; }
+    return word;
+    //!endif
+    return 0u;
+}
+
+/// A lamp's bit in a pixel's word, 0 for one without a slot, and whether its ray is to be traced this frame.
+struct LampTurn {
+    bit: u32,
+    ask: bool,
+}
+
+fn lamp_turn(light: u32, pixel: vec2<u32>, before: u32) -> LampTurn {
+    //!if LOCAL_SHADOWS
+    let given = lamp_memory.slots[light];
+    let slot = given & 31u;
+    if slot < 16u {
+        let tile = pixel / 16u;
+        return LampTurn(1u << slot, before == 0u || given > 31u
+            || (slot + tile.x + 2u * tile.y + lamp_memory.frame) % max(LAMP_MEMORY, 1u) == 0u);
+    }
+    //!endif
+    return LampTurn(0u, true);
+}
+
+/// `SOMNIUM_LAMP_SOFT=<0..1>` (light_switches.rs; lane engine, 29 Dec 2026): the least radius in metres a lamp's shadow
+/// takes its softness from; a lamp whose own radius is larger keeps its own. Each pixel's one ray aims at another point
+/// of the flame each frame, and TAA gathers them. It counts frames by the lamps' memory (SOMNIUM_LAMP_MEMORY): without that
+/// the grain stands still. 0: every ray to the centre, a knife's edge, and nothing changes.
+const LAMP_SOFT: f32 = 0.0;
+
+/// A point of the disc of `radius` about `at` that faces `p`, this pixel's for this frame.
+fn lamp_aim(p: vec3<f32>, at: vec3<f32>, radius: f32, pixel: vec2<f32>, light_idx: u32) -> vec3<f32> {
+    let to = normalize(at - p);
+    let side = normalize(cross(to, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(to.y) > 0.9)));
+    var frame = light_idx * 7u;
+    //!if LOCAL_SHADOWS
+    frame += lamp_memory.frame;
+    //!endif
+    let turn = interleaved_gradient_noise(pixel, frame) * 6.2831853;
+    let out = radius * sqrt(interleaved_gradient_noise(pixel.yx + vec2<f32>(37.0, 17.0), frame));
+    return at + (side * cos(turn) + cross(to, side) * sin(turn)) * out;
+}
+
 /// Direct practical shadows use the same built scene as indirect transport.
 /// One ray to the lamp's centre, for every lamp whose light here can be seen
-/// (`shadowed_lamp`). Finite-source penumbrae need a dedicated filter.
+/// (`lamp_seen`). Finite-source penumbrae need a dedicated filter.
 fn practical_visibility(p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3<f32>) -> f32 {
     //!if LOCAL_SHADOWS
     if (cluster_params.shading_mode & 16u) != 0u {
@@ -54,13 +152,10 @@ fn practical_visibility(p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3
     return 1.0;
 }
 
-/// A lamp's light at `p`, shadowed, with no ray for light too faint to see. NaN light is dropped too. 1e-7 is 2e-5
-/// on screen at the darkest exposure (EV100 -8), far under one 8-bit step.
-fn shadowed_lamp(lit: vec3<f32>, p: vec3<f32>, geometric_normal: vec3<f32>, emitter: vec3<f32>) -> vec3<f32> {
-    if !(dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722)) > 1.0e-7) {
-        return vec3<f32>(0.0);
-    }
-    return lit * practical_visibility(p, geometric_normal, emitter);
+/// Whether a lamp's light here is worth a ray: no light too faint to see, and no NaN. 1e-7 is 2e-5 on screen at the
+/// darkest exposure (EV100 -8), far under one 8-bit step.
+fn lamp_seen(lit: vec3<f32>) -> bool {
+    return dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722)) > 1.0e-7;
 }
 
 /// One lamp's unshadowed light at `p`, and the point its shadow ray aims at. Zero where it cannot reach: out of
@@ -145,6 +240,60 @@ fn lamp_light(ll: GpuLocalLight, surface: Surface, p: vec3<f32>, strand: vec3<f3
         out.lit += hair_strand(surface, strand, L) * ll.color * atten_val;
     }
     return out;
+}
+
+/// `SOMNIUM_ROOM_MIRROR=1` (light_switches.rs; lane engine, 29 Dec 2026): still water, ice and polished metal under a roof
+/// mirror the room. They mirrored the sky alone, by the share of it they see, and a cave's pool was a flat black patch
+/// (places-deep's lv3). One ray, for smooth pixels that see little sky only; what it hits is lit by the lamps that reach
+/// this pixel, each behind its own shadow ray, and by the light gathered here.
+/// ponytail: the lamps of the pool's cell, not of the place hit: a lamp that lights only the far wall is missing there.
+const ROOM_MIRROR: bool = false;
+
+fn room_mirror(surface: Surface, p: vec3<f32>, face: vec3<f32>, gathered: vec3<f32>, first: u32, count: u32) -> vec3<f32> {
+    //!if LOCAL_SHADOWS
+    let dir = reflect(-surface.view_dir, surface.normal);
+    var rq: ray_query;
+    rayQueryInitialize(&rq, local_shadow_accel, RayDesc(0x1u, 0x5u, 0.01, 60.0, p + face * 0.012, dir));
+    rayQueryProceed(&rq);
+    let found = rayQueryGetCommittedIntersection(&rq);
+    if found.kind == RAY_QUERY_INTERSECTION_NONE {
+        return textureSampleLevel(env_cube, env_sampler, dir, surface.roughness * ENV_MAX_MIP).rgb * light.ibl_intensity;
+    }
+    let inst = instances[found.instance_custom_data];
+    let mat = materials[inst.material_id];
+    let base = inst.index_offset + found.primitive_index * 3u;
+    let a = vertices[inst.vertex_offset + indices[base]];
+    let b = vertices[inst.vertex_offset + indices[base + 1u]];
+    let c = vertices[inst.vertex_offset + indices[base + 2u]];
+    let w = vec3<f32>(1.0 - found.barycentrics.x - found.barycentrics.y, found.barycentrics);
+    let n_own = vec3<f32>(a.norm_x, a.norm_y, a.norm_z) * w.x + vec3<f32>(b.norm_x, b.norm_y, b.norm_z) * w.y
+        + vec3<f32>(c.norm_x, c.norm_y, c.norm_z) * w.z;
+    var hit: Surface;
+    hit.normal = normalize((inst.model * vec4<f32>(n_own, 0.0)).xyz);
+    hit.normal = select(hit.normal, -hit.normal, dot(hit.normal, dir) > 0.0);
+    hit.albedo = select(mat.base_color.rgb, vec3<f32>(0.3), mat.terrain_index >= 0);
+    if mat.albedo_map >= 0 && mat.terrain_index < 0 {
+        let uv = vec2<f32>(a.u, a.v) * w.x + vec2<f32>(b.u, b.v) * w.y + vec2<f32>(c.u, c.v) * w.z;
+        hit.albedo *= textureSampleLevel(textures[mat.albedo_map], default_sampler, uv, 2.0).rgb;
+    }
+    hit.roughness = 1.0;
+    hit.metallic = 0.0;
+    hit.view_dir = -dir;
+    hit.f0 = vec3<f32>(0.02);
+    hit.occlusion = 1.0;
+    hit.bent_normal = hit.normal;
+    let at = p + face * 0.012 + dir * found.t;
+    var lit = vec3<f32>(mat.emissive_r, mat.emissive_g, mat.emissive_b) + hit.albedo * gathered;
+    for (var i = 0u; i < count; i++) {
+        let ll = local_lights[light_index_list[first + i]];
+        if max(ll.color.x, max(ll.color.y, ll.color.z)) <= 0.0 { continue; }
+        let lamp = lamp_light(ll, hit, at, hit.normal, false);
+        if lamp_seen(lamp.lit) { lit += lamp.lit * practical_visibility(at, hit.normal, lamp.at); }
+    }
+    return lit;
+    //!else
+    return vec3<f32>(0.0);
+    //!endif
 }
 
 /// Whether light from `emitter` reaches `p` once whatever lies within `reach`
@@ -882,7 +1031,8 @@ fn apply_decals(surface: ptr<function, Surface>, world_pos: vec3<f32>, froxel: u
 const ENV_MAX_MIP: f32 = 5.0;
 
 /// `SOMNIUM_GI_CONTACT=1` (light_switches.rs, 4 Dec 2026): GTAO darkens the traced bounce by half (`gathered_light`).
-/// Only the bounce: the sky's share is already bounded by `traced.contact`. Off, nothing changes.
+/// The sky's share is bounded by `traced.contact` already; but in a room that bound never bites (a share of a twentieth
+/// is under any contact), so where little sky comes in GTAO multiplies it: a table stands on its shadow. Off, nothing changes.
 const GI_CONTACT_BOUNCE: bool = false;
 /// `SOMNIUM_NIGHT_TRACED=1`: by night (the sun more than 6 degrees under, renderer.rs's restir record) the traced
 /// ray goes to the planet or the moon and the night's light takes its shadow; without it that light came through
@@ -907,6 +1057,10 @@ const IMPOSTOR_LEAF_FRESNEL: bool = false;
 /// is drawn out into dark streaks. So the map is asked from outside the crown, where only other things shade it, and the
 /// crown shades itself as one soft ellipsoid (`impostor_crown`).
 const IMPOSTOR_CROWN_SHADE: f32 = 0.0;
+/// `SOMNIUM_IMPOSTOR_CROWN_SKY=1` (lane engine, 29 Dec 2026), with IMPOSTOR_CROWN_SHADE: seen towards the sun a wood of far
+/// trees was flat grey discs (c296): their cards let no sun through and took the sky's light alike from top to foot. The
+/// crown's thin edge lets the sun through, and the sky falls through the crown from above: light on top, dark beneath.
+const IMPOSTOR_CROWN_SKY: bool = false;
 /// `SOMNIUM_STEADY_STREAKS=1` (lane engine, 25 Dec 2026): rain streaks, the damp line and a far face's beds take their
 /// pattern from the place alone. Off, they measure along the wall from the world's origin, 7,500 m off in the city: a
 /// triangle whose normal leans 0.001 more than its neighbour's shifted its streaks by 7 m, so they broke at its edges.
@@ -1139,19 +1293,18 @@ fn vis_barycentric(
 }
 
 /// Barycentrics of where the camera ray through `sample_ndc` meets the plane of the triangle `p0 p1 p2` (world
-/// space; from the eye with FROM_EYE). For gradients: `vis_barycentric` divides each vertex by its w, and a long triangle with a vertex near or
+/// space, or from the eye: `origin` is where the eye stands in it). For gradients: `vis_barycentric` divides each vertex by its w, and a long triangle with a vertex near or
 /// behind the eye (a 7.9 m corridor wall panel reaching past the player, 16 Oct) puts that vertex at an enormous NDC,
 /// so the difference between two neighbouring pixels' barycentrics was rounding noise: a mip chosen afresh per row
 /// and column, a plaid on the Office's entry wall. The ray form has no such division. `None` when the ray runs
 /// along the plane.
-fn ray_barycentric(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, sample_ndc: vec2<f32>) -> vec4<f32> {
+fn ray_barycentric(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, origin: vec3<f32>, sample_ndc: vec2<f32>) -> vec4<f32> {
     // From the eye itself, with a camera-relative direction: every ray of a perspective view starts at the eye
     // (this runs only for a vertex within a metre of the eye's plane, which an orthographic view never has), and
     // `inv_view_proj`'s columns cancel 15 km out (at x -15408: 154087.6 against -154103.0, ulp 2^-6), so a
     // direction built through it snapped every 21.6 px at 2560 wide: the "blocky ground" (Sunscar, 5 Nov 2026).
     // Depth 1 is the near plane (reversed-Z): a point on the ray, camera-relative, so the ray's direction.
     let on_ray = view.inv_view_proj_rel * vec4<f32>(sample_ndc, 1.0, 1.0);
-    let origin = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
     let dir = on_ray.xyz / on_ray.w;
     let e1 = p1 - p0;
     let e2 = p2 - p0;
@@ -1282,6 +1435,26 @@ fn eye_coat(surface: Surface, smooth_normal: vec3<f32>) -> Surface {
     return coat;
 }
 
+/// Where on the eye's sheet the look through the cornea (index 1.336) meets the iris, a flat disc `CORNEA_DEEP` mm under
+/// the middle and nothing under at its rim. The sheet: pupil at .5, .5, one mm of the ball 1/34 of uv. `v`: to the eye, in the
+/// frame tangent (+u), bitangent (-v), smooth normal. That normal leans off the gaze by one radian in `CORNEA_LEAN` mm;
+/// the disc does not lean with it, or a round ball would show its pupil smaller, where a real cornea shows it larger.
+const CORNEA_DEEP: f32 = 2.0;
+const CORNEA_LEAN: f32 = 7.8;
+fn cornea_uv(uv: vec2<f32>, v: vec3<f32>) -> vec2<f32> {
+    let p = (uv - vec2<f32>(0.5)) * vec2<f32>(34.0, -34.0);
+    let r = length(p);
+    if r >= 6.1 { return uv; }
+    let e = p / max(r, 1.0e-4);
+    let c = cos(r / CORNEA_LEAN);
+    let s = sin(r / CORNEA_LEAN);
+    let q = -v.xy / 1.336;
+    let z = sqrt(1.0 - dot(q, q));
+    let o = dot(q, e);
+    let shift = (q + e * (c * o - s * z - o)) / max(c * z + s * o, 0.4) * CORNEA_DEEP * (1.0 - r * r / 37.21);
+    return uv + shift * vec2<f32>(1.0, -1.0) / 34.0;
+}
+
 /// The light an eye always has in it (`Material.flags & 8u`, glTF extras
 /// `somnium_eye`).
 ///
@@ -1294,14 +1467,60 @@ fn eye_coat(surface: Surface, smooth_normal: vec3<f32>) -> Surface {
 /// as bright as the eye's own surroundings (`surround`, the ambient light
 /// leaving it) so that it is a glint in a lit room and nearly nothing in a
 /// dark one.
-fn eye_glint(surface: Surface, surround: vec3<f32>) -> vec3<f32> {
+fn eye_glint(surface: Surface, smooth_normal: vec3<f32>, surround: vec3<f32>) -> vec3<f32> {
     let side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), surface.view_dir) + vec3<f32>(1.0e-4, 0.0, 0.0));
     // A little above and beside the line of sight: higher, and its reflection falls under the upper lid.
     let lamp = normalize(surface.view_dir * 0.92 + vec3<f32>(0.0, 0.16, 0.0) + side * 0.30);
     let h = normalize(lamp + surface.view_dir);
-    let n_dot_h = saturate(dot(surface.normal, h));
+    // The tear film's own normal, as `eye_coat`: on the iris' relief the one light broke into glitter.
+    let n_dot_h = saturate(dot(smooth_normal, h));
     let level = dot(surround, vec3<f32>(0.2126, 0.7152, 0.0722));
     return vec3<f32>(1.0, 0.98, 0.95) * pow(n_dot_h, 350.0) * (level * 40.0 + 0.01);
+}
+
+/// The sky in the wet coat. Not by `evaluate_ibl_specular`: at the coat's roughness three quarters of that came from the
+/// cube's sharpest level, which is the bare sky without its clouds and with the sun in it (ibl.rs `set_cloud_capture`).
+/// Under a grey deck both eyes were blue-white mirrors, and with the sun behind him their corners were white. Level 1 has
+/// the clouds; what stands far over the sky's mean is the sun, whose image `eye_coat` takes beside this, with its shadow.
+fn eye_sky(surface: Surface, smooth_normal: vec3<f32>) -> vec3<f32> {
+    let n_dot_v = max(dot(smooth_normal, surface.view_dir), 1e-4);
+    let sky = textureSampleLevel(env_cube, env_sampler, reflect(-surface.view_dir, smooth_normal), 1.0).rgb;
+    let mean = textureSampleLevel(env_cube, env_sampler, smooth_normal, ENV_MAX_MIP).rgb;
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let held = min(1.0, 3.0 * dot(mean, luma) / max(dot(sky, luma), 1e-4));
+    return sky * env_brdf_approx(vec3<f32>(0.0255), 0.05, n_dot_v)
+        * (held * specular_occlusion(n_dot_v, surface.occlusion, 0.05) * gi_sky_seen);
+}
+
+/// What an eye mirrors besides the sun: `eye_glint`; living, the sky in its wet coat and the light by the lens as a
+/// photograph shows it. `place`: where on the ball this pixel lies, mm from the pupil along the tangent and up the
+/// bitangent. The lamp stands on the side the eye looks to, further off the lens the more the eye is seen from aside, so
+/// its image stays on the cornea to 60 degrees. It is small and round with an edge, and as bright on the iris as on the
+/// pupil, for a mirror does not ask what lies behind it: by the light round about, not by what the pixel sends back.
+fn eye_mirror(surface: Surface, smooth_normal: vec3<f32>, tbn: mat3x3<f32>, place: vec2<f32>, surround: vec3<f32>) -> vec3<f32> {
+    if !LIVING_FACES {
+        return eye_glint(surface, smooth_normal, surround);
+    }
+    // The sky's cube has no land in it: an eye that looks level mirrored the bright horizon where houses, trees and ground
+    // stand, and under a white deck both eyes were silver. Land is taken as a seventh of the sky; the brow hides what is high.
+    let up = reflect(-surface.view_dir, smooth_normal).y;
+    let open = mix(0.15, 1.0, smoothstep(0.05, 0.35, up)) * (1.0 - 0.85 * smoothstep(0.5, 0.85, up));
+    let coat = eye_sky(surface, smooth_normal) * (light.ibl_intensity * open);
+    let r = length(place);
+    if r >= 6.1 {
+        return coat;
+    }
+    let e = place / max(r, 1.0e-4);
+    let lean = r / CORNEA_LEAN;
+    let gaze = smooth_normal * cos(lean) - (tbn[0] * e.x + tbn[1] * e.y) * sin(lean);
+    let side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), surface.view_dir) + vec3<f32>(1.0e-4, 0.0, 0.0));
+    let aside = dot(gaze, side);
+    let lamp = normalize(surface.view_dir * 0.92 + vec3<f32>(0.0, 0.16, 0.0)
+        + side * (clamp((aside + 0.15) * 8.0, -1.0, 1.0) * mix(0.30, 0.67, smoothstep(0.45, 0.85, abs(aside)))));
+    let sky = textureSampleLevel(env_cube, env_sampler, smooth_normal, ENV_MAX_MIP).rgb * light.ibl_intensity;
+    let falls = dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722)) * surface.occlusion * gi_sky_seen;
+    return coat + vec3<f32>(1.0, 0.98, 0.95) * (smoothstep(0.9973, 0.9984, dot(smooth_normal, normalize(lamp + surface.view_dir)))
+        * (1.0 - smoothstep(5.6, 6.1, r)) * falls * 3.2);
 }
 
 /// Specular occlusion from baked AO (Lagarde & de Rousiers).
@@ -1876,13 +2095,15 @@ fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) ->
     gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
 //!endif
     var bounce = traced.bounce;
+    var share = min(traced.sky, traced.contact);
     if GI_CONTACT_BOUNCE {
         bounce *= mix(1.0, traced.contact, 0.5);
+        share *= mix(traced.contact, 1.0, smoothstep(0.1, 0.3, traced.sky));
     }
 //!if GROUND_BLEND
-    var gathered = sky * mix(min(traced.sky, traced.contact), 1.0, ground_blend_open) + bounce;
+    var gathered = sky * mix(share, 1.0, ground_blend_open) + bounce;
 //!else
-    var gathered = sky * min(traced.sky, traced.contact) + bounce;
+    var gathered = sky * share + bounce;
 //!endif
     if traced.through > 0.0 {
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
@@ -1942,6 +2163,7 @@ fn clamp_specular_radiance(radiance: vec3<f32>, sky_mean: vec3<f32>, roughness: 
     }
     return radiance * (ceiling / max(lum, 1e-4));
 }
+
 
 fn evaluate_ibl_specular(surface: Surface) -> vec3<f32> {
     let n = surface.normal;
@@ -2605,6 +2827,59 @@ fn contact_shadow(
     return saturate(1.0 - occluded * 4.0);
 }
 
+/// `SOMNIUM_BODY_MARCH=1` (light_switches.rs; lane engine, 29 Dec 2026, after lane faces' page): on skin, hair and eyes
+/// near the eye a short march to the sun through the depth buffer. A body drawn by its bones is in no traced scene, and
+/// the nearest shadow map has 5 mm a texel and lets the first 5 cm go, so the sun shone through his head: no shadow of
+/// the nose, red blotches in the shade. Off, nothing changes.
+const BODY_MARCH: bool = false;
+const BODY_MARCH_STEPS: i32 = 16;
+/// Metres; past it the shadow map hears again.
+const BODY_MARCH_LENGTH: f32 = 0.08;
+/// Metres behind what the picture shows that still count as inside it: half a head, so that a ray through his own
+/// head is a hit and not a way out behind it.
+const BODY_MARCH_THICK: f32 = 0.12;
+
+/// 0 where his own head, hair or hand stands in the sun's way, 1 where nothing does or past four metres from the eye.
+/// All of it relative to the camera: fifteen kilometres out a world metre has steps of 1 mm.
+fn body_march(at: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f32>, view_depth: f32, pixel: vec2<f32>) -> f32 {
+    let gone = smoothstep(3.0, 4.0, view_depth);
+    if gone >= 1.0 || max(light.color.r, max(light.color.g, light.color.b)) <= 1.0e-6 {
+        return 1.0;
+    }
+    var frame = 0u;
+    //!if LOCAL_SHADOWS
+    frame = lamp_memory.frame;
+    //!endif
+    let jitter = interleaved_gradient_noise(pixel, frame);
+    let start = at - view.camera_pos + normal * 0.0012;
+    let dims = vec2<f32>(textureDimensions(scene_depth));
+    for (var i = 0; i < BODY_MARCH_STEPS; i = i + 1) {
+        // Dense at the skin, where a lid or a lip throws its shadow.
+        let t = BODY_MARCH_LENGTH * pow((f32(i) + jitter) / f32(BODY_MARCH_STEPS), 1.5) + 0.0015;
+        let ray = start + light_dir * t;
+        // The camera itself lies at (0, 0, near, 0) in clip space: x, y and w of a point relative to it need no translation.
+        let clip = view.view_proj * vec4<f32>(ray, 0.0);
+        if clip.w <= 0.0 {
+            break;
+        }
+        let ndc = clip.xy / clip.w;
+        if any(abs(ndc) >= vec2<f32>(1.0)) {
+            break;
+        }
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let z = textureLoad(scene_depth, vec2<i32>(uv * dims), 0);
+        if z <= 0.0 {
+            continue;
+        }
+        let seen = view.inv_view_proj_rel * vec4<f32>(ndc, z, 1.0);
+        let diff = (view.view * vec4<f32>(seen.xyz / seen.w - ray, 0.0)).z;
+        if diff > 0.0012 + 0.15 * t && diff < BODY_MARCH_THICK {
+            return gone;
+        }
+    }
+    return 1.0;
+}
+
 /// Shadow factor in [0,1]; 1.0 = fully lit.
 ///
 /// Blends across the cascade boundary rather than switching at it. An abrupt
@@ -2868,6 +3143,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var r1: vec3<f32>;
     var r2: vec3<f32>;
     var exact = false;
+    // An eye always takes its corners from the camera: its triangles are .6 mm wide, the world's grid out here .5 mm, and
+    // looked at closely the ball stood in steps, whose edges drew upright pale dashes across it (Caelan, 29 Dec 2026).
+    let from_eye = FROM_EYE || (LIVING_FACES && (material.flags & 8u) != 0u);
     // GPU grass (grass_pool.wgsl): the grass instance's triangle is a blade's, rebuilt as the grass draw built it,
     // in world space with its wind; its colour and root shade are the blade's own.
     let is_grass = grass_material(material);
@@ -2926,7 +3204,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             p0 += s0;
             p1 += s1;
             p2 += s2;
-            if FROM_EYE {
+            if from_eye {
                 let o = pivot - view.camera_pos;
                 r0 = (instance.model * vec4<f32>(m0, 0.0)).xyz + o + s0;
                 r1 = (instance.model * vec4<f32>(m1, 0.0)).xyz + o + s1;
@@ -2935,8 +3213,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     }
-    // The corners as everything below takes them: in world metres, or with FROM_EYE from the eye (`seen_from` = zero).
-    let seen_from = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
+    // The corners as everything below takes them: in world metres, or from the eye (`seen_from` = zero).
+    let seen_from = select(view.camera_pos, vec3<f32>(0.0), from_eye);
     if !exact {
         let o = view.camera_pos - seen_from;
         r0 = p0 - o;
@@ -2962,7 +3240,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // (`ray_barycentric`). Its neighbours below follow.
     let near_eye = min(c0.w, min(c1.w, c2.w)) < 1.0;
     if near_eye {
-        let rc = ray_barycentric(r0, r1, r2, target_ndc);
+        let rc = ray_barycentric(r0, r1, r2, seen_from, target_ndc);
         if rc.w > 0.0 {
             bary = rc.xyz;
         }
@@ -3010,8 +3288,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         var bary_x = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
         var bary_y = vis_barycentric(ndc0, ndc1, ndc2, c0.w, c1.w, c2.w, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
         if near_eye {
-            let rx = ray_barycentric(r0, r1, r2, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
-            let ry = ray_barycentric(r0, r1, r2, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
+            let rx = ray_barycentric(r0, r1, r2, seen_from, target_ndc + vec2<f32>(2.0 * pixel.x, 0.0));
+            let ry = ray_barycentric(r0, r1, r2, seen_from, target_ndc + vec2<f32>(0.0, -2.0 * pixel.y));
             if rx.w > 0.0 && ry.w > 0.0 {
                 bary_x = rx.xyz;
                 bary_y = ry.xyz;
@@ -3265,6 +3543,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         uv = parallax_uv(material.height_map, uv, view_dir_early, geo_normal, dpdu, dpdv,
             material.height_depth, uv_ddx, uv_ddy);
     }
+    // After the gradients: they stay those of the unshifted place, right to a factor of two.
+    var eye_place = vec2<f32>(99.0);
+    if LIVING_FACES && (material.flags & 8u) != 0u && abs(tbn_det) > 1.0e-12 {
+        eye_place = (uv - vec2<f32>(0.5)) * vec2<f32>(34.0, -34.0);
+        uv = cornea_uv(uv, view_dir_early * tbn);
+    }
 
     // PBR surface setup
     var surface: Surface;
@@ -3409,6 +3693,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let source_normal = nm_sample * 2.0 - vec3<f32>(1.0);
         var tangent_n = source_normal;
         tangent_n = vec3<f32>(tangent_n.xy * material.normal_scale, tangent_n.z);
+        // Fine detail too small for the material's own maps (`pool.rs` `detail_flags`): the metal's or the other kind's
+        // sheet, laid on the map's normal. It fades with distance by itself: its mips average to a flat normal.
+        if (material.flags >> 10u) != 0u && material.height_map >= 0 && analytic_grad {
+            let steel = surface.metallic > 0.5;
+            let tiles = f32(select(material.flags >> 21u, (material.flags >> 10u) & 2047u, steel));
+            if tiles > 0.0 {
+                let sheet = textureSampleGrad(textures[material.height_map], default_sampler, uv * tiles,
+                    uv_ddx * tiles, uv_ddy * tiles) * 2.0 - 1.0;
+                let slope = select(sheet.ba, sheet.rg, steel);
+                tangent_n = vec3<f32>(tangent_n.xy + slope, tangent_n.z);
+                // A scratch's or a pore's walls are rougher than what lies between them.
+                surface.roughness = min(surface.roughness + 0.3 * dot(slope, slope), 1.0);
+            }
+        }
         surface.normal = normalize(tbn * tangent_n);
 
         // Phase 24F: specular anti-aliasing. A normal-map texel that averages
@@ -3526,6 +3824,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // plain Fresnel on it, to compare in one exe.
     brdf_leaf_card = ((material.flags & 1u) != 0u || (IMPOSTOR_LEAF_FRESNEL && material.wind_bend > 0.0))
         && material.alpha_cutoff > 0.0 && dbg != 48.0;
+    // Far off one leaf's normal stands for many leaves at every angle, and together they are rough (DRY_GROUND, brdf.wgsl):
+    // grass 25 m away, tilted up and as glossy as a near blade, flashed white against the sun (gl2, 29 Dec 2026).
+    if DRY_GROUND && surface.metallic < 0.5 && (is_grass || (material.flags & 3u) != 0u || material.wind_bend > 0.0) {
+        surface.roughness = max(surface.roughness, 0.92 * smoothstep(8.0, 25.0, distance(hit_point, view.camera_pos)));
+    }
 
     // ── Terrain (Phase 25A-2) ────────────────────────────────────────────────
     //
@@ -3572,6 +3875,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 terrain_face = vec4<f32>(normalize(face_cross) * select(-1.0, 1.0, face_cross.y >= 0.0), 1.0);
                 terrain_face_dy = vec2<f32>(face_ddx_y, face_ddy_y);
             }
+            // Under a melting snow the ground's smoothed relief rounds the snow's edge (snow_deep.wgsl).
+            terrain_soft_wanted = snow_params.p0.x > 0.5 && snow_params.p6.w > 0.0 && snow_params.p7.z > 0.0
+                && snow_params.p7.w < 0.3 && distance(hit_point, view.camera_pos) < 60.0;
             terrain = evaluate_terrain_material(
                 tm_idx, hit_point, terrain_xz, geo_normal, uv, world_ddx, world_ddy);
         }
@@ -3830,6 +4136,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 //!endif
     surface.f0       = mix(vec3<f32>(0.04), surface.albedo, surface.metallic);
+    // Under the wet coat no air touches the iris: it has no mirror of its own (two made every pupil grey under a pale sky).
+    if LIVING_FACES && (material.flags & 8u) != 0u { surface.f0 = vec3<f32>(0.0); }
     if material.terrain_index >= 0 {
         surface.f0 = surface.f0 + vec3<f32>(terrain_wet_f0);
     } else {
@@ -3972,11 +4280,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var traced = textureLoad(restir_vis, pixel_coords, 0);
     // A far tree's impostor, by the same marks as `brdf_leaf_card`: a one-sided cut-out the wind bends.
     var crown_light = 1.0;
+    var crown_sky = 1.0;
+    var crown_through = 0.0;
     if IMPOSTOR_CROWN_SHADE > 0.0 && (material.flags & 1u) == 0u && material.alpha_cutoff > 0.0 && material.wind_bend > 0.0 {
         let to_sun = normalize(light.direction);
         let crown = impostor_crown(hit_point, p0, p1, p2, to_sun);
         sun_at += to_sun * crown.x;
         crown_light = exp(-IMPOSTOR_CROWN_SHADE * crown.y);
+        if IMPOSTOR_CROWN_SKY {
+            crown_sky = 1.25 * exp(-0.45 * impostor_crown(hit_point, p0, p1, p2, vec3<f32>(0.0, 1.0, 0.0)).y);
+            crown_through = 0.3;
+        }
     }
 //!if GROUND_BLEND
     if ground_blend_seen > 0.0 && ground_blend_w > 0.5 {
@@ -4003,6 +4317,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             * terrain_parallax_shadow_factor;
     }
     shadow_factor *= crown_light;
+    var body_lit = 1.0;
+    if BODY_MARCH && (material.subsurface > 0.0 || (material.flags & 24u) != 0u) {
+        body_lit = body_march(hit_point, geo_normal, normalize(light.direction), view_depth, in.clip_pos.xy);
+        shadow_factor = min(shadow_factor, body_lit);
+    }
     // Phase TSUSHIMA-F1: micro-shadowing. Folded in here for the same reason
     // the relief self-shadow is — one definition of how much direct light
     // reaches this point, which every direct term below then reads without
@@ -4348,6 +4667,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // The first form is every other surface's, word for word (shaders_validate reads it for the shadow factor).
             transmitted = transmitted_light(
                 surface, light_dir, light_color, material.transmission) * shadow_factor;
+            if crown_through > 0.0 { transmitted += transmitted_light(surface, light_dir, light_color, crown_through) * shadow_factor; }
             if grass_real {
                 var blade_surface = surface;
                 blade_surface.normal = geo_normal;
@@ -4364,6 +4684,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     // A body drawn by its bones is in no traced scene, and there every shadow on its own face glowed: the
                     // shadow maps hold it, asked from as far along the light as the scatter reaches.
                     through = min(through, sample_shadow(hit_point + light_dir * (0.02 * skin), sun_normal, sun_depth, sun_pixel) * crown_light);
+                    through = min(through, body_lit);
+                    // The ray and the maps know no clouds: under a deck his jaw, lips and nose glowed in the whole sun.
+                    through *= cloud_shadow_at(hit_point);
                 }
                 transmitted += skin_scatter(surface, light_dir, skin) * light_color * through;
                 // Skin shines twice: the broad sheen the map's roughness gives, and a thin film of oil over it, sharper and
@@ -4399,10 +4722,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 gi_texel.through);
         }
 //!endif
-        var ambient = evaluate_ibl(surface, gi_texel);
+        var ambient = evaluate_ibl(surface, gi_texel) * crown_sky;
         if (material.flags & 8u) != 0u {
-            ambient += eye_glint(surface, ambient);
-            if LIVING_FACES { ambient += evaluate_ibl_specular(eye_coat(surface, geo_normal)) * light.ibl_intensity; }
+            ambient += eye_mirror(surface, geo_normal, tbn, eye_place, ambient);
         }
         if LIVING_FACES && (material.flags & 16u) != 0u { ambient += hair_sky(surface, bitangent); }
         let extra_flags = bitcast<u32>(lighting_extra.x);
@@ -4466,7 +4788,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if path_traced {
             ambient = evaluate_ibl(surface, untraced_light());
             if (material.flags & 8u) != 0u {
-                ambient += eye_glint(surface, ambient);
+                ambient += eye_mirror(surface, geo_normal, tbn, eye_place, ambient);
             }
         }
 
@@ -4482,6 +4804,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
             let cluster_data = cluster_offsets[froxel_idx];
             let hair = (material.flags & 16u) != 0u;
+            var lamps_kept = 0u;
+            var lamps_known = 0u;
+            // Reading and writing it cost 1.5 ms of a frame: under three lamps a ray each is cheaper.
+            let remember = LAMP_MEMORY > 0u && cluster_data.count > 2u;
+            if remember {
+                lamps_known = lamps_before(hit_point);
+            }
             for (var i = 0u; i < cluster_data.count; i++) {
                 let light_idx = light_index_list[cluster_data.offset + i];
                 let ll = local_lights[light_idx];
@@ -4521,8 +4850,44 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
 
                 let lamp = lamp_light(ll, surface, hit_point, bitangent, hair);
-                local_light_contrib += shadowed_lamp(lamp.lit, hit_point, shadow_normal, lamp.at);
+                var turn = LampTurn(0u, true);
+                if remember { turn = lamp_turn(light_idx, frag_coord, lamps_known); }
+                // One ray in the text for both ways: with three the pass took 2 ms more wherever a lamp shone.
+                var reaches = select(0.0, 1.0, (lamps_known & turn.bit) != 0u);
+                let seen = lamp_seen(lamp.lit);
+                if seen && turn.ask {
+                    var at = lamp.at;
+                    if LAMP_SOFT > 0.0 && ll.light_type != 4u {
+                        at = lamp_aim(hit_point, at, max(ll.radius, LAMP_SOFT), in.clip_pos.xy, light_idx);
+                    }
+                    reaches = practical_visibility(hit_point, shadow_normal, at);
+                }
+                if seen { local_light_contrib += lamp.lit * reaches; }
+                if reaches > 0.5 { lamps_kept |= turn.bit; }
             }
+            //!if LOCAL_SHADOWS
+            if remember && all(frag_coord < lamp_memory.size) {
+                // Skin's lamps go their own way above and keep nothing.
+                lamp_memory.words[lamp_word(frag_coord, false)] =
+                    select(lamps_kept | (lamp_depth_code(view_depth) << 16u), 0u, skin > 0.0);
+            }
+            //!endif
+        }
+
+        if ROOM_MIRROR && surface.roughness < 0.3 && gi_sky_seen < 0.5 && skin <= 0.0
+            && (cluster_params.shading_mode & 16u) != 0u && (material.flags & 24u) == 0u {
+            var first = 0u;
+            var count = 0u;
+            if cluster_params.num_local_lights > 0u {
+                let tile = vec2<u32>(in.clip_pos.xy) / vec2(cluster_params.tile_size);
+                let cell = cluster_offsets[tile.x + tile.y * cluster_params.grid_width
+                    + compute_depth_slice(view_depth) * cluster_params.grid_width * cluster_params.grid_height];
+                first = cell.offset;
+                count = cell.count;
+            }
+            let much = (1.0 - gi_sky_seen * 2.0) * (1.0 - smoothstep(0.15, 0.3, surface.roughness));
+            ambient += room_mirror(surface, hit_point, shadow_normal, gi_texel.bounce, first, count) * much
+                * env_brdf_approx(surface.f0, surface.roughness, max(dot(surface.normal, surface.view_dir), 1e-4));
         }
 
         // Phase 24T: self-emitted light. Independent of every light in the

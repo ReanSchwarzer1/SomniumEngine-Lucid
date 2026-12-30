@@ -374,6 +374,8 @@ pub struct CloudPass {
     env_view: wgpu::TextureView,
     env_generation: u64,
     env_at: f32,
+    /// The sun's light the capture was marched under.
+    env_sun: glam::Vec3,
     env_key: Option<(CloudSettings, [f32; 3])>,
     shadow_pipeline: wgpu::ComputePipeline,
 
@@ -918,6 +920,7 @@ impl CloudPass {
             env_view,
             env_generation: 0,
             env_at: 0.0,
+            env_sun: glam::Vec3::ZERO,
             env_key: None,
             sun_moving: false,
             above_air: false,
@@ -1555,13 +1558,14 @@ impl CloudPass {
         };
         let env_key = Some((self.settings, sun_key));
         if let Some(env) = self.env_bind_group.as_ref()
-            && (self.env_key != env_key || self.env_generation == 0 || !(0.0..ENV_REFRESH_SECONDS).contains(&(self.time - self.env_at)))
+            && (self.env_key != env_key || self.env_generation == 0 || super::ibl::light_cut(self.env_sun, sun_illuminance) || !(0.0..ENV_REFRESH_SECONDS).contains(&(self.time - self.env_at)))
         {
             pass.set_bind_group(0, env, &[]);
             pass.set_pipeline(&self.env_pipeline);
             pass.dispatch_workgroups(ENV_SIZE.div_ceil(8), ENV_SIZE.div_ceil(8), 6);
             self.env_key = env_key;
             self.env_at = self.time;
+            self.env_sun = sun_illuminance;
             self.env_generation += 1;
         }
         pass.set_bind_group(0, bind_group, &[]);

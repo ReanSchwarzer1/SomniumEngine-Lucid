@@ -501,6 +501,8 @@ pub struct SomniumRenderer {
     /// (all zero is none), and its project path as last asked for.
     pub snow_map_params: [f32; 8],
     pub snow_map_source: String,
+    /// A boot has left a print since the snowline map was set (`leave_snow_print`): until then no pixel looks for one.
+    snow_printed: bool,
     /// The scene's height, in metres, within which meshes blend into the ground where their material says nothing
     /// (`ground_blend.wgsl`, PostProcess `ground_blend_m`); 0 is off.
     pub ground_blend_default: f32,
@@ -1172,6 +1174,7 @@ impl SomniumRenderer {
     pub fn set_snow_map(&mut self, ctx: &RenderContext, map: Option<&crate::snow_map::SnowMap>) {
         // The blades stand in deep winter's snow (SOMNIUM_DEEP_SNOW).
         self.deep_snow = map.filter(|_| crate::snow_map::deep_on()).cloned();
+        self.snow_printed = false;
         match map {
             Some(m) => {
                 self.shading_pass.set_snow_map(&ctx.device, &ctx.queue, m.width, m.height, &m.metres);
@@ -1190,6 +1193,15 @@ impl SomniumRenderer {
         if let Some(map) = &mut self.deep_snow {
             map.fallen = fallen;
         }
+    }
+
+    /// A boot print in what lies at `(x, z)`: `heading` in radians from +X toward +Z, `strength` 0..1, minus for a left
+    /// boot. It shows only where snow (or soot) lies. Nothing without a snowline map.
+    pub fn leave_snow_print(&mut self, ctx: &RenderContext, x: f32, z: f32, heading: f32, strength: f32) {
+        let Some(map) = &self.deep_snow else { return };
+        let at = map.metres.len() + crate::snow_map::print_slot(x, z);
+        self.shading_pass.write_snow_print(&ctx.queue, at, &[x, z, heading, strength]);
+        self.snow_printed = true;
     }
 
     pub fn warm_pipelines(&mut self, ctx: &RenderContext) {
@@ -1900,6 +1912,7 @@ impl SomniumRenderer {
             aerosol_asked: 1.0,
             snow_map_params: [0.0; 8],
             snow_map_source: String::new(),
+            snow_printed: false,
             ground_blend_default: 0.0,
             surfaces_ab_was_off: false,
             vignette_strength: 0.0,
@@ -2585,7 +2598,8 @@ impl SomniumRenderer {
                         } else {
                             0
                         } | crate::material::pool::water_flag(&mat.name)
-                            | crate::material::pool::worn_flag(&mat.name),
+                            | crate::material::pool::worn_flag(&mat.name)
+                            | crate::material::pool::detail_flags(mat.detail),
                         // Linear, not colour: listed with the data maps above.
                         height_map: resolve_tex(mat.height_map),
                         height_depth: mat.height_depth,
@@ -3125,6 +3139,7 @@ impl SomniumRenderer {
         snow[16..24].copy_from_slice(&self.snow_map_params);
         snow[24..].copy_from_slice(&self.deep_snow.as_ref().map_or([0.0; 8], |m| m.fallen.words()));
         snow[8..11].copy_from_slice(&self.snow_sun.unwrap_or(self.light_direction).normalize_or_zero().to_array());
+        snow[15] = f32::from(u8::from(self.snow_printed));
         // Metres per pixel per metre of distance: the snow's finer patterns fade where a pixel cannot hold them.
         snow[11] = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1e-6) * self.render_height.max(1) as f32);
         // Crystals in the air round the sun (sky_sun.wgsl).
@@ -3290,6 +3305,12 @@ impl SomniumRenderer {
     /// Transform/index/range changes are detected automatically each frame.
     pub fn invalidate_shadow_casters(&mut self) {
         self.shadow_caster_content_revision = self.shadow_caster_content_revision.wrapping_add(1);
+    }
+
+    /// The EV100 the eye had adapted to a few frames ago (`auto_exposure`); nothing until one is read.
+    #[must_use]
+    pub fn metered_ev(&self) -> Option<f32> {
+        self.auto_exposure_pass.metered_ev().filter(|_| self.auto_exposure)
     }
 
     /// Add a local light (Point or Spot) for this frame (Phase 13C). Past the cap the frame keeps the ones that
@@ -5790,6 +5811,8 @@ impl SomniumRenderer {
             shading_mode,
         );
         self.restir_gi_pass.update_local_lights(&self.local_lights);
+        self.shading_pass.remember_lamps(&ctx.device, &ctx.queue, &self.local_lights, self.view_proj_unjittered_rel,
+            self.camera_pos, self.render_width, self.render_height);
         self.local_lights.clear();
 
         // Phase CONTROL-O: the same grid geometry, the same matrices, the same
@@ -8599,7 +8622,13 @@ impl SomniumRenderer {
                 scene_present
             };
             // What is kept out of the retro picture is found from the visibility buffer and the paint words.
-            self.postprocess_pass.bind_mask(&ctx.device, &self.vis_pass.view, self.shading_pass.paint_buffer(), &self.vis_pass.depth_view);
+            self.postprocess_pass.bind_mask(
+                &ctx.device,
+                &self.vis_pass.view,
+                self.shading_pass.paint_buffer(),
+                &self.vis_pass.depth_view,
+                self.restir_gi_pass.radiance_view().expect("ReSTIR GI always allocates its radiance target"),
+            );
             if smaa_active {
                 self.profiler.begin(&mut encoder, "SMAA");
                 self.smaa_pass

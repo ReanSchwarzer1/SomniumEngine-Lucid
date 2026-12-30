@@ -135,7 +135,10 @@ fn plume_body(t: f32, s: f32, old: f32, turn: f32, clock: f32, seed: f32, fine: 
 fn plume_depth(p: Plume, here: PlumePoint, a: f32, strength: f32) -> f32 {
     let puff = mix(.45 + 1.1 * plume_noise(vec2((p.clock - a) * 1.1, p.seed * 37.)), 1., smoothstep(0., .6, a / p.life));
     let left = clamp(1. - a / p.life, 0., 1.);
-    return strength * puff * (p.born * p.rise) / max(here.wide * here.speed, 1.0e-4) * left * sqrt(left) * smoothstep(0., .8, a);
+    // Under a roof it is gone into the room's air before it is all width and no way: there the ribbon's lengths lie on one
+    // another, and it broke into a fan of straight streaks.
+    let free = p.rise * 2.5 * log(1. + a / 2.5) / max(p.ceiling - .1, .05);
+    return (1. - smoothstep(.5, 1.6, free)) * strength * puff * (p.born * p.rise) / max(here.wide * here.speed, 1.0e-4) * left * sqrt(left) * smoothstep(0., .8, a);
 }
 
 // What the eye meets there: (coverage, the sun scattered to it a lux, the share of the sky's light it shows).

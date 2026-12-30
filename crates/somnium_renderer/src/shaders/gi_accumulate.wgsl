@@ -65,6 +65,19 @@ const SPECK_STEP: i32 = 1;
 /// start smooth, few enough that its own rays outweigh the loan within a quarter of a second.
 const BORROWED_FRAMES: f32 = 4.0;
 
+/// The switch of restir_gi.wgsl, the same words: under a roof the light comes through a window few rays find, and 64 frames
+/// of nine rays still stood as blotches on every wall. There the kept light is read a little blurred, every frame again,
+/// from four places round it on the same surface: over its memory that is a wide soft filter for the price of eight reads.
+/// Shadows by the furniture soften by some twelve pixels at most. Off, or out of doors, nothing changes.
+const GI_SKY_TRACED: bool = false;
+const ROOM_BLUR: f32 = 0.16;
+const ROOM_BLUR_TEXELS: f32 = 3.5;
+const ROOM_BLUR_SKY: f32 = 0.06;
+
+fn sky_seen(sums: vec4<f32>) -> f32 {
+    return saturate(sums.x / max(sums.y, 1.0e-6));
+}
+
 fn accumulate_luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -79,6 +92,13 @@ fn same_surface(dist: f32, other: f32) -> bool {
 /// at slightly different depths: held to one surface they would never gather anything.
 fn same_region(dist: f32, other: f32) -> bool {
     return other > 0.0 && abs(other - dist) < 0.08 * min(dist, other) + 0.3;
+}
+
+/// Two places at equal steps either side of one lie on its plane: over a flat face the reciprocal of the distance runs
+/// even across the picture, over a fold it does not. A window's reveal is as far away as the wall beside it and full of
+/// sky; without this its light spread on the wall as a white rim (rm2, 29 Dec 2026).
+fn one_plane(dist: f32, a: f32, b: f32) -> bool {
+    return a > 0.0 && b > 0.0 && abs(dist / a + dist / b - 2.0) < 0.004;
 }
 
 /// Where a GI texel sits on the full-resolution picture: the middle of its block, not the pixel it traced this frame
@@ -110,6 +130,9 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     var count = 1;
     var sky = textureLoad(sky_in, g, 0);
     var sky_n = 1.0;
+    // Under a roof the nine keep to one plane; out of doors a crown's texels are at every depth and must gather.
+    let before_sky = textureLoad(history, g, 1, 0);
+    let indoors = GI_SKY_TRACED && acc.history_valid > 0.5 && before_sky.x < 0.35 * before_sky.y;
     for (var k = 0; k < 9; k = k + 1) {
         if k == 4 {
             continue;
@@ -119,6 +142,12 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let t = textureLoad(gi_in, at, 0);
+        if indoors {
+            let over = clamp(2 * g - at, vec2<i32>(0), dims - 1);
+            if !one_plane(c.a, t.a, textureLoad(gi_in, over, 0).a) {
+                continue;
+            }
+        }
         if same_surface(c.a, t.a) {
             near[count] = vec4<f32>(t.rgb, accumulate_luma(t.rgb));
             count = count + 1;
@@ -229,6 +258,40 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
                 frames = old_frames / weight;
                 if borrowed {
                     frames = min(frames, BORROWED_FRAMES);
+                }
+                old_bounce = old_bounce / weight;
+                old_sky = old_sky / weight;
+                weight = 1.0;
+                let roof = 1.0 - smoothstep(0.1, 0.35, old_sky.x / max(old_sky.y, 1.0e-6));
+                if GI_SKY_TRACED && roof > 0.0 && !borrowed {
+                    // Another turn each frame and each texel, so no star of four points shows.
+                    let turn = 6.2831853 * fract(52.9829189 * fract(dot(vec2<f32>(g) + 5.588238 * f32(acc.frame % 64u), vec2<f32>(0.06711056, 0.00583715))));
+                    let arm = ROOM_BLUR_TEXELS * vec2<f32>(cos(turn), sin(turn));
+                    var soft_bounce = old_bounce;
+                    var soft_sky = old_sky;
+                    var soft = 1.0;
+                    for (var k = 0; k < 2; k = k + 1) {
+                        let to = vec2<i32>(round(select(arm, vec2<f32>(-arm.y, arm.x), k == 1)));
+                        let there = nearest + to;
+                        let over = nearest - to;
+                        if any(min(there, over) < vec2<i32>(0)) || any(max(there, over) >= dims) {
+                            continue;
+                        }
+                        let a = textureLoad(history, there, 0, 0);
+                        let b = textureLoad(history, over, 0, 0);
+                        let a_sky = textureLoad(history, there, 1, 0);
+                        let b_sky = textureLoad(history, over, 1, 0);
+                        // A post two centimetres proud of the wall passes for its plane, but it sees the sky: what sees
+                        // far more or less of it than this place does is another face, and its light stays there (g22a).
+                        let step = max(abs(sky_seen(a_sky) - sky_seen(old_sky)), abs(sky_seen(b_sky) - sky_seen(old_sky)));
+                        if one_plane(expected, a.a, b.a) && same_surface(expected, a.a) && step < ROOM_BLUR_SKY {
+                            soft_bounce += a.rgb + b.rgb;
+                            soft_sky += a_sky + b_sky;
+                            soft += 2.0;
+                        }
+                    }
+                    old_bounce = mix(old_bounce, soft_bounce / soft, ROOM_BLUR * roof);
+                    old_sky = mix(old_sky, soft_sky / soft, ROOM_BLUR * roof);
                 }
                 let keep_sky = 1.0 - 1.0 / min(frames + 1.0, max(acc.sky_frames, 1.0));
                 let keep_bounce = 1.0 - 1.0 / min(frames + 1.0, max(acc.bounce_frames, 1.0));

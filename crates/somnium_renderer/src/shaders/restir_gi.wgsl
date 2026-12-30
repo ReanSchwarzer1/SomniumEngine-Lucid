@@ -157,18 +157,28 @@ const GI_ENV_ROUGHEST: f32 = 5.0;
 /// and the cube's own ground term stands for the rest); read the accumulated ratio at the hit when it is on screen
 /// if bounced sky light ever proves wrong.
 const GI_HIT_SKY: f32 = 0.75;
-/// `SOMNIUM_GI_SKY_TRACED=1` (light_switches.rs, 4 Dec 2026): a mesh hit's share of the sky is one cosine ray's
-/// answer (`gi_sky_open`) times GI_HIT_SKY, not GI_HIT_SKY alone, so a closed hall's walls stop glowing with a sky
-/// they cannot see. Off, nothing below changes.
+/// `SOMNIUM_GI_SKY_TRACED=1` (light_switches.rs): a mesh hit sees the sky by the share the accumulated light measured
+/// there (`gi_place_at`), not by GI_HIT_SKY alone, so a closed hall's walls stop glowing with a sky they cannot see.
+/// From GI_ROOM_TO up the hit counts as out of doors and nothing changes. Until 29 Dec 2026 one random ray from the hit
+/// answered: in a room one in thirty finds a window, and the day's rooms were dark and full of bright specks.
+/// Off, nothing below changes.
 const GI_SKY_TRACED: bool = false;
 /// `SOMNIUM_GI_GROUND_ROOF=1` (lane engine, 26 Dec 2026, found by places-deep): a mesh hit with the terrain over it
 /// sees no sky (`gi_under_ground`). Given GI_HIT_SKY there, a cellar 20 m down glowed with noon. Off, nothing changes.
 const GI_GROUND_ROOF: bool = false;
-/// How far that ray looks; past it the sky counts as open (a far hill shades no wall's sky that this term can show).
-const GI_SKY_RAY: f32 = 300.0;
-/// The most one escaped ray may count for against the sky's mean (`SOMNIUM_GI_SKY_CAP`): lower, fewer bright grains
-/// where few rays escape, and a little of the sky toward the sun lost.
-const GI_SKY_WEIGHT_CAP: f32 = 4.0;
+const GI_ROOM_FROM: f32 = 0.1;
+const GI_ROOM_TO: f32 = 0.35;
+/// The least share of the sky a hit in a room sends on: the light of the many further bounces, which no ray here follows.
+/// Without it a hall lit through slits alone had black walls, and what little light came was all blotches.
+const GI_ROOM_FILL: f32 = 0.35;
+/// `SOMNIUM_GI_SECOND_BOUNCE=<0..1>` (light_switches.rs; lane engine, 29 Dec 2026): the share of the light gathered last
+/// frame at the hit's place that the hit sends on as well, in a room (`GI_ROOM_TO`). One bounce alone leaves a room whose
+/// walls no longer glow with a sky they cannot see too dark. 0, nothing changes.
+const GI_SECOND_BOUNCE: f32 = 0.0;
+/// Last frame's result (`gi_accumulate.wgsl`, layer 0: the bounce, and the camera distance it was traced at, 0: none).
+@group(1) @binding(15) var gi_before: texture_2d_array<f32>;
+/// What was gathered at the place this texel's ray starts from: the bounce, and in alpha the share of the sky.
+var<private> gi_own_place: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);
 
 /// The sun's share through the cloud deck at a world point (shading.wgsl `cloud_shadow_at`, the same field and rule).
 fn gi_cloud_sun_at(p: vec3<f32>) -> f32 {
@@ -414,10 +424,16 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
     // surface that faces the ground (an arch's underside, the lower leaves of a crown) had none at all. The cube's
     // roughest mip about the hit's normal is the sky's irradiance over pi; the hit sees its share of it.
     var seen = GI_HIT_SKY;
+    var gathered = vec3<f32>(0.0);
     if terrain_index >= 0 {
         seen = gi_terrain_sky(u32(terrain_index), p);
-    } else if GI_SKY_TRACED {
-        seen = GI_HIT_SKY * gi_sky_open(p, n, seed);
+    } else if GI_SKY_TRACED || GI_SECOND_BOUNCE > 0.0 {
+        let place = gi_place_at(p);
+        let open = smoothstep(GI_ROOM_FROM, GI_ROOM_TO, place.a);
+        if GI_SKY_TRACED {
+            seen = GI_HIT_SKY * mix(max(place.a, GI_ROOM_FILL), 1.0, open);
+        }
+        gathered = place.rgb * (GI_SECOND_BOUNCE * (1.0 - open));
     }
     if GI_GROUND_ROOF && terrain_index < 0 && gi_under_ground(p) {
         seen = 0.0;
@@ -437,7 +453,8 @@ fn gi_direct_at(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, terrain_index: i3
     // `light.color` is already premultiplied by intensity (see
     // `DirectionalLight` in the pool) — the sort of detail that silently costs
     // a factor of 100 000 if assumed rather than checked.
-    return direct_albedo * ((1.0 / 3.14159265) * irradiance + sky);
+    // The gathered light is held under the sum's own blow-up: a white wall sends on eight tenths at most.
+    return direct_albedo * ((1.0 / 3.14159265) * irradiance + sky) + min(direct_albedo, vec3<f32>(0.8)) * gathered;
 }
 
 /// Whether the terrain lies more than a metre over `p`: one ray straight up at the terrain's meshes alone (mask 0x8,
@@ -450,19 +467,46 @@ fn gi_under_ground(p: vec3<f32>) -> bool {
     return rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE;
 }
 
-/// How much of the sky a mesh hit sees, from one cosine ray about its normal (`GI_SKY_TRACED`): 0 where the ray is
-/// blocked, else the sky's radiance along it against the sky's mean about `n`. The roughest mip is that mean (the
-/// irradiance over pi), so over many rays this is the open share, 1 under an open sky; and a ray out of a bright
-/// window counts for more than one out under a dark eave. Capped at 4 so the sun's own texels in the cube make no
-/// specks that gi_accumulate's despeckle would then pull the whole neighbourhood down for.
-fn gi_sky_open(p: vec3<f32>, n: vec3<f32>, seed: ptr<function, u32>) -> f32 {
-    let d = gi_sample_cosine(n, vec2<f32>(gi_rand(seed), gi_rand(seed)));
-    if !gi_visible(p + n * 0.02, p + d * GI_SKY_RAY, 0.02) {
-        return 0.0;
+/// The light gathered at one texel last frame: the bounce, and in alpha the share of the sky. Without a history the
+/// share is 1: the hit is lit as out of doors until there is one.
+fn gi_place(g: vec2<i32>) -> vec4<f32> {
+    let bounce = textureLoad(gi_before, g, 0, 0);
+    let sums = textureLoad(gi_before, g, 1, 0);
+    if bounce.a <= 0.0 || sums.y <= 1.0e-6 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let along = gi_luma(textureSampleLevel(gi_env, gi_env_sampler, d, GI_ENV_ROUGHEST - 2.0).rgb);
-    let mean = gi_luma(textureSampleLevel(gi_env, gi_env_sampler, n, GI_ENV_ROUGHEST).rgb);
-    return min(along / max(mean, 1.0e-6), GI_SKY_WEIGHT_CAP);
+    return vec4<f32>(bounce.rgb, saturate(sums.x / sums.y));
+}
+
+/// The same at a world point: where the picture shows that point, what was gathered there; out of the picture or
+/// behind something, what was gathered where the ray came from, which is right in one room and rough between two.
+/// ponytail: this frame's camera into last frame's texels; the distance test turns a wrong one down.
+fn gi_place_at(p: vec3<f32>) -> vec4<f32> {
+    let d = p - gi.camera_pos;
+    // The picture's plane, camera-relative: a + x b + y c. `d` = k (a + x b + y c), solved by triple products.
+    let mid = gi.inv_view_proj * vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    let right = gi.inv_view_proj * vec4<f32>(1.0, 0.0, 1.0, 1.0);
+    let up = gi.inv_view_proj * vec4<f32>(0.0, 1.0, 1.0, 1.0);
+    let a = normalize(mid.xyz / mid.w);
+    let near = length(mid.xyz / mid.w);
+    let b = right.xyz / right.w / near - a;
+    let c = up.xyz / up.w / near - a;
+    let det = dot(a, cross(b, c));
+    let k = dot(d, cross(b, c)) / det;
+    if k <= 0.0 {
+        return gi_own_place;
+    }
+    let ndc = vec2<f32>(dot(d, cross(c, a)), dot(d, cross(a, b))) / (det * k);
+    if any(abs(ndc) >= vec2<f32>(1.0)) {
+        return gi_own_place;
+    }
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let g = vec2<i32>(uv / (gi.inv_resolution * max(gi.scale, 1.0)));
+    let far = length(d);
+    if abs(textureLoad(gi_before, g, 0, 0).a - far) > 0.04 * far + 0.05 {
+        return gi_own_place;
+    }
+    return gi_place(g);
 }
 
 /// Luminance, the target function ReSTIR resamples against.
@@ -773,6 +817,9 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         // No candidate this frame: the far side's ray counted the sky and nothing else, and the reservoir, which
         // holds the near side's bounce, goes on from its history as it stands.
     } else if hit.hit && all(hit.emissive <= vec3<f32>(0.0)) {
+        if GI_SKY_TRACED || GI_SECOND_BOUNCE > 0.0 {
+            gi_own_place = gi_place(vec2<i32>(gid.xy));
+        }
         let radiance = gi_direct_at(hit.pos, hit.normal, hit.albedo, hit.terrain_index, hit.transmission, &seed);
         let p_hat = gi_luma(radiance);
         if p_hat > 0.0 {

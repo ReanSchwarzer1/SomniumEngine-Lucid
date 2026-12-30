@@ -4,9 +4,10 @@
 //! scene lit in physical units stays readable as the light changes — walking
 //! from noon into a cave, or watching the sun set, without touching a slider.
 //!
-//! The result lives in a GPU buffer the post-process pass reads directly. It is
-//! deliberately never read back to the CPU: a readback would cost a stall or a
-//! frame of latency, and nothing on the CPU needs the number.
+//! The result lives in a GPU buffer the post-process pass reads directly. A copy
+//! of it reaches the CPU a few frames late and never waited for
+//! ([`AutoExposurePass::metered_ev`]): a game's own lamps may ask how bright the eye
+//! finds the place. The picture itself never uses that copy.
 
 use wgpu::util::DeviceExt;
 
@@ -84,6 +85,11 @@ pub struct AutoExposurePass {
     /// `[0]` = linear exposure multiplier, `[1]` = adapted EV100.
     exposure: wgpu::Buffer,
     params: wgpu::Buffer,
+    /// The result's copy for the CPU; 0 idle, 1 copied this frame, 2 mapping, 3 ready to read.
+    copy: wgpu::Buffer,
+    copy_state: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// The last EV100 read, its bits; [`f32::NAN`]'s before the first.
+    seen: std::sync::atomic::AtomicU32,
 }
 
 impl AutoExposurePass {
@@ -162,7 +168,7 @@ impl AutoExposurePass {
         let exposure = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("AutoExposure result"),
             contents: bytemuck::cast_slice(&[1.0f32 / (1.2 * 32768.0), -1000.0f32]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         });
 
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -180,6 +186,46 @@ impl AutoExposurePass {
             histogram,
             exposure,
             params,
+            copy: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("AutoExposure copy"),
+                size: 8,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            copy_state: std::sync::Arc::default(),
+            seen: std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()),
+        }
+    }
+
+    /// The EV100 the eye had adapted to a few frames ago; nothing before the first is read.
+    #[must_use]
+    pub fn metered_ev(&self) -> Option<f32> {
+        // The seed below any real value is no reading.
+        Some(f32::from_bits(self.seen.load(std::sync::atomic::Ordering::Relaxed))).filter(|ev| *ev > -100.0)
+    }
+
+    /// Takes in the copy an earlier frame made, without ever waiting for it.
+    fn read_copy(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.copy_state.load(Relaxed) {
+            1 => {
+                let state = std::sync::Arc::clone(&self.copy_state);
+                state.store(2, Relaxed);
+                self.copy
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |res| state.store(if res.is_ok() { 3 } else { 0 }, Relaxed));
+            }
+            3 => {
+                {
+                    let view = self.copy.slice(..).get_mapped_range().expect("read once its map callback fired");
+                    if let Some(Ok(ev)) = view.get(4..8).map(<[u8; 4]>::try_from) {
+                        self.seen.store(u32::from_le_bytes(ev), Relaxed);
+                    }
+                }
+                self.copy.unmap();
+                self.copy_state.store(0, Relaxed);
+            }
+            _ => {}
         }
     }
 
@@ -233,6 +279,7 @@ impl AutoExposurePass {
         let Some(bind_group) = self.bind_group.as_ref() else {
             return;
         };
+        self.read_copy();
 
         queue.write_buffer(
             &self.params,
@@ -273,6 +320,12 @@ impl AutoExposurePass {
         // between frames.
         pass.set_pipeline(&self.resolve_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
+        drop(pass);
+
+        if self.copy_state.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            encoder.copy_buffer_to_buffer(&self.exposure, 0, &self.copy, 0, 8);
+            self.copy_state.store(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 

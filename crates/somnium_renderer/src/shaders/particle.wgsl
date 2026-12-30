@@ -4,6 +4,7 @@ enable wgpu_binding_array;
 enable wgpu_ray_query;
 //!endif
 //!include "plume.wgsl"
+//!include "sky_star.wgsl"
 struct ParticleView {
     view_proj: mat4x4<f32>,
     camera_right: vec3<f32>, _pad0: f32,
@@ -80,7 +81,9 @@ fn way_open(origin: vec3<f32>, dir: vec3<f32>, reach: f32) -> f32 {
 // How far over a fire something stops its smoke, m.
 fn roof_over(origin: vec3<f32>) -> f32 {
     var rq: ray_query;
-    rayQueryInitialize(&rq, smoke_accel, RayDesc(0x1u, 0x1u, 0.02, 30.0, origin, vec3<f32>(0.0, 1.0, 0.0)));
+    // What hangs within a metre of the fire is a pot, a spit, a grate or the throat of its flue, never a roof: smoke goes round
+    // it. Taken for a roof, a pot spread the smoke in a fan metres wide.
+    rayQueryInitialize(&rq, smoke_accel, RayDesc(0x1u, 0x1u, 1.0, 30.0, origin, vec3<f32>(0.0, 1.0, 0.0)));
     rayQueryProceed(&rq);
     let hit = rayQueryGetCommittedIntersection(&rq);
     return select(1.0e6, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE);
@@ -172,7 +175,15 @@ struct Out {
     @location(12) @interpolate(flat) whose: vec2<f32>,
 }
 // A flame tongue's turbulence (bit 4).
-fn flame_hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// Of whole numbers, on integers: with sin() the card's compiler gave one lattice point two values, seen from its two cells,
+// and every torn puff was hard squares (lane vfx's film k1, 29 Dec 2026).
+fn flame_hash(p: vec2<f32>) -> f32 {
+    let c = bitcast<vec2<u32>>(vec2<i32>(p));
+    var h = c.x * 1664525u + c.y * 22695477u + 2654435761u;
+    h = (h ^ (h >> 15u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    return f32((h ^ (h >> 16u)) >> 8u) / 16777216.0;
+}
 fn flame_noise(p: vec2<f32>) -> f32 {
     let i = floor(p); let f = fract(p); let u = f * f * (3. - 2. * f);
     return mix(mix(flame_hash(i), flame_hash(i + vec2(1., 0.)), u.x), mix(flame_hash(i + vec2(0., 1.)), flame_hash(i + vec2(1., 1.)), u.x), u.y);
@@ -354,6 +365,27 @@ fn sheet(in: Out) -> Fragment {
         s.a = in.colour.w * smoothstep(0., .3, thick) * smoothstep(1., .8, r) * soft_depth(in, .25 * in.plume.z);
         // Thin gas hides nothing behind it: by day a flame has no dark rim.
         s.covers = in.colour.y * smoothstep(0., .6, thick);
+    } else if kind == 6u {
+        // An aura, the broken star's own (sky_star.wgsl, `star_live`): veils that leave the thing, stretch, thin out and are
+        // lost in the air, over a glare that breathes. `a` its clock, `b` how hard it streams (0 to 1). The thing's radius is
+        // a third of the card's half.
+        let p = q * 3.; let rr = length(p); let ray = p / max(rr, 1e-3);
+        let beat = .6 * star_noise(vec3(a * 2.6, 3., 1.)) + .4 * star_noise(vec3(a * 6.1, 9., 4.));
+        let up = max(rr - .85, 0.); let climb = log(max(rr, .3)) * 1.7;
+        let drift = vec3(star_noise(vec3(ray * 1.7, climb - a * .9)), star_noise(vec3(ray * 1.7 + 5., climb - a * 1.1)), 0.);
+        let veil = star_ridge(vec3(ray * 2.8 + .45 * drift.xy, climb - a * .8), 5);
+        let gust = .62 + .8 * star_noise(vec3(ray * 1.5 + .3 * drift.xy, climb * .6 - a * .6));
+        let left = .85 * exp(-up / .12) + (.35 + .75 * b) * exp(-up / (.28 + .5 * b));
+        let share = saturate(1.9 * veil - .5) * saturate(gust) * left * mix(.10, 1., smoothstep(.55, 1.05, rr)) * (1. + .5 * beat);
+        // White fire at its foot, then its own colour, then what is left of that colour as it goes out.
+        let own = in.colour.rgb / max(max(in.colour.r, in.colour.g), max(in.colour.b, 1e-6));
+        let hue = mix(mix(mix(own, sqrt(own), .45), own, smoothstep(0., .25, up)), own * own, smoothstep(.35, 1.6, up));
+        let glare = (.10 * exp(-up / .10) + .08 * exp(-up / .30) + .04 * exp(-up / .8)) * (1. + .3 * beat);
+        let fade = 1. - smoothstep(1.7, 2.95, rr);
+        s.rgb = max(in.colour.r, max(in.colour.g, in.colour.b)) * (hue * share + own * glare * (.4 + .6 * b)) * fade;
+        s.a = soft_depth(in, .06);
+        // Where it is thick it hides what is behind it, or a sunlit wall would wash it out.
+        s.covers = saturate(share * 1.1) * fade * .7;
     } else {
         // A chip: a solid scrap with split ends, cut sharp at a pixel.
         let ends = 1. - abs(q.x) - a * .5 * flame_noise(vec2(v * 7. + b * 13., a * 9.));
@@ -362,7 +394,8 @@ fn sheet(in: Out) -> Fragment {
         s.a = saturate(d / w + .5);
         if lit { s.rgb = sheet_light(in, in.colour.rgb * (.75 + .5 * flame_noise(vec2(u * 3., v * 23. + a * 9.))), b); }
     }
-    var eye = fire_eye();
+    // Bit 16, magic: as strong to the eye at every exposure. A fire is held to FIRE_DAY, or noon would swell a camp fire.
+    var eye = select(fire_eye(), exp2(metered[1] - FIRE_EYE_EV), (in.flags & 65536u) != 0u);
     if kind == 3u && sky_on.x > .5 {
         // By day a ward's rim glints at twice the sky's own light, or nobody would see it stand before a sunlit wall.
         let sky = .5 * (textureSampleLevel(env_cube, env_sampler, vec3(0., 1., 0.), 6.).rgb + textureSampleLevel(env_cube, env_sampler, vec3(0., -1., 0.), 6.).rgb) * sun.ibl_intensity;
@@ -612,8 +645,18 @@ struct Fragment {
         var light = vec3(1., .5, .17) * (900. * fade * fire_eye() * (.15 + .85 * max(dot(turned, to_flame), 0.)) * (1. - .5 * min(radius, 1.)));
         if sky_on.x > 0.5 {
             let up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), 6.0).rgb;
-            light += sun.color * (max(dot(turned, normalize(sun.direction)), 0.) * sun_seen(pview.camera_pos + hit, length(hit)))
-                + up * (3.14159265 * sun.ibl_intensity * (.5 + .5 * turned.y));
+            var sun_in = 1.;
+            var sky_in = 1.;
+            //!if LOCAL_SHADOWS
+            // Under a roof the coals take the room's light, as the smoke does: they lay in a dark hearth as a white-blue
+            // lump. Three ways at a slant, for one straight up goes out by the flue.
+            let from_coals = pview.camera_pos + hit + vec3(0., .05, 0.);
+            sun_in = way_open(from_coals, normalize(sun.direction), 2000.);
+            sky_in = mix(ROOM_SKY, 1., (way_open(from_coals, vec3(.766, .643, 0.), 60.) + way_open(from_coals, vec3(-.383, .643, .663), 60.)
+                + way_open(from_coals, vec3(-.383, .643, -.663), 60.)) / 3.);
+            //!endif
+            light += sun.color * (max(dot(turned, normalize(sun.direction)), 0.) * sun_seen(pview.camera_pos + hit, length(hit)) * sun_in)
+                + up * (3.14159265 * sun.ibl_intensity * (.5 + .5 * turned.y) * sky_in);
         }
         rgb += albedo * light * (.3183099 * mix(.25, 1., whole));
         out.colour = vec4(rgb * coverage, coverage);

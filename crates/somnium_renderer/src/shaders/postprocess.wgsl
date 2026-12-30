@@ -120,6 +120,8 @@ fn lut_decode(c: vec3<f32>) -> vec3<f32> {
 @group(1) @binding(1) var<storage, read> paint_words: array<u32>;
 /// The scene's depth: the picture shift's wave finds each pixel's place in the world from it.
 @group(1) @binding(2) var scene_depth: texture_depth_2d;
+/// What the traced light left for the shading pass (`gi_accumulate.wgsl`'s three layers), for `outside_hold`.
+@group(1) @binding(3) var gi_light: texture_2d_array<f32>;
 
 /// Whether the scene pixel under `uv` belongs to a draw kept out of the retro picture.
 fn outside_retro(uv: vec2<f32>) -> bool {
@@ -141,6 +143,8 @@ fn outside_retro(uv: vec2<f32>) -> bool {
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0)       uv:   vec2<f32>,
+    /// Stops the street outside a room is held back by (`outside_hold`).
+    @location(1) @interpolate(flat) hold: f32,
 }
 
 // Full-screen triangle: NDC (-1,-1), (3,-1), (-1,3).
@@ -151,7 +155,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VOut {
     var ys = array<f32, 3>(-1.0, -1.0,  3.0);
     let p  = vec2(xs[vid], ys[vid]);
     let uv = vec2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
-    return VOut(vec4(p, 0.0, 1.0), uv);
+    return VOut(vec4(p, 0.0, 1.0), uv, outside_hold());
 }
 
 /// The lens's own fall-off toward the corners (natural vignetting): cos^4 of the angle off the axis, taken
@@ -582,6 +586,109 @@ const SUN_CLIP: bool = false;
 const SUN_CLIP_FROM: f32 = 38000.0;
 const SUN_CLIP_TO: f32 = 53500.0;
 
+/// `SOMNIUM_LOCAL_EXPOSURE=<0..1>` (light_switches.rs; lane engine, 29 Dec 2026): an eye in a dark room still sees the
+/// street through its window; one exposure for the whole picture showed it white. The traced light knows how much sky
+/// each surface sees (`gi_light`): where most of the picture sees none the eye is in a room, and what does see the sky
+/// is outside. All of the outside is then held back by one factor, this share of the way down to `HELD_TO`, so the
+/// street keeps its own contrast and no halo stands round the window; flames and lamps in the room are not outside.
+/// Out of doors nothing changes. 0: off.
+const LOCAL_EXPOSURE: f32 = 0.0;
+/// Where the middle of the street comes to lie at a share of 1: stops over middle grey, bright beside the room.
+const HELD_TO: f32 = 1.25;
+
+fn stops_over_grey(exposed: vec3<f32>) -> f32 {
+    return log2(max(dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722)), 1.0e-6) / 0.18);
+}
+
+/// The share of the sky that the surface traced at this texel of the GI grid sees; -1 where none was traced.
+fn sky_share(at: vec2<i32>) -> f32 {
+    if textureLoad(gi_light, at, 0, 0).a <= 0.0 {
+        return -1.0;
+    }
+    let sums = textureLoad(gi_light, at, 1, 0);
+    return select(1.0, saturate(sums.x / max(sums.y, 1.0e-6)), sums.y > 1.0e-6);
+}
+
+/// One of `outside_hold`'s 64 x 36 places: seen, under a roof, outside, and its stops by that. Its three reads hang on
+/// nothing, so they go out together: one after another, 2,304 times, they held the picture up for 4.5 ms.
+fn hold_place(i: u32) -> vec4<f32> {
+    let uv = (vec2<f32>(f32(i % 64u), f32(i / 64u)) + 0.5) / vec2<f32>(64.0, 36.0);
+    let at = vec2<i32>(uv * vec2<f32>(textureDimensions(gi_light)));
+    let near = textureLoad(gi_light, at, 0, 0).a;
+    let sums = textureLoad(gi_light, at, 1, 0);
+    let own = textureLoad(hdr_tex, vec2<u32>(uv * vec2<f32>(textureDimensions(hdr_tex))), 0).rgb;
+    // Nothing traced: the sky itself, which is all outside.
+    let share = select(1.0, saturate(sums.x / max(sums.y, 1.0e-6)), near > 0.0 && sums.y > 1.0e-6);
+    let w = smoothstep(0.15, 0.4, share);
+    return vec4<f32>(1.0, select(0.0, 1.0, share < 0.08), w, w * clamp(stops_over_grey(own * metered[0]), -4.0, 10.0));
+}
+
+/// Stops by which the outside is held back in this picture, from 64 x 36 places of it; 0 out of doors.
+fn outside_hold() -> f32 {
+    if LOCAL_EXPOSURE <= 0.0 || pp.auto_exposure == 0u {
+        return 0.0;
+    }
+    var sum = vec4<f32>(0.0);
+    for (var i = 0u; i < 2304u; i += 8u) {
+        sum += hold_place(i) + hold_place(i + 1u) + hold_place(i + 2u) + hold_place(i + 3u)
+            + hold_place(i + 4u) + hold_place(i + 5u) + hold_place(i + 6u) + hold_place(i + 7u);
+    }
+    let room = smoothstep(0.15, 0.35, sum.y / max(sum.x, 1.0)) * saturate(sum.z / 4.0);
+    return LOCAL_EXPOSURE * room * max(sum.w / max(sum.z, 1.0e-3) - HELD_TO, 0.0);
+}
+
+/// The factor for the exposed light `own` at `uv`, a surface `dist` metres from the eye (1e5: the sky).
+fn held_back(uv: vec2<f32>, dist: f32, own: vec3<f32>, hold: f32) -> f32 {
+    if dist >= 1.0e5 {
+        return exp2(-hold);
+    }
+    // The grid is coarser than the picture: of the nine texels round the pixel, the one as far away as its own surface
+    // speaks for it. A bar too thin for the grid stands beside the street and keeps its light; only what the street
+    // bleeds into its edge is held, and never below middle grey.
+    let gdims = vec2<i32>(textureDimensions(gi_light));
+    let g = vec2<i32>(uv * vec2<f32>(gdims));
+    var nearest = 1.0e9;
+    var share = 0.0;
+    var beside = 0.0;
+    var farthest = 0.0;
+    for (var k = 0; k < 9; k++) {
+        let at = clamp(g + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), gdims - 1);
+        let s = sky_share(at);
+        if s < 0.0 {
+            beside = 1.0;
+            continue;
+        }
+        beside = max(beside, s);
+        let away = textureLoad(gi_light, at, 0, 0).a;
+        farthest = max(farthest, away);
+        let off = abs(away - dist);
+        if off < nearest {
+            nearest = off;
+            share = s;
+        }
+    }
+    // The window's own frame and reveal lie some pixels from the glass and the sun stands on them: a strip one pixel wide
+    // is in the grid at one row and not at the next, a line of white dashes down the bar (h22, 29 Dec 2026). So whatever
+    // is brighter than the street comes to be, within eight texels of it, is brought down to it; the wall round the window
+    // is darker than that and stays. A little sky is enough here (the walls of a narrow lane see a twentieth of it and stood as
+    // white patches in the great hall's panes, h22h): nothing at the back of a room sees any.
+    let over = max(stops_over_grey(own) - HELD_TO, 0.0);
+    var around = 0.0;
+    for (var k = 0; k < 49 && over > 0.0; k++) {
+        let away = vec2<i32>(k % 7 - 3, k / 7 - 3) * 2;
+        let s = sky_share(clamp(g + away, vec2<i32>(0), gdims - 1));
+        let reach = length(vec2<f32>(g + away) + 0.5 - uv * vec2<f32>(gdims));
+        around = max(around, select(smoothstep(0.01, 0.05, s), 1.0, s < 0.0) * (1.0 - smoothstep(4.0, 8.0, reach)));
+    }
+    let known = nearest < 0.05 * dist + 0.1;
+    let outside = select(0.0, smoothstep(0.1, 0.3, share), known);
+    // Farther than all nine: seen through a slit too thin for the grid, which is a window as well. A bright one only.
+    let slit = select(0.0, 1.0, !known && dist > farthest * 1.05 + 0.1);
+    let edge = min(hold * max(smoothstep(0.1, 0.3, beside), slit), max(stops_over_grey(own), 0.0));
+    let sunlit = min(hold * around, over);
+    return exp2(-max(hold * outside, max(edge * (1.0 - outside), sunlit)));
+}
+
 fn tonemap(hdr: vec3<f32>) -> vec3<f32> {
     switch pp.tonemapper {
         case 1u: { return aces_film(hdr); }
@@ -732,7 +839,8 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     if heated && pp.heat.y > 0.0 {
         hdr = inferior_mirage(hdr, ray);
     }
-    let bloom = textureSample(bloom_tex, hdr_samp, view_uv).rgb;
+    // By day a room's glare comes in at its window: held back as the window is, or it stands as a white cloud before it.
+    let bloom = textureSample(bloom_tex, hdr_samp, view_uv).rgb * select(exp2(-in.hold), 1.0, retro);
     // The photographic camera's lens keeps the energy: the share it spreads into the glare halo (the chain, which the
     // CPU scales by that share over its level count) leaves the image it came from. No threshold there.
     hdr = hdr * select(1.0, 1.0 - pp.photo.y, photo) + bloom * pp.bloom_intensity;
@@ -752,6 +860,9 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let scene_hue = hdr / scene_max;
     let exposure = select(pp.exposure, metered[0], pp.auto_exposure != 0u);
     hdr *= exposure;
+    if in.hold > 0.0 && !retro {
+        hdr *= held_back(scene_uv, view_ray(scene_uv).w, hdr, in.hold);
+    }
     // The photographic camera grades the exposed light before the curve, then the sensor adds its noise at the ISO
     // this exposure would take.
     if photo {

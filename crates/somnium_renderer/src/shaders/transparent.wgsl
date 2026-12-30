@@ -379,6 +379,15 @@ fn shade(in: VOut, front: bool) -> Glass {
     diffuse += textureSampleLevel(env_cube, env_sampler, n, ENV_MAX_MIP).rgb * light.ibl_intensity;
 
     var out: Glass;
+    // A film of full metal and full roughness with no map is a painted shade (the dark round a character's eye): it only
+    // takes light away. Lit like glass it threw back the whole sun, which this pass sees through every cloud and roof.
+    if metallic >= 1.0 && roughness >= 1.0 && material.metallic_roughness_map < 0 {
+        out.surface = vec3<f32>(0.0);
+        out.through = vec3<f32>(1.0 - alpha);
+        out.normal = geo_n;
+        out.roughness = 1.0;
+        return out;
+    }
     out.surface = albedo * (1.0 - metallic) * diffuse * alpha + (env + specular) * fresnel;
     // Clear glass transmits what it does not reflect, tinted; coverage blocks.
     let tint = mix(vec3<f32>(1.0), material.base_color.rgb, 0.5);

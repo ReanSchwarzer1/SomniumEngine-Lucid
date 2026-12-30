@@ -202,6 +202,10 @@ fn vs_backdrop(@builtin(vertex_index) i: u32) -> BackdropOut {
 
 @fragment
 fn fs_backdrop(in: BackdropOut) -> @location(0) vec4<f32> {
+    // A negative backdrop is none: what lies behind the picture shows (a game's canvas, lane ui).
+    if studio.backdrop.r < 0.0 {
+        return vec4<f32>(0.0);
+    }
     let lift = 1.0 + 0.9 * (1.0 - smoothstep(0.0, 1.25, length(in.ndc * vec2<f32>(1.0, 1.15) + vec2<f32>(0.0, 0.12))));
     return vec4<f32>(studio.backdrop * lift, 1.0);
 }

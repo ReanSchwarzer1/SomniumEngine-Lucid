@@ -247,6 +247,17 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         } else {
             let d = textureLoad(scene_depth, clamp(vec2<i32>(q.xy), vec2<i32>(0), vec2<i32>(textureDimensions(scene_depth)) - 1), 0);
             fade *= select(1.0, 0.0, d > q.z * 1.02);
+            // A low bank lies within those two in a hundred: so what is seen there, and a step round it, must be no higher
+            // than the water (s14c: threads stood on the sand).
+            for (var i = 0; i < 4 && fade > 0.0; i++) {
+                var off = vec2<f32>(0.0);
+                if i > 0 {
+                    off = vec2<f32>(cos(f32(i) * 2.094), sin(f32(i) * 2.094)) * 1.2;
+                }
+                if seen_height(vec3<f32>(foot.x + off.x, -pp.camera_pos.y, foot.z + off.y)) > select(0.12, 0.05, i == 0) {
+                    fade = 0.0;
+                }
+            }
         }
     }
     let tail = head - travel;
@@ -362,13 +373,14 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
 
     if scrap {
         // Burnt paper and leaf: a torn flat scrap, matt on both sides, that rocks and turns over as it sinks. Most are crumbs
-        // of a few millimetres; a few are as long as a finger's joint.
-        let long_m = pp.size * mix(0.75, 3.6, pow(k.x, 5.0));
+        // of a few millimetres; a few are as long as a finger's joint. Those round the eye are a third of that: there the
+        // large ones were leaves (b12soot).
+        let long_m = pp.size * mix(0.75, 3.6, pow(k.x, 5.0)) * select(select(1.0, 0.6, layer == 1u), 0.34, layer == 0u);
         let turn = k.y * 6.2832 + pp.time * 0.8 * (k.z - 0.5);
-        let dip = 1.1 * sin(pp.time * mix(0.5, 1.3, h.x) + k.z * 40.0);
+        let dip = 1.1 * sin(pp.time * mix(0.9, 2.3, h.x) + k.z * 40.0);
         let spine = vec3<f32>(cos(turn) * cos(dip), sin(dip), sin(turn) * cos(dip));
         let first = normalize(cross(spine, vec3<f32>(0.03, 1.0, 0.02)));
-        let roll = pp.time * mix(0.6, 2.4, k.x) * select(1.0, -1.0, h.y < 0.5) + k.z * 6.2832;
+        let roll = pp.time * mix(5.0, 1.6, k.x) * select(1.0, -1.0, h.y < 0.5) + k.z * 6.2832;
         let facing = first * cos(roll) + cross(spine, first) * sin(roll);
         aside = normalize(cross(spine, toward) + vec3<f32>(1e-4, 0.0, 0.0));
         let wide_m = long_m * mix(0.45, 0.95, h.z);
@@ -377,7 +389,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) drop: u3
         let drawn = max(vec2<f32>(seen_m, long_m), vec2<f32>(1.0, 1.0) * pixel_m);
         at = here + aside * (side * drawn.x * 0.5) + spine * ((0.5 - end) * drawn.y);
         pixels = drawn.x / pixel_m;
-        cover = min(seen_m * long_m / (drawn.x * drawn.y) * fold, 1.0) * fade;
+        // (Those smaller than a pixel or so go: folded into one they are pepper on the picture. The haze is them.)
+        cover = min(seen_m * long_m / (drawn.x * drawn.y) * fold, 1.0) * fade * smoothstep(1.0, 3.0, long_m / pixel_m);
         // Light on whichever face the eye sees; some scraps are burnt through to pale ash.
         let front = facing * select(1.0, -1.0, dot(facing, toward) > 0.0);
         let lit_side = max(dot(front, normalize(pp.sun_direction)), 0.0) + 0.25 * max(-dot(front, normalize(pp.sun_direction)), 0.0);
@@ -570,11 +583,15 @@ fn fs_main(in: VOut) -> FOut {
         let x = across / max(half_wide, 1e-3);
         let soft = clamp(2.0 / max(in.still.y, 1.0), 0.05, 1.0);
         // Higher up it is drops, then mist, then cloud.
-        let there = in.cover * smoothstep(0.0, soft, half_wide - abs(across) + 0.5 * soft * half_wide) * smoothstep(0.0, 0.5, foot);
+        // (And its foot runs out into the water: cut straight across it was a peg.)
+        let there = in.cover * smoothstep(0.0, soft, half_wide - abs(across) + 0.5 * soft * half_wide) * smoothstep(0.0, 0.5, foot)
+            * smoothstep(0.0, 0.05, in.aside.x - metres);
         if there <= 0.002 {
             discard;
         }
-        let edge = smoothstep(0.25, 0.95, abs(x));
+        // Near the eye it is clear water: what stands behind it shows through all but its rim (white all across, it was a cord).
+        let close = smoothstep(6.0, 18.0, in.still.y);
+        let edge = smoothstep(mix(0.25, 0.62, close), mix(0.95, 1.0, close), abs(x));
         let sideways = normalize(cross(vec3<f32>(0.0, -1.0, 0.0), in.toward) + vec3<f32>(1e-5, 0.0, 0.0));
         let n = sideways * clamp(x, -1.0, 1.0) - in.toward * sqrt(max(1.0 - x * x, 0.0));
         let toward_sun = normalize(normalize(pp.sun_direction) - in.toward);
@@ -582,7 +599,7 @@ fn fs_main(in: VOut) -> FOut {
         let near = max(dot(normalize(n.xz + vec2<f32>(1e-5, 0.0)), normalize(toward_sun.xz + vec2<f32>(1e-5, 0.0))), 0.0);
         let sparks = pow(near, 60.0) * (0.35 + 0.65 * sin(metres * 71.0 + in.aside.z * 9.0) * sin(metres * 23.0));
         let light = in.radiance * mix(0.55, 1.35, smoothstep(-0.6, 0.9, x)) + pp.sun_light * sun_through() * max(sparks, 0.0) * 0.6;
-        let hides = there * max(mix(0.22, 0.9, edge), min(1.6 / max(in.still.y, 1.0), 0.9));
+        let hides = there * max(mix(mix(0.22, 0.09, close), mix(0.9, 0.62, close), edge), min(1.6 / max(in.still.y, 1.0), 0.9));
         out.colour = vec4<f32>(light * hides, hides);
         out.reactive = vec4<f32>(clamp(hides * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
         return out;
@@ -592,7 +609,8 @@ fn fs_main(in: VOut) -> FOut {
         let p = vec2<f32>(in.across, in.along);
         let a = atan2(p.y, p.x);
         let torn = 0.70 + 0.16 * sin(2.0 * a + in.aside.x) + 0.10 * sin(5.0 * a + in.aside.y) + 0.06 * sin(11.0 * a + in.aside.z);
-        let soft = clamp(1.6 / max(in.still.y, 1.0), 0.06, 0.7);
+        // (Soft: it turns while the shutter is open, and near the eye it is out of focus.)
+        let soft = clamp(2.2 / max(in.still.y, 1.0), 0.38, 0.8);
         let there = min(in.cover, 1.0) * (1.0 - smoothstep(torn - 0.5 * soft, torn + 0.5 * soft, length(p)));
         if there <= 0.0 {
             discard;
@@ -635,6 +653,22 @@ fn to_screen(p: vec3<f32>) -> vec4<f32> {
     }
     let dims = vec2<f32>(textureDimensions(scene_depth));
     return vec4<f32>((ndc.x * 0.5 + 0.5) * dims.x, (0.5 - ndc.y * 0.5) * dims.y, ndc.z, 1.0);
+}
+
+/// How high over the sea what the picture shows at a camera-relative point stands, metres; 0 off the picture, and where what
+/// is seen there is something else, nearer or further (a reed, the far shore).
+fn seen_height(p: vec3<f32>) -> f32 {
+    let q = to_screen(p);
+    if q.w < 0.0 {
+        return 0.0;
+    }
+    let dims = vec2<f32>(textureDimensions(scene_depth));
+    let d = textureLoad(scene_depth, clamp(vec2<i32>(q.xy), vec2<i32>(0), vec2<i32>(dims) - 1), 0);
+    if d <= 0.0 || abs(d / q.z - 1.0) > 0.12 {
+        return 0.0;
+    }
+    let hp = pp.inverse_view_proj * vec4<f32>(q.x / dims.x * 2.0 - 1.0, 1.0 - q.y / dims.y * 2.0, d, 1.0);
+    return hp.y / hp.w + pp.camera_pos.y;
 }
 
 /// 1 if nothing the picture shows lies over a point (camera-relative), 0 if a roof or a canopy does: steps up from it

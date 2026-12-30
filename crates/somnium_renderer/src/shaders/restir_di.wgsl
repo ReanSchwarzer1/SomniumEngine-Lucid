@@ -54,7 +54,14 @@ struct Reservoir {
     p_hat: f32,
     w: f32,
     m: f32,
-    _pad: f32,
+}
+
+/// What the next frame reads of one. The direction and the total were kept too, 32 bytes a pixel and 225 MB at
+/// 2560 x 1440, and nothing ever read them: the history is not traced again (29 Dec 2026).
+struct KeptReservoir {
+    p_hat: f32,
+    w: f32,
+    m: f32,
 }
 
 // Group 0 is the shared global pool (the scene's instances, materials and meshes), as for ReSTIR GI: a sun ray from
@@ -63,8 +70,8 @@ struct Reservoir {
 @group(1) @binding(1) var depth_tex:  texture_depth_2d;
 @group(1) @binding(2) var out_tex:    texture_storage_2d<rgba16float, write>;
 @group(1) @binding(3) var<uniform> params: RestirParams;
-@group(1) @binding(4) var<storage, read>       prev_reservoirs: array<Reservoir>;
-@group(1) @binding(5) var<storage, read_write> curr_reservoirs: array<Reservoir>;
+@group(1) @binding(4) var<storage, read>       prev_reservoirs: array<KeptReservoir>;
+@group(1) @binding(5) var<storage, read_write> curr_reservoirs: array<KeptReservoir>;
 @group(1) @binding(6) var grain_masks: texture_2d_array<f32>;
 /// For `rt_alpha.wgsl`'s cut-out test.
 @group(1) @binding(7) var default_sampler: sampler;
@@ -72,7 +79,7 @@ struct Reservoir {
 @group(1) @binding(8) var vis_tex: texture_2d<u32>;
 
 fn empty_reservoir() -> Reservoir {
-    return Reservoir(vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0.0);
+    return Reservoir(vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
 }
 
 /// Weighted reservoir sampling: keep `candidate` with probability
@@ -185,6 +192,24 @@ fn occluded(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, ground: bool) -> bool
     return rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE;
 }
 
+/// `SOMNIUM_SUN_CLOSE=1` (light_switches.rs; lane engine, 29 Dec 2026, town-walls' find). Near the eye the sun's ray
+/// starts 5 cm off the surface, so a pole that lies against roof boards thinner than that saw the sun from outside the
+/// roof: its upper edge stood white in a closed room. A second ray looks at those first centimetres, and there only
+/// ANOTHER drawn thing blocks: a surface never shadows itself over a level of detail it is traced at and not drawn at.
+const SUN_CLOSE: bool = false;
+
+fn covered_close(origin: vec3<f32>, dir: vec3<f32>, near: f32, far: f32, own: u32) -> bool {
+    var cq: ray_query;
+    rayQueryInitialize(&cq, accel, RayDesc(0x6u, 0x1u, near, far, origin, dir));
+    while rayQueryProceed(&cq) {
+        let candidate = rayQueryGetCandidateIntersection(&cq);
+        if candidate.instance_custom_data != own && (params.sun_rays <= 1.5 || rt_candidate_is_covered(candidate)) {
+            rayQueryConfirmIntersection(&cq);
+        }
+    }
+    return rayQueryGetCommittedIntersection(&cq).kind != RAY_QUERY_INTERSECTION_NONE;
+}
+
 /// Number of unshadowed candidates drawn before any ray is traced.
 ///
 /// The point of the whole scheme: candidates are nearly free, rays are not.
@@ -209,7 +234,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if depth <= 0.0 {
         // Sky (reversed-Z's cleared 0) is unshadowed by definition.
         textureStore(out_tex, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
-        curr_reservoirs[index] = empty_reservoir();
+        curr_reservoirs[index] = KeptReservoir(0.0, 0.0, 0.0);
         return;
     }
 
@@ -261,7 +286,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let drawn = textureLoad(vis_tex, coord, 0);
     let on_ground = params.sun_rays > 0.5 && drawn.x != 0u
         && materials[instances[drawn.x - 1u].material_id].terrain_index >= 0;
-    if r.w > 0.0 && occluded(origin, r.sample_dir, ray_t_min, on_ground) {
+    // Close by only: past 8 m or so the first ray's start grows with the pixel, and a line there is under a pixel wide.
+    let close = SUN_CLOSE && drawn.x != 0u && !on_ground && footprint * RAY_BIAS_FOOTPRINTS < 0.05;
+    if r.w > 0.0 && (occluded(origin, r.sample_dir, ray_t_min, on_ground)
+        || (close && covered_close(origin, r.sample_dir, max(0.003, footprint), ray_t_min, drawn.x - 1u))) {
         // The running total has to go with the weight. Zeroing `w` alone left
         // `w_sum` holding the candidates' contribution, and the temporal
         // combine below recomputes `w = w_sum / (m * p_hat)` from it — which
@@ -286,7 +314,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let prev_m = min(prev.m, M_CAP);
             reservoir_update(
                 &combined,
-                prev.sample_dir,
+                r.sample_dir,   // the history's own is not kept, and nothing asks for it after this
                 prev.p_hat,
                 prev.p_hat * prev.w * prev_m,
                 rand(&seed),
@@ -299,7 +327,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    curr_reservoirs[index] = r;
+    curr_reservoirs[index] = KeptReservoir(r.p_hat, r.w, r.m);
 
     // Visibility in [0,1]. The reservoir's weight already carries the
     // resampling normalisation, so this is the fraction of the sun's disc the

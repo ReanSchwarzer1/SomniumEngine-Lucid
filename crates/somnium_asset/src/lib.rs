@@ -250,6 +250,16 @@ fn interior_depth(mat: &gltf::Material<'_>) -> f32 {
         .map_or(0.0, |d| (d as f32).clamp(0.0, 8.0))
 }
 
+/// glTF material extras `somnium_detail`: `{"texture": <texture index>, "metal": 32, "other": 40}`, a sheet that tiles
+/// over the material's own UVs, too fine for its maps ([`LoadedMaterial::detail`]). Its image and the two tilings.
+fn detail(document: &gltf::Document, mat: &gltf::Material<'_>) -> Option<(usize, [u32; 2])> {
+    let extras: serde_json::Value = serde_json::from_str(mat.extras().as_ref()?.get()).ok()?;
+    let detail = extras.get("somnium_detail")?;
+    let texture = usize::try_from(detail.get("texture")?.as_u64()?).ok()?;
+    let tiles = ["metal", "other"].map(|k| detail.get(k).and_then(serde_json::Value::as_u64).map_or(0, |n| n.min(2047) as u32));
+    Some((document.textures().nth(texture)?.source().index(), tiles))
+}
+
 /// PBR metallic-roughness material. Texture indices reference `LoadedScene.textures`.
 pub struct LoadedMaterial {
     /// Source material name, used for editable `.sommat` sibling naming.
@@ -369,6 +379,11 @@ pub struct LoadedMaterial {
     /// Negative: the material is a window onto a room that deep (interior
     /// mapping, glTF extras `somnium_interior_depth`), and no height map.
     pub height_depth: f32,
+    /// Tiling fine detail (extras `somnium_detail`), for skinned bodies at arm's length: weave, grain, brushed steel.
+    /// How often the sheet in [`Self::height_map`] repeats over one UV unit, where the material is metal and where it is
+    /// not (0: none there). The sheet holds two tangent normals' x and y: red and green the metal's, blue and alpha the
+    /// other's. Such a material has no parallax (`height_depth` 0).
+    pub detail: [u32; 2],
 }
 
 /// Relief assumed for a height map with no depth sidecar: brick-joint scale.
@@ -416,6 +431,8 @@ pub struct LoadedScene {
     /// deliberate: the invariant is worth nothing if it holds in the skeleton
     /// and not in the vertices that index it.
     pub skeletons: Vec<somnium_anim::Skeleton>,
+    /// A streamed load's share of [`unpacked`]'s limit, given back when the scene is dropped, which is when its pixels go.
+    _room: Option<unpacked::Room>,
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
@@ -598,6 +615,19 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>, streamed: bool
     let wanted = parts.map(|parts| images_for_parts(&document, parts));
 
     let mut scene = LoadedScene::default();
+    if streamed {
+        let files: Vec<_> = document
+            .images()
+            .filter(|image| wanted.as_ref().is_none_or(|wanted| wanted.contains(&image.index())))
+            .filter_map(|image| ImageFile::of_gltf(&image, base_dir))
+            .map(|file| (image::image_dimensions(&file.path).map_or(0, |(w, h)| w as usize * h as usize * 4), file))
+            .collect();
+        // Asked again after each wait: another load may have had the same images remembered meanwhile.
+        scene._room = unpacked::take(|| {
+            let remembered = remembered();
+            files.iter().filter(|(_, file)| !remembered.contains_key(&file.id)).map(|(bytes, _)| bytes).sum()
+        });
+    }
 
     // 1. Textures → RGBA8 -----------------------------------------------
     scene.textures = decode_images(&document, base_dir, &buffers, wanted.as_ref(), streamed)?;
@@ -649,8 +679,9 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>, streamed: bool
             emissive_intensity: mat.emissive_strength().unwrap_or(1.0),
             emissive_map: mat.emissive_texture().map(|t| t.texture().source().index()),
             double_sided: mat.double_sided(),
-            height_map: None,
+            height_map: detail(&document, &mat).map(|d| d.0),
             height_depth: -interior_depth(&mat),
+            detail: detail(&document, &mat).map_or([0; 2], |d| d.1),
             albedo_map: pbr
                 .base_color_texture()
                 .map(|t| t.texture().source().index()),
@@ -750,6 +781,7 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>, streamed: bool
             double_sided: false,
             height_map: None,
             height_depth: 0.0,
+            detail: [0; 2],
         });
     }
 
@@ -1157,8 +1189,8 @@ fn attach_sidecar_height(document: &gltf::Document, base_dir: &Path, scene: &mut
         if wanted.is_some_and(|wanted| !wanted.contains(&albedo)) {
             continue; // a material no drawn part uses
         }
-        if m.height_depth < 0.0 {
-            continue; // a window onto a room: its depth is the room's, not a relief
+        if m.height_depth < 0.0 || m.detail != [0; 2] {
+            continue; // a window onto a room: its depth is the room's, not a relief; or the slot holds a detail sheet
         }
         if let Some(&(index, depth)) = loaded.get(&albedo) {
             m.height_map = Some(index);
@@ -1262,6 +1294,7 @@ fn images_for_parts(document: &gltf::Document, parts: &HashSet<usize>) -> HashSe
             material.emissive_texture().map(|t| t.texture()),
         ];
         images.extend(textures.into_iter().flatten().map(|t| t.source().index()));
+        images.extend(detail(document, &material).map(|d| d.0));
     }
     images
 }
@@ -1854,6 +1887,90 @@ mod decoded {
             }
         }
         Ok(LoadedTexture { data: image.data.clone(), width: image.width, height: image.height, file: None })
+    }
+}
+
+/// Pixels streamed loads hold unpacked at one time. A dozen readers each unpack a model of their own: a ring slice of the
+/// Sinks names 15 pictures of 4096 x 4096, 1.3 GB, and fourteen slices at once left a machine with 0 GB free (Sunscar,
+/// 28 Dec 2026). So a streamed load waits while those before it hold more than `SOMNIUM_UNPACKED_MIB` (3072; 0 is no
+/// limit) together with its own.
+mod unpacked {
+    use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    static LIMIT: LazyLock<usize> = LazyLock::new(|| {
+        let mib = std::env::var("SOMNIUM_UNPACKED_MIB").ok().and_then(|mib| mib.trim().parse::<usize>().ok());
+        mib.unwrap_or(3072) << 20
+    });
+    /// No load waits longer: what holds the room may itself wait for a frame that waits for this one.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    static HELD: Mutex<usize> = Mutex::new(0);
+    static FREED: Condvar = Condvar::new();
+
+    /// The bytes one load holds, given back when it is dropped.
+    pub(super) struct Room(usize);
+
+    impl Drop for Room {
+        fn drop(&mut self) {
+            *HELD.lock().unwrap_or_else(PoisonError::into_inner) -= self.0;
+            FREED.notify_all();
+        }
+    }
+
+    /// Room for the bytes `need` names, asked anew after each wait; none for a load that unpacks nothing.
+    pub(super) fn take(need: impl Fn() -> usize) -> Option<Room> {
+        take_of(*LIMIT, PATIENCE, need)
+    }
+
+    pub(super) fn take_of(limit: usize, patience: Duration, need: impl Fn() -> usize) -> Option<Room> {
+        let started = Instant::now();
+        loop {
+            let bytes = need();
+            if bytes == 0 || limit == 0 {
+                return None;
+            }
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            // One larger than the limit goes alone.
+            if *held == 0 || *held + bytes <= limit || started.elapsed() >= patience {
+                *held += bytes;
+                return Some(Room(bytes));
+            }
+            drop(FREED.wait_timeout(held, Duration::from_millis(250)));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // One test, for the room is the whole process's; the other tests' streamed loads (a few megabytes) may hold some
+        // of it, so every size here is far over theirs.
+        #[test]
+        fn a_load_waits_for_room_and_never_for_ever() {
+            const GB: usize = 1 << 30;
+            let long = Duration::from_secs(60);
+            assert!(take_of(4 * GB, long, || 0).is_none(), "nothing to unpack, nothing held");
+            assert!(take_of(0, long, || GB).is_none(), "0 is no limit");
+            let first = take_of(4 * GB, Duration::ZERO, || 3 * GB).unwrap();
+            // It fits beside the first only when that has gone.
+            let (send, receive) = std::sync::mpsc::channel();
+            let second = std::thread::spawn(move || {
+                let room = take_of(4 * GB, long, || 2 * GB);
+                send.send(()).unwrap();
+                room
+            });
+            assert!(receive.recv_timeout(Duration::from_millis(600)).is_err(), "it waits while the first holds its room");
+            drop(first);
+            receive.recv_timeout(Duration::from_secs(10)).expect("and goes on when the first gives it back");
+            let second = second.join().unwrap().unwrap();
+            // What it waited for came into memory another way: nothing left to unpack.
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let need = || if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { 3 * GB } else { 0 };
+            assert!(take_of(4 * GB, long, need).is_none());
+            // Never for ever.
+            let third = take_of(4 * GB, Duration::from_millis(300), || 3 * GB).unwrap();
+            drop((second, third));
+        }
     }
 }
 
@@ -2493,6 +2610,17 @@ mod normal_scale_tests {
         let got: Vec<_> = loaded.materials.iter().map(|m| (m.weathering, m.detile)).collect();
         assert_eq!(&got[..3], &[(0.6, true), (1.0, false), (0.0, false)]);
         assert_eq!(loaded.materials[0].wind_bend, 0.0, "no extras, no sway");
+        assert_eq!((loaded.materials[0].detail, loaded.materials[0].height_map), ([0; 2], None), "no extras, no detail");
+        // Fine detail: its image is the texture's source, its tilings whole numbers up to 2047; a texture that is not there is none.
+        image::RgbaImage::new(1, 1).save(root.join("a.png")).unwrap();
+        let document = serde_json::json!({
+            "asset":{"version":"2.0"}, "images":[{"uri":"a.png"},{"uri":"a.png"}], "textures":[{"source":1}],
+            "materials":[{"extras":{"somnium_detail":{"texture":0,"metal":32,"other":9999}}},
+                         {"extras":{"somnium_detail":{"texture":7,"metal":32}}}]
+        });
+        std::fs::write(&path, document.to_string()).unwrap();
+        let loaded = super::load_gltf(&path).unwrap();
+        assert_eq!(loaded.materials[..2].iter().map(|m| (m.detail, m.height_map)).collect::<Vec<_>>(), [([32, 2047], Some(1)), ([0; 2], None)]);
         std::fs::remove_file(&path).unwrap();
         let document = serde_json::json!({
             "asset":{"version":"2.0"},
@@ -2520,7 +2648,7 @@ mod normal_scale_tests {
         assert_eq!(loaded.materials[0].height_depth, -1.2);
         assert!(loaded.materials[0].height_map.is_none());
         std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

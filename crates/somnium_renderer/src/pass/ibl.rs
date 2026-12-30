@@ -35,6 +35,10 @@ const MOVING_QUICK_COS: f32 = 0.999_962;
 /// A sun that moved further than this since the bound cube was built (a key that moves the clock an hour) rebuilds
 /// it whole at once, as a still scene's does: cos 5 degrees.
 const MOVING_JUMP_COS: f32 = 0.996_194_7;
+/// A sun this many times stronger or weaker than the one a cube or a capture holds is a cut, not a day passing: a door
+/// into a sealed level shuts it out, and back. Taken at once; the slow cycle left the day's light in a cave for up to
+/// 96 frames (29 Dec 2026).
+const LIGHT_CUT: f32 = 2.0;
 
 /// What a cube was built for: the sun's direction, its colour, the overcast's bits and the sun on the ground (`GenParams`
 /// `sun_ground`), the planet, the aerosols' factor's bits (`IblPass::aerosol`); the night; the clouds' capture.
@@ -65,6 +69,13 @@ struct MovingSky {
     /// What it is being built for, or was last built for.
     key: Option<SkyKey>,
     phase: MovingPhase,
+}
+
+/// Whether the sun went out or came back between the light held and the light now ([`LIGHT_CUT`]). Under one lux
+/// nothing counts, so the last of a dusk is no cut.
+pub(crate) fn light_cut(held: glam::Vec3, now: glam::Vec3) -> bool {
+    let (held, now) = (sun_luminance(held).max(1.0), sun_luminance(now).max(1.0));
+    held.max(now) > LIGHT_CUT * held.min(now)
 }
 
 /// Photometric luminance of a linear-RGB light colour (Rec. 709 weights).
@@ -150,6 +161,9 @@ pub struct IblPass {
     prefilter_bgl: wgpu::BindGroupLayout,
     mip0_view: wgpu::TextureView,
     last_clouds: Option<u64>,
+    /// The clouds' capture a cube was built with when the sun was cut: the next one, marched under the new sun a frame
+    /// later, is taken at once too.
+    cut_with: Option<u64>,
     /// How far the air under the clouds takes the light they let through and not the open sky's, 0..1: how closed
     /// the deck is to the horizon (`CloudPass::horizon_closure`; the renderer sets it each frame). Mip 0 holds, below
     /// the horizon, the clear air's scatter toward the ground lit by an open sun and sky, and the far land fades
@@ -474,6 +488,7 @@ impl IblPass {
             prefilter_bgl,
             mip0_view,
             last_clouds: None,
+            cut_with: None,
             clouds_under: 0.0,
             aerosol: 1.0,
             prefilter_bind_group,
@@ -541,7 +556,7 @@ impl IblPass {
     /// `moving`: a day clock is running, so the sun changes a little every frame. Then the cube is not rebuilt whole
     /// on each change (36 passes a frame): a second cube is built two faces a frame (twelve for a fast clock), and the
     /// bound cube crossfades to it, then the next (`step_moving`). A sun further than 5 degrees from the one the cube
-    /// holds is rebuilt at once, as always.
+    /// holds is rebuilt at once, as always, and so is one whose sun went out or came back ([`light_cut`]).
     ///
     /// `ground_sun`: `Some` when `sun_color` is the sun above the air (a running day clock, `Renderer::sky_above_air`):
     /// the sky then marches its own transmittance and the planet's shadow (twilight), and this, the sun on the ground,
@@ -564,7 +579,14 @@ impl IblPass {
         let aerosol = self.aerosol;
         let key = (sun_direction.to_array(), sun_color.to_array(), overcast.to_bits(), ground, planet, aerosol.to_bits());
         let toward = sun_direction.normalize_or(glam::Vec3::Y);
+        let sun_cut = self.last_sun.is_some_and(|(_, color, ..)| light_cut(color.into(), sun_color));
+        let clouds_cut = self.cut_with.is_some() && self.cut_with != clouds;
+        if sun_cut || clouds_cut {
+            self.cut_with = if sun_cut { clouds } else { None };
+        }
         if moving
+            && !sun_cut
+            && !clouds_cut
             && self
                 .last_sun
                 .is_some_and(|(sun, ..)| glam::Vec3::from(sun).normalize_or(glam::Vec3::Y).dot(toward) >= MOVING_JUMP_COS)
@@ -876,7 +898,16 @@ impl IblPass {
 
 #[cfg(test)]
 mod tests {
-    use super::GenParams;
+    use super::{GenParams, light_cut};
+
+    /// A door into a cave and out again is a cut; a cloud, a wreck's bars before the sun and the last of a dusk are not.
+    #[test]
+    fn a_sun_that_goes_out_is_a_cut_and_a_dimmed_one_is_not() {
+        let day = glam::Vec3::splat(80_000.0);
+        assert!(light_cut(day, glam::Vec3::ZERO) && light_cut(glam::Vec3::ZERO, day));
+        assert!(!light_cut(day, day * 0.7) && !light_cut(day * 0.7, day));
+        assert!(!light_cut(glam::Vec3::splat(0.9), glam::Vec3::ZERO));
+    }
 
     /// `GenParams` lies in Rust as naga lays it out in `ibl_gen.wgsl`, and the aerosols' factor rides `clouds.z`, which
     /// both sky passes read into `atmosphere_aerosol`.

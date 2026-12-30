@@ -259,7 +259,7 @@ impl PostProcessPass {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -275,7 +275,7 @@ impl PostProcessPass {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -298,7 +298,7 @@ impl PostProcessPass {
                 // auto-exposure compute pass earlier in the frame.
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -413,10 +413,21 @@ impl PostProcessPass {
                 // The scene's depth, for the picture shift's wave (`PictureShift` kind 3).
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // The traced light, which knows what is outside of a room (`SOMNIUM_LOCAL_EXPOSURE`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -454,7 +465,19 @@ impl PostProcessPass {
                 view_formats: &[],
             })
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mask_group = Self::make_mask_group(device, &mask_layout, &empty_vis, &empty_words, &empty_depth);
+        let empty_gi = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("PostProcess Empty GI"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 3 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let mask_group = Self::make_mask_group(device, &mask_layout, &empty_vis, &empty_words, &empty_depth, &empty_gi);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("PostProcess Pipeline Layout"),
             bind_group_layouts: &[Some(&bind_group_layout), Some(&mask_layout)],
@@ -516,6 +539,7 @@ impl PostProcessPass {
         vis: &wgpu::TextureView,
         words: &wgpu::Buffer,
         depth: &wgpu::TextureView,
+        gi: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("PostProcess Retro Mask"),
@@ -524,14 +548,22 @@ impl PostProcessPass {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(vis) },
                 wgpu::BindGroupEntry { binding: 1, resource: words.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(gi) },
             ],
         })
     }
 
-    /// The visibility buffer, the paint words and the scene's depth this frame (each can be remade: a resize, a grown
+    /// The visibility buffer, the paint words, the scene's depth and the traced light this frame (each can be remade: a resize, a grown
     /// paint pool). ponytail: rebuilt each frame; one small bind group, cache by identity if it ever shows in a profile.
-    pub fn bind_mask(&mut self, device: &wgpu::Device, vis: &wgpu::TextureView, words: &wgpu::Buffer, depth: &wgpu::TextureView) {
-        self.mask_group = Self::make_mask_group(device, &self.mask_layout, vis, words, depth);
+    pub fn bind_mask(
+        &mut self,
+        device: &wgpu::Device,
+        vis: &wgpu::TextureView,
+        words: &wgpu::Buffer,
+        depth: &wgpu::TextureView,
+        gi: &wgpu::TextureView,
+    ) {
+        self.mask_group = Self::make_mask_group(device, &self.mask_layout, vis, words, depth, gi);
     }
 
     fn make_hdr_texture(

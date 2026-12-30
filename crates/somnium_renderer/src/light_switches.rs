@@ -10,12 +10,11 @@
 //! | `SOMNIUM_GTAO_FORMAT` | `rgba8` | `rgba16f` keeps GTAO's visibility and bent normal in half floats (8 bits banded). |
 //! | `SOMNIUM_ENV_CUBE` | 256 | The environment cube's face size, a power of two from 64 to 2048 (both cubes). |
 //! | `SOMNIUM_PLANET_AIR` | 1 | The planet's light on the air (the sky cube's glow round it and the fog's), times this; its disc and the clouds keep theirs. |
-//! | `SOMNIUM_GI_SKY_TRACED` | 0 | 1: a ReSTIR GI hit on a mesh sees the sky by one traced cosine ray, times `SOMNIUM_GI_HIT_SKY` (`gi_sky_open`). |
-//! | `SOMNIUM_GI_CONTACT` | 0 | 1: GTAO darkens the traced bounce by half (`shading.wgsl` `gathered_light`); the sky's share is bounded already. |
+//! | `SOMNIUM_GI_SKY_TRACED` | 0 | 1: a ReSTIR GI hit on a mesh sees the sky by the share gathered there last frame, times `SOMNIUM_GI_HIT_SKY` (`gi_place_at`). |
+//! | `SOMNIUM_GI_CONTACT` | 0 | 1: GTAO darkens the traced bounce by half, and the sky's share in a room (`shading.wgsl` `gathered_light`). |
 //! | `SOMNIUM_NIGHT_TRACED` | 0 | 1: by night the traced ray goes to the planet or moon, and their light takes its shadow. |
 //! | `SOMNIUM_FOG_TRACED` | 0 | 1: the fog within cascade 2's reach asks one opaque ray for the sun (the cascades hold no opaque casters under the traced sun); a shader define, not a line. |
 //! | `SOMNIUM_FOG_SKY_TRACED` | 0 | 1: within cascade 2's reach the air's and the fog's sky light take one traced ray up (`fog_sky_visibility`). |
-//! | `SOMNIUM_GI_SKY_CAP` | 4 | The most one escaped sky ray of `SOMNIUM_GI_SKY_TRACED` counts for against the sky's mean, 0.5 to 16. |
 //! | `SOMNIUM_GI_BOUNCE_FRAMES` | unset | Frames the traced bounce averages, always (1 to 256); unset, 32 with still lights and 12 or fewer while they change. |
 //! | `SOMNIUM_GI_SPECK_STEP` | 1 | 2 to 4: the bounce's bound-and-average (`gi_accumulate.wgsl`) also reads a ring of 8 texels this far out, so a blotch shared by ReSTIR's spatial reuse is held to the ground round it, and averaged with it. |
 //! | `SOMNIUM_GI_FIREFLY_RATIO` | 2.5 | The most a bounce texel may be against its neighbourhood's mean in `gi_accumulate.wgsl` (1 to 16). |
@@ -28,6 +27,15 @@
 //! | `SOMNIUM_WET_SHORE` | 0 | 0 to 1: a dark, shining band where ground, quay or hull meets water (`water.wgsl` `fs_shore`). |
 //! | `SOMNIUM_CLIFF_TRUE` | off | Steep ground projects its scan by the triangle drawn, so none smears (`terrain_material.wgsl`). |
 //! | `SOMNIUM_FROM_EYE` | off | Meshes are drawn from the eye without 1 mm steps far from the origin (`shading.wgsl` `FROM_EYE`). |
+//! | `SOMNIUM_BODY_MARCH` | 0 | 1: skin, hair and eyes within 4 m throw their own small shadows by a march through the depth (`shading.wgsl` `body_march`). |
+//! | `SOMNIUM_DRY_GROUND` | 0 | 1: a light's gloss on rough things is bounded at a grazing angle (`brdf.wgsl` `DRY_GROUND`). |
+//! | `SOMNIUM_ROOM_MIRROR` | 0 | 1: still water, ice and polished metal under a roof mirror the room, one ray a pixel (`shading.wgsl` `room_mirror`). |
+//! | `SOMNIUM_IMPOSTOR_CROWN_SKY` | 0 | 1: a far tree's crown lets the sun through at its edge and is darker beneath (`shading.wgsl`). |
+//! | `SOMNIUM_SUN_CLOSE` | off | The first 5 cm of the sun's ray, near the eye, meet other drawn things too (`restir_di.wgsl`). |
+//! | `SOMNIUM_GI_SECOND_BOUNCE` | 0 | 0 to 1: a ReSTIR GI hit on a mesh is also lit by that share of the light gathered last frame (`restir_gi.wgsl`). |
+//! | `SOMNIUM_LAMP_SOFT` | 0 | 0 to 1: metres; a lamp's shadow ray aims over a flame at least this large (`shading.wgsl` `lamp_aim`). |
+//! | `SOMNIUM_LOCAL_EXPOSURE` | 0 | 0 to 1: seen from inside a room, what lies outside is held back by that share of its stops over the room (`postprocess.wgsl` `outside_hold`). |
+//! | `SOMNIUM_LAMP_MEMORY` | 0 | N: a pixel keeps its lamps' shadows and traces each lamp every Nth frame (`shading.wgsl`). |
 //! | `SOMNIUM_SMOKE_BY_FIRE` | 0 | 1: smoke takes the planet's or the moon's light, and its own fire's (`particle.wgsl`). |
 //! | `SOMNIUM_SOFT_PUFFS` | 0 | 1: spray, dust and mist are torn veils that fade where they meet something (particle.wgsl). |
 //! | `SOMNIUM_SMOKE_PLUME` | 0 | 1: the smoke of fires and chimneys is one torn body following the wind, not puffs (`plume.wgsl`). |
@@ -64,7 +72,6 @@ pub struct LightSwitches {
     pub night_traced: bool,
     pub fog_traced: bool,
     pub fog_sky_traced: bool,
-    pub gi_sky_cap: f32,
     pub gi_bounce_frames: Option<f32>,
     pub gi_speck_step: u32,
     pub gi_firefly_ratio: f32,
@@ -89,6 +96,15 @@ pub struct LightSwitches {
     /// `SOMNIUM_LIVING_FACES=1` (lane engine, 28 Dec 2026): hair takes the sky along its strands and eyes are wet; see
     /// shading.wgsl `LIVING_FACES`.
     pub living_faces: bool,
+    /// `SOMNIUM_BODY_MARCH=1` (lane engine, 29 Dec 2026): a face throws its own small shadows; see shading.wgsl `BODY_MARCH`.
+    pub body_march: bool,
+    /// `SOMNIUM_DRY_GROUND=1` (lane engine, 29 Dec 2026): rough ground, rock and plaster send no film of gloss at a grazing
+    /// sun; see brdf.wgsl `DRY_GROUND`.
+    pub dry_ground: bool,
+    /// `SOMNIUM_IMPOSTOR_CROWN_SKY=1` (lane engine, 29 Dec 2026): far trees towards the sun keep their form; see shading.wgsl.
+    pub impostor_crown_sky: bool,
+    /// `SOMNIUM_ROOM_MIRROR=1` (lane engine, 29 Dec 2026): still water under a roof mirrors the room; see shading.wgsl.
+    pub room_mirror: bool,
     /// `SOMNIUM_CLOUD_HAZE=1` (sunscar-weather, 17 Dec 2026): a far cloud kept only the froxel volume's haze, so it
     /// read in front of the nearer, hazier cliff at C16; see clouds.wgsl `CLOUD_HAZE`.
     pub cloud_haze: bool,
@@ -124,18 +140,29 @@ pub struct LightSwitches {
     /// `SOMNIUM_FROM_EYE=1` (lane engine, 27 Dec 2026): visibility, shading, velocity and transparent; see shading.wgsl
     /// `FROM_EYE`.
     pub from_eye: bool,
+    /// `SOMNIUM_SUN_CLOSE=1` (lane engine, 29 Dec 2026); see restir_di.wgsl `SUN_CLOSE`.
+    pub sun_close: bool,
+    /// `SOMNIUM_LAMP_MEMORY=<0..>` (lane engine, 29 Dec 2026); see shading.wgsl `LAMP_MEMORY`.
+    pub lamp_memory: u32,
+    /// `SOMNIUM_GI_SECOND_BOUNCE=<0..1>` (lane engine, 29 Dec 2026); see restir_gi.wgsl `GI_SECOND_BOUNCE`.
+    pub gi_second_bounce: f32,
+    /// `SOMNIUM_LAMP_SOFT=<0..1>` (lane engine, 29 Dec 2026); see shading.wgsl `LAMP_SOFT`.
+    pub lamp_soft: f32,
+    /// `SOMNIUM_LOCAL_EXPOSURE=<0..1>` (lane engine, 29 Dec 2026); see postprocess.wgsl `LOCAL_EXPOSURE`.
+    pub local_exposure: f32,
 }
 
 impl Default for LightSwitches {
     fn default() -> Self {
         Self { mie_scale: 1.0, mie_g: 0.8, gi_hit_sky: 0.75, gtao_rgba16f: false, env_cube: 256, planet_air: 1.0,
             gi_sky_traced: false, gi_contact: false, night_traced: false, fog_traced: false,
-            fog_sky_traced: false, gi_sky_cap: 4.0, gi_bounce_frames: None,
+            fog_sky_traced: false, gi_bounce_frames: None,
             gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false,
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
-            impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false, living_faces: false,
+            impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false, living_faces: false, body_march: false, dry_ground: false, impostor_crown_sky: false, room_mirror: false,
             cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0,
-            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false }
+            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false, sun_close: false, lamp_memory: 0,
+            gi_second_bounce: 0.0, lamp_soft: 0.0, local_exposure: 0.0 }
     }
 }
 
@@ -151,7 +178,6 @@ const GI_CONTACT_BOUNCE: &str = "const GI_CONTACT_BOUNCE: bool = false;";
 const NIGHT_TRACED: &str = "const NIGHT_TRACED: bool = false;";
 const FOG_SUN_TRACED: &str = "const FOG_SUN_TRACED: bool = false;";
 const FOG_SKY_TRACED: &str = "const FOG_SKY_TRACED: bool = false;";
-const GI_SKY_WEIGHT_CAP: &str = "const GI_SKY_WEIGHT_CAP: f32 = 4.0;";
 const SPECK_STEP: &str = "const SPECK_STEP: i32 = 1;";
 const FIREFLY_RATIO: &str = "const FIREFLY_RATIO: f32 = 2.5;";
 const GI_PLANE_TEST: &str = "const GI_PLANE_TEST: bool = false;";
@@ -162,12 +188,21 @@ const IMPOSTOR_LEAF_FRESNEL: &str = "const IMPOSTOR_LEAF_FRESNEL: bool = false;"
 const IMPOSTOR_CROWN_SHADE: &str = "const IMPOSTOR_CROWN_SHADE: f32 = 0.0;";
 const STEADY_STREAKS: &str = "const STEADY_STREAKS: bool = false;";
 const LIVING_FACES: &str = "const LIVING_FACES: bool = false;";
+const BODY_MARCH: &str = "const BODY_MARCH: bool = false;";
+const DRY_GROUND: &str = "const DRY_GROUND: bool = false;";
+const IMPOSTOR_CROWN_SKY: &str = "const IMPOSTOR_CROWN_SKY: bool = false;";
+const ROOM_MIRROR: &str = "const ROOM_MIRROR: bool = false;";
 const CLOUD_HAZE: &str = "const CLOUD_HAZE: bool = false;";
 const HEAP_UNDERSIDE: &str = "const HEAP_UNDERSIDE: bool = false;";
 const WET_SHORE: &str = "const WET_SHORE: f32 = 0.0;";
 const WATER_NETS: &str = "const WATER_NETS: f32 = 0.0;";
 const CLIFF_TRUE: &str = "const CLIFF_TRUE: bool = false;";
 const FROM_EYE: &str = "const FROM_EYE: bool = false;";
+const SUN_CLOSE: &str = "const SUN_CLOSE: bool = false;";
+const LAMP_MEMORY: &str = "const LAMP_MEMORY: u32 = 0u;";
+const GI_SECOND_BOUNCE: &str = "const GI_SECOND_BOUNCE: f32 = 0.0;";
+const LAMP_SOFT: &str = "const LAMP_SOFT: f32 = 0.0;";
+const LOCAL_EXPOSURE: &str = "const LOCAL_EXPOSURE: f32 = 0.0;";
 const DAY_FLAMES: &str = "const DAY_FLAMES: f32 = 0.0;";
 const SMOKE_BY_NIGHT: &str = "const SMOKE_BY_NIGHT: bool = false;";
 const SOFT_PUFFS: &str = "const SOFT_PUFFS: bool = false;";
@@ -220,7 +255,6 @@ impl LightSwitches {
             night_traced: on("SOMNIUM_NIGHT_TRACED"),
             fog_traced: on("SOMNIUM_FOG_TRACED") || on("SOMNIUM_FOG_TRACED_FAR"),
             fog_sky_traced: on("SOMNIUM_FOG_SKY_TRACED"),
-            gi_sky_cap: float("SOMNIUM_GI_SKY_CAP", d.gi_sky_cap, |v| (0.5..=16.0).contains(&v)),
             sun_clip: on("SOMNIUM_SUN_CLIP"),
             gi_bounce_frames: std::env::var("SOMNIUM_GI_BOUNCE_FRAMES").ok().map(|_| float("SOMNIUM_GI_BOUNCE_FRAMES", 32.0, |v| (1.0..=256.0).contains(&v))),
             gi_speck_step: float("SOMNIUM_GI_SPECK_STEP", d.gi_speck_step as f32, |v| v.fract() == 0.0 && (1.0..=4.0).contains(&v)) as u32,
@@ -232,6 +266,10 @@ impl LightSwitches {
             impostor_crown_shade: float("SOMNIUM_IMPOSTOR_CROWN_SHADE", d.impostor_crown_shade, |v| (0.0..=4.0).contains(&v)),
             steady_streaks: on("SOMNIUM_STEADY_STREAKS"),
             living_faces: on("SOMNIUM_LIVING_FACES"),
+            body_march: on("SOMNIUM_BODY_MARCH"),
+            dry_ground: on("SOMNIUM_DRY_GROUND"),
+            impostor_crown_sky: on("SOMNIUM_IMPOSTOR_CROWN_SKY"),
+            room_mirror: on("SOMNIUM_ROOM_MIRROR"),
             cloud_haze: on("SOMNIUM_CLOUD_HAZE"),
             heap_underside: on("SOMNIUM_HEAP_UNDERSIDE"),
             wet_shore: float("SOMNIUM_WET_SHORE", d.wet_shore, |v| (0.0..=1.0).contains(&v)),
@@ -246,6 +284,11 @@ impl LightSwitches {
             night_fill: float("SOMNIUM_NIGHT_FILL", d.night_fill, |v| (0.0..=16.0).contains(&v)),
             cliff_true: on("SOMNIUM_CLIFF_TRUE"),
             from_eye: on("SOMNIUM_FROM_EYE"),
+            sun_close: on("SOMNIUM_SUN_CLOSE"),
+            lamp_memory: std::env::var("SOMNIUM_LAMP_MEMORY").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            gi_second_bounce: float("SOMNIUM_GI_SECOND_BOUNCE", d.gi_second_bounce, |v| (0.0..=1.0).contains(&v)),
+            lamp_soft: float("SOMNIUM_LAMP_SOFT", d.lamp_soft, |v| (0.0..=1.0).contains(&v)),
+            local_exposure: float("SOMNIUM_LOCAL_EXPOSURE", d.local_exposure, |v| (0.0..=1.0).contains(&v)),
         }
     }
 
@@ -259,17 +302,17 @@ impl LightSwitches {
         let d = Self::default();
         self.mie_scale != d.mie_scale || self.mie_g != d.mie_g || self.gi_hit_sky != d.gi_hit_sky || self.gtao_rgba16f
             || self.gi_sky_traced || self.gi_contact || self.night_traced
-            || self.fog_traced || self.fog_sky_traced || self.gi_sky_cap != d.gi_sky_cap
+            || self.fog_traced || self.fog_sky_traced
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
-            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.living_faces || self.cloud_haze || self.heap_underside
-            || self.shore() || self.from_eye || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
+            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.living_faces || self.body_march || self.dry_ground || self.impostor_crown_sky || self.room_mirror || self.cloud_haze || self.heap_underside
+            || self.shore() || self.from_eye || self.sun_close || self.lamp_memory > 0 || self.gi_second_bounce > 0.0 || self.lamp_soft > 0.0 || self.local_exposure > 0.0 || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_sky_cap {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} living_faces {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} from_eye {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {} soft_puffs {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} living_faces {} body_march {} dry_ground {} impostor_crown_sky {} room_mirror {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} from_eye {} sun_close {} lamp_memory {} gi_second_bounce {} lamp_soft {} local_exposure {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {} soft_puffs {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -282,7 +325,6 @@ impl LightSwitches {
             self.night_traced,
             self.fog_traced,
             self.fog_sky_traced,
-            self.gi_sky_cap,
             self.gi_bounce_frames,
             self.gi_speck_step,
             self.gi_firefly_ratio,
@@ -294,6 +336,10 @@ impl LightSwitches {
             self.impostor_crown_shade,
             self.steady_streaks,
             self.living_faces,
+            self.body_march,
+            self.dry_ground,
+            self.impostor_crown_sky,
+            self.room_mirror,
             self.cloud_haze,
             self.heap_underside,
             self.wet_shore,
@@ -301,6 +347,11 @@ impl LightSwitches {
             self.day_flames,
             self.cliff_true,
             self.from_eye,
+            self.sun_close,
+            self.lamp_memory,
+            self.gi_second_bounce,
+            self.lamp_soft,
+            self.local_exposure,
             self.smoke_by_night,
             self.night_fill,
             self.smoke_roofed,
@@ -347,22 +398,28 @@ impl LightSwitches {
             (self.impostor_leaf_fresnel, IMPOSTOR_LEAF_FRESNEL),
             (self.steady_streaks, STEADY_STREAKS),
             (self.living_faces, LIVING_FACES),
+            (self.body_march, BODY_MARCH),
+            (self.dry_ground, DRY_GROUND),
+            (self.impostor_crown_sky, IMPOSTOR_CROWN_SKY),
+            (self.room_mirror, ROOM_MIRROR),
             (self.cloud_haze, CLOUD_HAZE),
             (self.heap_underside, HEAP_UNDERSIDE),
             (self.cliff_true, CLIFF_TRUE),
             (self.from_eye, FROM_EYE),
+            (self.sun_close, SUN_CLOSE),
         ] {
             if on {
                 out = out.replace(line, &line.replace("false", "true"));
             }
         }
-        if self.gi_sky_cap != d.gi_sky_cap {
-            out = out.replace(GI_SKY_WEIGHT_CAP, &format!("const GI_SKY_WEIGHT_CAP: f32 = {:?};", self.gi_sky_cap));
+        if self.lamp_memory > 0 {
+            out = out.replace(LAMP_MEMORY, &format!("const LAMP_MEMORY: u32 = {}u;", self.lamp_memory));
         }
         if self.impostor_crown_shade != d.impostor_crown_shade {
             out = out.replace(IMPOSTOR_CROWN_SHADE, &format!("const IMPOSTOR_CROWN_SHADE: f32 = {:?};", self.impostor_crown_shade));
         }
-        for (value, name, line) in [(self.wet_shore, "WET_SHORE", WET_SHORE), (self.water_nets, "WATER_NETS", WATER_NETS), (self.day_flames, "DAY_FLAMES", DAY_FLAMES), (self.night_fill, "NIGHT_FILL", NIGHT_FILL)] {
+        for (value, name, line) in [(self.wet_shore, "WET_SHORE", WET_SHORE), (self.water_nets, "WATER_NETS", WATER_NETS), (self.day_flames, "DAY_FLAMES", DAY_FLAMES), (self.night_fill, "NIGHT_FILL", NIGHT_FILL),
+            (self.gi_second_bounce, "GI_SECOND_BOUNCE", GI_SECOND_BOUNCE), (self.lamp_soft, "LAMP_SOFT", LAMP_SOFT), (self.local_exposure, "LOCAL_EXPOSURE", LOCAL_EXPOSURE)] {
             if value > 0.0 {
                 out = out.replace(line, &format!("const {name}: f32 = {value:?};"));
             }
@@ -421,7 +478,6 @@ mod tests {
         assert_eq!(SHADING.matches(NIGHT_TRACED).count(), 1);
         assert_eq!(VOLUMETRIC.matches(FOG_SUN_TRACED).count(), 1);
         assert_eq!(VOLUMETRIC.matches(FOG_SKY_TRACED).count(), 1);
-        assert_eq!(RESTIR_GI.matches(GI_SKY_WEIGHT_CAP).count(), 1);
         assert_eq!(GI_ACCUMULATE.matches(SPECK_STEP).count(), 1);
         assert_eq!(GI_ACCUMULATE.matches(FIREFLY_RATIO).count(), 1);
         assert_eq!(RESTIR_GI.matches(GI_PLANE_TEST).count(), 1);
@@ -432,6 +488,10 @@ mod tests {
         assert_eq!(SHADING.matches(IMPOSTOR_CROWN_SHADE).count(), 1);
         assert_eq!(SHADING.matches(STEADY_STREAKS).count(), 1);
         assert_eq!(SHADING.matches(LIVING_FACES).count(), 1);
+        assert_eq!(SHADING.matches(BODY_MARCH).count(), 1);
+        assert_eq!(include_str!("shaders/brdf.wgsl").matches(DRY_GROUND).count(), 1);
+        assert_eq!(SHADING.matches(ROOM_MIRROR).count(), 1);
+        assert_eq!(SHADING.matches(IMPOSTOR_CROWN_SKY).count(), 1);
         assert_eq!(CLOUDS.matches(CLOUD_HAZE).count(), 1);
         assert_eq!(CLOUDS.matches(HEAP_UNDERSIDE).count(), 1);
         assert_eq!(WATER.matches(WET_SHORE).count(), 1);
@@ -441,6 +501,11 @@ mod tests {
         assert_eq!(include_str!("shaders/particle.wgsl").matches(SOFT_PUFFS).count(), 1);
         assert_eq!(include_str!("shaders/hiz_read.wgsl").matches(HIZ_WHOLE).count(), 1);
         assert_eq!(SHADING.matches(NIGHT_FILL).count(), 1);
+        assert_eq!(include_str!("shaders/restir_di.wgsl").matches(SUN_CLOSE).count(), 1);
+        assert_eq!(SHADING.matches(LAMP_MEMORY).count(), 1);
+        assert_eq!(SHADING.matches(LAMP_SOFT).count(), 1);
+        assert_eq!(POSTPROCESS.matches(LOCAL_EXPOSURE).count(), 1);
+        assert_eq!(RESTIR_GI.matches(GI_SECOND_BOUNCE).count(), 1);
         for (name, text) in [("shading", SHADING), ("visibility", include_str!("shaders/visibility.wgsl")),
             ("velocity", include_str!("shaders/velocity.wgsl")), ("transparent", include_str!("shaders/transparent.wgsl"))] {
             assert_eq!(text.matches(FROM_EYE).count(), 1, "{name}");
@@ -472,7 +537,6 @@ mod tests {
             night_traced: true,
             fog_traced: true,
             fog_sky_traced: true,
-            gi_sky_cap: 2.0,
             gi_speck_step: 3,
             gi_firefly_ratio: 4.0,
             gi_plane_test: true,
@@ -480,6 +544,10 @@ mod tests {
             fog_traced_far: true,
             steady_streaks: true,
             living_faces: true,
+            body_march: true,
+            dry_ground: true,
+            impostor_crown_sky: true,
+            room_mirror: true,
             cloud_haze: true,
             heap_underside: true,
             wet_shore: 0.8,
@@ -492,7 +560,7 @@ mod tests {
         let clouds = lit.tune("clouds.wgsl", CLOUDS);
         assert!(clouds.contains("const CLOUD_HAZE: bool = true;") && clouds.contains("const HEAP_UNDERSIDE: bool = true;"));
         let gi = lit.tune("restir_gi.wgsl", RESTIR_GI);
-        assert!(gi.contains("const GI_SKY_TRACED: bool = true;") && gi.contains("const GI_SKY_WEIGHT_CAP: f32 = 2.0;"));
+        assert!(gi.contains("const GI_SKY_TRACED: bool = true;"));
         assert!(gi.contains("const GI_PLANE_TEST: bool = true;"));
         let acc = lit.tune("gi_accumulate.wgsl", GI_ACCUMULATE);
         assert!(acc.contains("const SPECK_STEP: i32 = 3;") && acc.contains("const FIREFLY_RATIO: f32 = 4.0;"));
