@@ -1750,6 +1750,134 @@ fn terrain_far_detail_band(
     out.grad = ts_to_surfgrad(s.normal_ts, tangent, bitangent) * weight;
     return out;
 }
+
+/// The rail past 2 (`SOMNIUM_TERRAIN_FAR_DETAIL=3`, 31 Dec 2026): one scan size for every distance instead of the two
+/// fixed bands. The far colour's texels are metres wide and the scan's own a few millimetres, so between them a slope
+/// was one smooth colour from 25 m out ("plaster"), and the bands, read at two fixed scales off the strongest layer
+/// alone, stood as hard speckle with an edge where another layer took over (refused for build 23).
+const FAR_GAP: f32 = 2.5;
+/// How much of a scan's contrast (its ratio to its own mean, in the blend's sqrt space) is kept, and its limits.
+const FAR_GAP_CONTRAST: f32 = 0.7;
+const FAR_GAP_RATIO: vec2<f32> = vec2<f32>(0.72, 1.28);
+const FAR_GAP_SLOPE: f32 = 0.8;
+
+/// `layer`'s own scan at the two sizes, each four times the last, whose texels lie either side of a pixel's footprint,
+/// mixed so that neither ever comes or goes at a step: its lightness against its own mean, its occlusion and its slope
+/// along `at`'s two axes. Each size is turned against the one before it, so their repeats never fall together.
+fn terrain_far_gap_layer(
+    tm: TerrainMaterial, terrain_index: u32, layer: u32, at: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>,
+) -> vec4<f32> {
+    let map = terrain_layer_albedo_map(tm, terrain_index, layer);
+    if map < 0 {
+        return vec4<f32>(1.0, 1.0, 0.0, 0.0);
+    }
+    let tiling = terrain_layer_tiling(tm, terrain_index, layer);
+    let texels = tiling * f32(textureDimensions(textures[map], 0).x);
+    let foot = sqrt(max(length(ddx) * length(ddy), 1e-8));
+    // Half a step up: the finer size's texels are at most twice under the pixel, the coarser's at most twice over it.
+    let level = max(0.5 * log2(max(foot * texels, 1.0)) - 0.5, 0.0);
+    let whole = floor(level);
+    // One size alone for half of all footprints (either's texels are still under the pixel there): half the reads.
+    let coarser = smoothstep(0.25, 0.75, level - whole);
+    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let mean = max(dot(terrain_layer_fallback_albedo(tm, terrain_index, layer), lum), 1e-3);
+    var out = vec4<f32>(0.0);
+    for (var i = 0u; i < 2u; i = i + 1u) {
+        let k = whole + f32(i);
+        let share = select(1.0 - coarser, coarser, i == 1u);
+        if share <= 0.0 {
+            continue;
+        }
+        let turn = vec2<f32>(cos(k * 0.9), sin(k * 0.9));
+        let across = vec2<f32>(turn.x, -turn.y);
+        let along = vec2<f32>(turn.y, turn.x);
+        let scale = tiling * exp2(-2.0 * k);
+        let s = terrain_sample_layer(
+            tm, terrain_index, layer,
+            vec2<f32>(dot(across, at), dot(along, at)) * scale,
+            vec2<f32>(dot(across, ddx), dot(along, ddx)) * scale,
+            vec2<f32>(dot(across, ddy), dot(along, ddy)) * scale, false);
+        let ratio = sqrt(max(dot(s.albedo, lum), 1e-4) / mean);
+        // A scan's normals stand with their second axis up the picture, against v (`terrain_stable_tangent`'s frame).
+        let slope = across * s.normal_ts.x - along * s.normal_ts.y;
+        out += vec4<f32>(ratio, s.occlusion, slope) * share;
+    }
+    return out;
+}
+
+/// The detail between the far colour's texels and a pixel, from the scans of a pixel's two strongest layers (`ground`;
+/// `share` is the second's part of the two, at most a half) and, on a steep face, of its walls' (`wall`), laid on it
+/// from the side: read from above, a scan stands in stripes down a cliff. `at` is terrain-local, the steps its x and z.
+fn terrain_far_gap(
+    tm: TerrainMaterial,
+    terrain_index: u32,
+    ground: vec2<u32>,
+    wall: vec2<u32>,
+    share: f32,
+    at: vec3<f32>,
+    xz_ddx: vec2<f32>,
+    xz_ddy: vec2<f32>,
+    n: vec3<f32>,
+    weight: f32,
+) -> TerrainFarDetail {
+    var out = TerrainFarDetail(1.0, 1.0, vec3<f32>(0.0));
+    if weight <= 0.0 {
+        return out;
+    }
+    // The height's steps along the pixel, from the plane the face lies in.
+    let up = select(-1.0, 1.0, n.y >= 0.0) * max(abs(n.y), 0.1);
+    let ddx = vec3<f32>(xz_ddx.x, -dot(n.xz, xz_ddx) / up, xz_ddx.y);
+    let ddy = vec3<f32>(xz_ddy.x, -dot(n.xz, xz_ddy) / up, xz_ddy.y);
+    let steep = smoothstep(0.3, 0.5, 1.0 - abs(n.y));
+    let faces_x = smoothstep(0.35, 0.65, n.x * n.x / max(n.x * n.x + n.z * n.z, 1e-6));
+    let planes = vec3<f32>(1.0 - steep, steep * faces_x, steep * (1.0 - faces_x));
+    // Nothing at a quarter, half at a half: the two change places there without an edge.
+    let t = smoothstep(0.25, 0.75, share);
+    var seen = vec2<f32>(0.0);
+    var slope = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let part = planes[i];
+        if part < 0.01 {
+            continue;
+        }
+        var q = at.xz;
+        var qx = ddx.xz;
+        var qy = ddy.xz;
+        var layers = ground;
+        if i == 1u {
+            q = at.zy;
+            qx = ddx.zy;
+            qy = ddy.zy;
+            layers = wall;
+        } else if i == 2u {
+            q = at.xy;
+            qx = ddx.xy;
+            qy = ddy.xy;
+            layers = wall;
+        }
+        var d = terrain_far_gap_layer(tm, terrain_index, layers.x, q, qx, qy);
+        if t > 0.0 && layers.x != layers.y {
+            d = mix(d, terrain_far_gap_layer(tm, terrain_index, layers.y, q, qx, qy), t);
+        }
+        seen += d.xy * part;
+        if i == 0u {
+            slope += vec3<f32>(d.z, 0.0, d.w) * part;
+        } else if i == 1u {
+            slope += vec3<f32>(0.0, d.w, d.z) * part;
+        } else {
+            slope += vec3<f32>(d.z, d.w, 0.0) * part;
+        }
+    }
+    // A pixel metres wide sees patches, not stones: less of them.
+    let foot = sqrt(max(length(ddx) * length(ddy), 1e-8));
+    let w = weight * mix(1.0, 0.6, smoothstep(0.5, 3.0, foot));
+    let ratio = clamp(1.0 + (seen.x - 1.0) * FAR_GAP_CONTRAST, FAR_GAP_RATIO.x, FAR_GAP_RATIO.y);
+    out.albedo_gain = mix(1.0, ratio, w);
+    out.occlusion = mix(1.0, seen.y, w);
+    let along_ground = (slope - n * dot(slope, n)) * (w * FAR_GAP_SLOPE);
+    out.grad = along_ground / sqrt(max(1.0 - dot(along_ground, along_ground), 0.5));
+    return out;
+}
 //!endif
 
 fn evaluate_terrain_material(
@@ -1950,7 +2078,7 @@ fn evaluate_terrain_material(
     // is tested first and is uniform, as hex and POM are: off skips the reads.
 //!if TERRAIN_FAR_DETAIL
     var far_grad = vec3<f32>(0.0);
-    if tm.strata.w > 0.0 {
+    if tm.strata.w > 0.0 && tm.strata.w < FAR_GAP {
         let far_level = far_detail_level(geo_normal);
         let near_band = terrain_far_detail_band(
             tm, terrain_index, selected[0], local_xz, world_ddx, world_ddy, hex, tangent, bitangent,
@@ -2011,6 +2139,20 @@ fn evaluate_terrain_material(
         let cliff_grad = ts_to_surfgrad(normalize(cliff.normal_ts), tangent, bitangent);
         surfgrad = mix(surfgrad, cliff_grad, cliff_blend);
     }
+//!if TERRAIN_FAR_DETAIL
+    // After the wall: far off, its own projected scan is as far under a pixel as the ground's.
+    if tm.strata.w > FAR_GAP {
+        let gap = terrain_far_gap(
+            tm, terrain_index, vec2<u32>(selected[ia], selected[ib]),
+            vec2<u32>(wall_layer, terrain_wall_layer(tm, selected[ib])), sel_w[ib] / max(sel_w[ia] + sel_w[ib], 1e-4),
+            vec3<f32>(terrain_xz.x, world_pos.y, terrain_xz.y), world_ddx, world_ddy, geo_normal,
+            terrain_macro_fade(world_pos));
+        taps += 8u;
+        albedo = albedo * (gap.albedo_gain * gap.albedo_gain);
+        occlusion = occlusion * gap.occlusion;
+        far_grad = gap.grad;
+    }
+//!endif
 
     var moisture = 0.0;
     for (var s = 0u; s < 4u; s = s + 1u) {
@@ -2049,7 +2191,7 @@ fn evaluate_terrain_material(
     out.normal = resolve_surfgrad(geo_normal, surfgrad);
     // A wall wears its own projected rock, which the far colour never replaced.
 //!if TERRAIN_FAR_DETAIL
-    out.far_grad = far_grad * (1.0 - cliff_blend);
+    out.far_grad = far_grad * select(1.0 - cliff_blend, 1.0, tm.strata.w > FAR_GAP);
 //!endif
     return out;
 }

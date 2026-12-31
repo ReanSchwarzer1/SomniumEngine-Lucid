@@ -1718,7 +1718,7 @@ fn far_ground_steep(geo_normal: vec3<f32>) -> f32 {
 // index; a stand-in that names its ground set and carries its strongest layer is the real fix, if this wins its pair.
 fn apply_far_ground_detail(
     surface: ptr<function, Surface>, base: vec3<f32>, far_xz: vec2<f32>, far_ddx: vec2<f32>, far_ddy: vec2<f32>,
-    distance: f32, geo_normal: vec3<f32>,
+    distance: f32, geo_normal: vec3<f32>, height: f32,
 ) {
     let rail = terrain_materials[0].strata.w;
     if rail <= 1.0 {
@@ -1743,6 +1743,16 @@ fn apply_far_ground_detail(
         }
     }
     if nearest > 1.0e8 {
+        return;
+    }
+    if rail > FAR_GAP {
+        let pair = vec2<u32>(layer, layer);
+        let gap = terrain_far_gap(
+            terrain_materials[0], 0u, pair, pair, 0.0, vec3<f32>(far_xz.x, height, far_xz.y), far_ddx, far_ddy,
+            geo_normal, 1.0);
+        (*surface).albedo = (*surface).albedo * (gap.albedo_gain * gap.albedo_gain);
+        (*surface).occlusion = (*surface).occlusion * gap.occlusion;
+        (*surface).normal = resolve_surfgrad((*surface).normal, gap.grad);
         return;
     }
     let tiling = terrain_materials[0].layer_tiling[layer / 4u][layer % 4u] * FAR_DETAIL_SCALE.y;
@@ -3592,6 +3602,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             far_steep_albedo = textureSampleLevel(textures[material.albedo_map], default_sampler, uv, 3.0).rgb;
         }
     }
+//!if DEEP_SNOW
+    // A far map says itself where snow lies if its alpha is not full: a map without one is 1 in its last level.
+    let far_paints_snow = (material.flags & 64u) != 0u && material.albedo_map >= 0
+        && textureSampleLevel(textures[material.albedo_map], default_sampler, uv, 15.0).a < 0.9;
+//!endif
     if material.albedo_map >= 0 {
         if detiled {
             let a = textureSampleGrad(textures[material.albedo_map], default_sampler, dt.a, uv_ddx, uv_ddy).rgb;
@@ -3603,10 +3618,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 textures[material.albedo_map], default_sampler, uv, uv_ddx, uv_ddy);
             surface.albedo *= mix(texel.rgb, far_steep_albedo, far_steep);
             skin *= texel.a;
+//!if DEEP_SNOW
+            if far_paints_snow { snow_painted = texel.a; }
+//!endif
         } else {
             let texel = textureSample(textures[material.albedo_map], default_sampler, uv);
             surface.albedo *= mix(texel.rgb, far_steep_albedo, far_steep);
             skin *= texel.a;
+//!if DEEP_SNOW
+            if far_paints_snow { snow_painted = texel.a; }
+//!endif
         }
     }
     surface.albedo *= interior_shade;
@@ -3775,7 +3796,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // In the tiles' own coordinates (`terrain_xz`), so a scan lies where the tile beside it laid it.
             let far_xz = hit_point.xz - terrain_materials[0].terrain_origin;
             apply_far_ground_detail(&surface, far_base, far_xz, dpdx(far_xz), dpdy(far_xz),
-                length(hit_point - view.camera_pos), geo_normal);
+                length(hit_point - view.camera_pos), geo_normal, hit_point.y);
         }
 //!endif
     }

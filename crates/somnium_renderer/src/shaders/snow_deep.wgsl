@@ -104,6 +104,10 @@ fn snow_fallen(world: vec3<f32>) -> f32 {
 /// `snow_deep`'s answer for this pixel, below 0 before it is asked: a card asks twice, at the one point the pixel shows.
 var<private> snow_known: f32 = -1.0;
 
+/// How much of this place the far map itself lays in snow (its alpha), 0..1; below 0: it does not say, and the surface's
+/// direction decides (`snow_ground_cover`).
+var<private> snow_painted: f32 = -1.0;
+
 /// How far the ground stands in winter, 0..1: 0 wherever neither the map nor the weather's cover holds.
 fn snow_deep(world: vec3<f32>) -> f32 {
     if snow_known >= 0.0 {
@@ -250,13 +254,24 @@ fn snow_ground_cover(world: vec3<f32>, geo_n: vec3<f32>, shading_n: vec3<f32>, f
         h += (snow_streaks(world.xz, fall, 9.0, 60.0) - 0.5) * 0.30 * snow_fade(footprint, 9.0) * on_slope;
         h += (snow_streaks(world.xz, fall, 47.0, 260.0) - 0.5) * 0.34 * snow_fade(footprint, 47.0) * on_slope;
     }
-    let soft = mix(0.045, 0.10, smoothstep(0.2, 3.0, footprint));
+    // With the ground's own relief under it (`FAR_GAP`) the edge is drawn by that, not by a blur.
+    let relief = terrain_materials[0].strata.w > FAR_GAP;
+    let soft = mix(0.045, select(0.10, 0.06, relief), smoothstep(0.2, 3.0, footprint));
     let lies = smoothstep(0.52 - soft, 0.52 + soft, h);
     // Blown snow in the cracks of a face: up to a third of it, none on what hangs over.
     let speck = snow_noise(q * vec2<f32>(1.0, 0.7), 0.6) * 0.6 + snow_noise(q, 0.16) * 0.4;
     let near = snow_fade(footprint, 0.6);
-    let dusted = mix(0.13, smoothstep(0.56, 0.7, speck + 0.25 * (shading_n.y - geo_n.y)) * 0.8, near) * smoothstep(0.0, 0.35, h);
+    let far_dust = select(0.13, mix(0.13, 0.05, smoothstep(1.0, 3.0, footprint)), relief);
+    let dusted = mix(far_dust, smoothstep(0.56, 0.7, speck + 0.25 * (shading_n.y - geo_n.y)) * 0.8, near) * smoothstep(0.0, 0.35, h);
     return max(lies, dusted);
+}
+
+/// The same from the share a far map lays there: all, none, and between them the edge broken up at the sizes a pixel holds.
+fn snow_ground_painted(world: vec3<f32>, footprint: f32) -> f32 {
+    let q = world.xz + world.y * vec2<f32>(0.61, -0.43);
+    let grain = (snow_noise(q, 4.3) - 0.5) * snow_fade(footprint, 4.3) + (snow_noise(q, 1.1) - 0.5) * snow_fade(footprint, 1.1);
+    let w = mix(0.12, 0.5, smoothstep(1.0, 4.0, footprint));
+    return smoothstep(0.5 - w, 0.5 + w, snow_painted + 0.5 * grain);
 }
 
 /// How far the ground here is a way that feet and wheels keep open, 0..1, from the terrain's three strongest layers (their
@@ -758,6 +773,9 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
 
     if ground || far_ground {
         var amount = snow_ground_cover(world, geo_n, s.normal, footprint);
+        if far_ground && snow_painted >= 0.0 {
+            amount = snow_ground_painted(world, footprint);
+        }
         if ground && geo_n.y > 0.5 && amount > 0.0 {
             // Under a roof, a bridge or a gallery the ground is bare, dusted where the wind drives snow in.
             let open = snow_open(world + vec3<f32>(0.0, 0.03, 0.0), 0.3, dist);
@@ -796,7 +814,12 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
         let skin = snow_skin(world.xz, footprint, select(1.0, 1.7, dry)) * smoothstep(0.55, 0.85, geo_n.y) * (1.0 - 0.6 * thin) + lane.slope
             - bank.xy * 0.75 + print.xy;
         // What lies under still swells through it a little: a rut, a kerb, a stone.
-        let under = normalize(mix(geo_n, s.normal, 0.18 + 0.2 * thin + select(0.0, 0.30 * (1.0 - bank.z), dry)));
+        var shows = 0.18 + 0.2 * thin + select(0.0, 0.30 * (1.0 - bank.z), dry);
+        if far_ground && terrain_materials[0].strata.w > FAR_GAP {
+            // Far ground's normal is the land's own relief, not the grain that snow fills.
+            shows = max(shows, 0.85);
+        }
+        let under = normalize(mix(geo_n, s.normal, shows));
         s = snow_lay(s, amount, normalize(under - vec3<f32>(skin.x, 0.0, skin.y)), 0.0);
         let packed = mix(mix(vec3<f32>(0.66, 0.66, 0.655), snow_params.p6.rgb * 0.8, snow_dye), mix(wet, SNOW_SLUSH, damp), lane.dirt * 0.62)
             * (1.0 - 0.36 * lane.hollow);

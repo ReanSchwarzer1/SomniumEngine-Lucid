@@ -80,9 +80,10 @@ fn env_strength(name: &str, default: f32) -> f32 {
 /// The far-detail rail from `SOMNIUM_TERRAIN_FAR_DETAIL`'s value (`terrain_far_detail_band` in WGSL, carried in
 /// `GpuTerrainMaterial::strata[3]`): unset, 0 or unparseable is off and the shader skips its reads; up to 1 scales the
 /// first band (the strongest layer read again at 0.27 of its tiling, in over 40-160 m); 1 to 2 brings in the second
-/// (0.073 of the tiling, 350-900 m).
+/// (0.073 of the tiling, 350-900 m). 3 is neither band but one size of the scan for every distance, its texels kept at
+/// the pixel's own footprint (`terrain_far_gap`), on the tiles and past them.
 fn far_detail_rail(value: Option<&str>) -> f32 {
-    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 2.0))
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(0.0, |v| if v >= 3.0 { 3.0 } else { v.clamp(0.0, 2.0) })
 }
 
 /// [`far_detail_rail`] of the environment, read once: `gpu_material` runs per terrain per frame.
@@ -2859,7 +2860,9 @@ mod tests {
         }
         assert_eq!(far_detail_rail(Some(" 1 ")), 1.0);
         assert_eq!(far_detail_rail(Some("1.5")), 1.5);
-        assert_eq!(far_detail_rail(Some("9")), 2.0);
+        assert_eq!(far_detail_rail(Some("2.9")), 2.0);
+        assert_eq!(far_detail_rail(Some("3")), 3.0);
+        assert_eq!(far_detail_rail(Some("9")), 3.0);
     }
 
     /// The Vela Canyon's rim chunk (heights 425..828 m, 128 m wide) from an eye on its edge at 829 m, and a level
