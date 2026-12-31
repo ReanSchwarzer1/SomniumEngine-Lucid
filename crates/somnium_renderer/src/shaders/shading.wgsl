@@ -1707,6 +1707,12 @@ fn far_ground_steep(geo_normal: vec3<f32>) -> f32 {
 }
 
 //!if TERRAIN_FAR_DETAIL
+/// How much of the scans' slope the far ground keeps in the sun's light: where the ground itself lies nearly edge on to it, a
+/// slope of a few degrees flips a fleck between lit and black, and a hill reads as pressed leather. It darkens there, no more.
+fn far_gap_tilt(ground: vec3<f32>) -> f32 {
+    return mix(0.33, 1.0, smoothstep(0.10, 0.45, dot(ground, normalize(light.direction))));
+}
+
 /// `SOMNIUM_FAR_GROUND_DETAIL=1` (`shading_mode` bit 4096; 17 Dec 2026), with the terrain's far-detail rail at 2:
 /// far ground wears the tiles' second band of far detail (`terrain_far_detail_band`), so the grain the tiles carry
 /// to their edge at 800 m does not stop at a line there. A stand-in has no splat: of the first terrain material's
@@ -1752,7 +1758,7 @@ fn apply_far_ground_detail(
             geo_normal, 1.0);
         (*surface).albedo = (*surface).albedo * (gap.albedo_gain * gap.albedo_gain);
         (*surface).occlusion = (*surface).occlusion * gap.occlusion;
-        (*surface).normal = resolve_surfgrad((*surface).normal, gap.grad);
+        (*surface).normal = resolve_surfgrad((*surface).normal, gap.grad * far_gap_tilt((*surface).normal));
         return;
     }
     let tiling = terrain_materials[0].layer_tiling[layer / 4u][layer % 4u] * FAR_DETAIL_SCALE.y;
@@ -3984,7 +3990,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // `relief_takeover` that is the relief normal, which knows nothing under a metre. Skipped whole with the
         // rail off, so the old path's normal is not even renormalised.
         if terrain_materials[tm_idx].strata.w > 0.0 {
-            surface.normal = resolve_surfgrad(surface.normal, terrain.far_grad);
+            let tilt = select(1.0, far_gap_tilt(surface.normal), terrain_materials[tm_idx].strata.w > FAR_GAP);
+            surface.normal = resolve_surfgrad(surface.normal, terrain.far_grad * tilt);
         }
 //!endif
 
