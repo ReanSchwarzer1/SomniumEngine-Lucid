@@ -11,10 +11,11 @@ use std::collections::HashMap;
 /// wgpu texture_id reserved for the font atlas (DrawCommand.texture_id = Some(this)).
 pub const FONT_ATLAS_TEXTURE_ID: u32 = 0;
 
-/// Atlas texture dimensions — 1024² so a bundled Inter at several sizes fits
-/// (Phase 26-A; was 512² when the editor only used Segoe at 12 px).
-pub const ATLAS_WIDTH: u32 = 1024;
-pub const ATLAS_HEIGHT: u32 = 1024;
+/// Atlas texture dimensions — 2048²: a game's pages set titles at 60 px and
+/// more, and 1024² ran full in play (30 Dec 2026). A sheet that does run full
+/// is emptied at the start of the next frame ([`FontAtlas::refill_if_full`]).
+pub const ATLAS_WIDTH: u32 = 2048;
+pub const ATLAS_HEIGHT: u32 = 2048;
 
 /// Hash key for a cached glyph entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -87,6 +88,8 @@ pub struct FontAtlas {
     pub height: u32,
     /// Set when pixels are modified; UiPass should upload the texture and clear this flag.
     pub dirty: bool,
+    /// The rows changed since the last upload; empty with `dirty` set = all.
+    dirty_rows: std::ops::Range<u32>,
 
     shapes: std::sync::Mutex<ShapeCache>,
     fonts: Vec<fontdue::Font>,
@@ -157,6 +160,7 @@ impl FontAtlas {
             width: ATLAS_WIDTH,
             height: ATLAS_HEIGHT,
             dirty: false,
+            dirty_rows: 0..0,
             shapes: std::sync::Mutex::new(ShapeCache::default()),
             fonts: Vec::new(),
             font_bytes: Vec::new(),
@@ -363,15 +367,40 @@ impl FontAtlas {
         let scale = scale.clamp(0.5, 4.0);
         if (scale - self.render_scale).abs() > 0.01 {
             self.render_scale = scale;
-            self.glyphs.clear();
-            self.pixels.fill(0);
-            self.cursor_x = 1;
-            self.cursor_y = 1;
-            self.row_height = 0;
-            self.atlas_full = false;
-            self.packed_px = 0;
-            self.dirty = true;
+            self.empty();
         }
+    }
+
+    /// Forget every glyph; each is rasterized again when it is next drawn.
+    fn empty(&mut self) {
+        self.glyphs.clear();
+        self.pixels.fill(0);
+        self.cursor_x = 1;
+        self.cursor_y = 1;
+        self.row_height = 0;
+        self.atlas_full = false;
+        self.packed_px = 0;
+        self.dirty = true;
+        self.dirty_rows = 0..self.height;
+    }
+
+    /// Start afresh if a glyph was refused. Only between frames: geometry
+    /// already pushed holds the old places on the sheet.
+    // ponytail: the whole sheet goes at once; evict by last use if one frame's
+    // text ever needs more than a sheet (it would then be filled every frame).
+    pub fn refill_if_full(&mut self) {
+        if self.atlas_full {
+            self.empty();
+        }
+    }
+
+    /// The rows to upload, if any changed; the caller uploads them now.
+    pub fn take_dirty_rows(&mut self) -> Option<std::ops::Range<u32>> {
+        if !std::mem::take(&mut self.dirty) {
+            return None;
+        }
+        let rows = std::mem::replace(&mut self.dirty_rows, 0..0);
+        Some(if rows.is_empty() { 0..self.height } else { rows })
     }
 
     /// Fraction of the atlas consumed by packed glyph bitmaps, 0..1.
@@ -500,7 +529,7 @@ impl FontAtlas {
                 tracing::warn!(
                     cached_glyphs = self.glyphs.len(),
                     utilization = self.utilization(),
-                    "font atlas exhausted; further glyphs will not render"
+                    "font atlas exhausted; it is filled afresh from the next frame"
                 );
             }
             return None;
@@ -537,6 +566,13 @@ impl FontAtlas {
         self.row_height = self.row_height.max(gh);
         self.cursor_x += gw + 1;
         self.packed_px += (gw as u64 + 1) * (gh as u64 + 1);
+        let rows = self.cursor_y..self.cursor_y + gh;
+        self.dirty_rows = if self.dirty_rows.is_empty() {
+            // Dirty with no rows named means all of them, and stays so.
+            if self.dirty { 0..self.height } else { rows }
+        } else {
+            self.dirty_rows.start.min(rows.start)..self.dirty_rows.end.max(rows.end)
+        };
         self.dirty = true;
         self.glyphs.insert(key, info);
         Some(info)
@@ -735,27 +771,36 @@ mod tests {
         );
         assert!(util < 0.9, "utilization {util} leaves no headroom");
 
-        // The 27-B decision, recorded as an assertion so it stays reproducible.
-        //
-        // Three-phase subpixel X positioning caches three bitmaps per glyph.
-        // At the measured 47.7% single-phase footprint that is ~143% of a 10242
-        // atlas -- it does not fit, and the failure mode is silent (a refused
-        // glyph renders as a blank advance, not an error). So 27-B ships
-        // integer-snapped glyph quads instead, which costs no extra atlas space
-        // and removes the same bilinear smear for the common case.
-        //
-        // Subpixel phases stay blocked until the atlas grows to 2048^2 or the
-        // shelf allocator learns to evict. Revisit there, not here.
-        let phases_3x = util * 3.0;
-        println!(
-            "three-phase subpixel positioning would need {:.1}%",
-            phases_3x * 100.0
-        );
-        assert!(
-            phases_3x > 1.0,
-            "three-phase subpixel positioning now fits ({:.1}%) -- revisit the              27-B decision to snap glyph quads instead",
-            phases_3x * 100.0
-        );
+        // The 27-B decision to snap glyph quads instead of caching three
+        // subpixel phases was forced by a 1024 atlas (143 % of it). At 2048 they
+        // would fit; the snapped quads stay until somebody compares the two.
+        println!("three subpixel phases would need {:.1}%", util * 300.0);
+    }
+
+    #[test]
+    fn a_full_sheet_is_filled_afresh_and_only_changed_rows_are_uploaded() {
+        let mut a = loaded();
+        assert_eq!(a.take_dirty_rows(), None);
+        a.get_or_rasterize('H', 20.0, 0).unwrap();
+        let first = a.take_dirty_rows().unwrap();
+        assert!(first.start == 1 && first.end < 40, "{first:?}");
+        assert_eq!(a.take_dirty_rows(), None, "once");
+        a.refill_if_full();
+        assert_eq!(a.cached_glyph_count(), 1, "not full: nothing is forgotten");
+        // A page whose size slides: a new size each frame, as the pause menu did.
+        let mut px = 40.0;
+        while !a.is_full() {
+            for ch in "Resume Settings Help".chars() {
+                a.get_or_rasterize(ch, px, 0);
+            }
+            px += 0.5;
+        }
+        a.refill_if_full();
+        assert!(!a.is_full() && a.cached_glyph_count() == 0);
+        assert_eq!(a.take_dirty_rows(), Some(0..ATLAS_HEIGHT));
+        for ch in "ResumSttingHelp".chars() {
+            assert!(a.get_or_rasterize(ch, px, 0).unwrap().px_w > 0.0, "{ch} is there again");
+        }
     }
 
     #[test]

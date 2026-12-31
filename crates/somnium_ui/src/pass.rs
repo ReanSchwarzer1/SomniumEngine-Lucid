@@ -656,29 +656,28 @@ impl UiPass {
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
-        // Font atlas — dirty flag cleared here so we don't re-upload next frame.
+        // Font atlas — only the rows that changed since the last upload.
         let mut atlases_changed = false;
-        if draw_ctx.font_atlas.dirty {
+        if let Some(rows) = draw_ctx.font_atlas.take_dirty_rows() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.atlas_tex,
                     mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
+                    origin: wgpu::Origin3d { x: 0, y: rows.start, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &draw_ctx.font_atlas.pixels,
+                &draw_ctx.font_atlas.pixels[(rows.start * ATLAS_WIDTH * 4) as usize..(rows.end * ATLAS_WIDTH * 4) as usize],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(ATLAS_WIDTH * 4),
-                    rows_per_image: Some(ATLAS_HEIGHT),
+                    rows_per_image: Some(rows.len() as u32),
                 },
                 wgpu::Extent3d {
                     width: ATLAS_WIDTH,
-                    height: ATLAS_HEIGHT,
+                    height: rows.len() as u32,
                     depth_or_array_layers: 1,
                 },
             );
-            draw_ctx.font_atlas.dirty = false;
             atlases_changed = true;
         }
 

@@ -418,24 +418,25 @@ impl<G: GameApp> Engine<G> {
                     return;
                 }
             };
-            let project = root.as_deref().map(crate::authoring::project::ProjectPaths::open);
             // Models that levels alone draw may wait until the eye is near enough (`SOMNIUM_LEVELS_NEAR`).
             let near = *crate::lod_group::LEVELS_NEAR;
             let mut levelled = match eye {
                 Some(eye) if near > 0.0 && drawing => cells::levelled_sources(&document, eye),
                 _ => HashMap::new(),
             };
+            let mut drawn = Vec::new();
             let needed: Vec<(PathBuf, HashSet<usize>)> = cells::sources_of(&document)
                 .into_iter()
                 .filter(|_| drawing)
                 .filter_map(|(source, parts)| {
-                    let resolved = match &project {
-                        Some(Ok(project)) => project.resolve(Path::new(&source)),
-                        Some(Err(error)) => Err(error.clone()),
+                    // Remembered by its name, for the install.
+                    let resolved = match &root {
+                        Some(root) => super::resolved_source(root, &source),
                         None => Ok(PathBuf::from(&source)),
                     };
                     // One that does not resolve is the install's to report, as a scene open would.
                     let resolved = resolved.ok()?;
+                    drawn.push(resolved.clone());
                     if levelled.contains_key(&source) && cells::names_a_flame(&resolved) {
                         levelled.remove(&source);
                     }
@@ -472,6 +473,11 @@ impl<G: GameApp> Engine<G> {
             });
             if dropped.into_inner() {
                 return;
+            }
+            // Each source's stamp, for the install to find: read there first, a source's text and some ten files' dates
+            // were 6 ms off a cold disk, and a cell of a town stopped the picture for .2 to .3 s (30 Dec 2026).
+            for source in &drawn {
+                let _ = super::import_cache::SourceStamp::read(source);
             }
             // A tile's ground: each terrain's sidecar read and its horizon and relief baked here, not on the main
             // thread. Only for a drawn world, as with the sources.

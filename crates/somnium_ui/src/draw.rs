@@ -137,7 +137,9 @@ impl DrawingContext {
 
     /// Clear per-frame geometry. Does NOT clear the atlases or the animator —
     /// glyphs, icons and in-flight tracks all persist across frames.
+    /// A font atlas that ran full starts afresh here, where no geometry holds its glyphs.
     pub fn clear(&mut self, screen_w: f32, screen_h: f32) {
+        self.font_atlas.refill_if_full();
         self.instances.clear();
         self.commands.clear();
         self.presentation_barrier = false;
