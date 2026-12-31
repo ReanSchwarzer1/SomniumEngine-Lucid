@@ -145,14 +145,17 @@ impl<G: GameApp> Engine<G> {
 
     fn check_levels(&mut self, eye: glam::Vec3) {
         let (mut restore, mut wanted, mut behind, mut late) = (Vec::new(), Vec::new(), Vec::new(), 0);
+        // With the pool nearly full nothing is kept beyond its own distance: after a jump of 160 m the old place still
+        // lay within near and keep together, and the new one was left out for want of room (1 Jan 2027).
+        let stays = *LEVELS_NEAR + if self.pool_pressed() { 0.0 } else { cells::LEVELS_KEEP };
         for (path, model) in &mut self.cell_streamer.levels {
             let out = model.out(eye);
             // Near and drawn, or far and not in: nearly all of them, told without looking the model up.
-            if (out <= *LEVELS_NEAR + cells::LEVELS_KEEP && !model.fresh) || (out > *LEVELS_NEAR && !model.held) {
+            if (out <= stays && !model.fresh) || (out > *LEVELS_NEAR && !model.held) {
                 continue;
             }
             let is_in = self.imported_uploads.contains(path);
-            if is_in && out > *LEVELS_NEAR + cells::LEVELS_KEEP {
+            if is_in && out > stays {
                 behind.push(path.clone());
             } else if is_in {
                 restore.append(&mut model.show());
