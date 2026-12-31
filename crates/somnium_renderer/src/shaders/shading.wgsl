@@ -1044,6 +1044,12 @@ const NIGHT_TRACED: bool = false;
 /// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
 const FROM_EYE: bool = false;
 
+/// `SOMNIUM_CALM_GLINTS` (light_switches.rs; lane program, 31 Dec 2026): polished metal's glint is widened by how far its
+/// normal turns from this pixel to the next (Tokuyoshi and Kaplanyan 2019, "Improved Geometric Specular Antialiasing").
+/// A blade's ground edge is narrower than a pixel: the sun caught it in one picture and missed it in the next, a row of
+/// white dots that jumped along the edge of a sword held still. Off, nothing changes.
+const CALM_GLINTS: bool = false;
+
 /// `SOMNIUM_NIGHT_FILL=<0..16>` (light_switches.rs; lane engine, 26 Dec 2026), beside NIGHT_TRACED: where the ray to the
 /// planet is blocked, the sky's light comes this many times stronger again. The ring spans the whole sky and no single
 /// ray stands for it, so walls in shadow fell to black. It goes through the traced sky's share: a closed room stays dark.
@@ -3719,6 +3725,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // TAA fights the flicker rather than resolving it.
         let len = length(tbn * source_normal);
         normal_variance = saturate(1.0 - len * len) * min(material.normal_scale * material.normal_scale, 1.0);
+    }
+
+    if CALM_GLINTS {
+        // Taken for every pixel (a derivative wants its whole quad), used on metal whose quad lies on one thing.
+        let turn_x = dpdx(surface.normal);
+        let turn_y = dpdy(surface.normal);
+        let one_thing = fwidth(f32(instance_id)) == 0.0;
+        if one_thing && surface.metallic > 0.5 {
+            // A quarter of the squared turn is a pixel's share of it, twice that the lobe's; never past 0.18.
+            normal_variance += min(0.5 * (dot(turn_x, turn_x) + dot(turn_y, turn_y)), 0.18);
+        }
     }
 
     // Widen roughness by the variance the normal map lost to mipping.
