@@ -619,7 +619,7 @@ pub struct Tactics {
 pub const SLOTS: u8 = 8;
 
 impl Tactics {
-    /// Ask to swing at `target`. Granted while fewer than `max` hold one.
+    /// Ask to swing at `target`. Granted while fewer than `max` hold one; with 0 no new one, whoever holds one goes on.
     pub fn request(
         &mut self,
         target: CombatantId,
@@ -631,7 +631,7 @@ impl Tactics {
         if holders.iter().any(|(a, _)| *a == attacker) {
             return true;
         }
-        if holders.len() < max.max(1) {
+        if holders.len() < max {
             holders.push((attacker, now));
             true
         } else {
@@ -2221,6 +2221,7 @@ mod tests {
         );
         t.release(target, CombatantId(2));
         assert!(t.request(target, CombatantId(4), 2, 0.0));
+        assert!(t.request(target, CombatantId(4), 0, 0.0) && !t.request(target, CombatantId(2), 0, 0.0), "0: no new one");
         t.update(10.0, &[], |_| true);
         assert_eq!(t.holders(target), 0, "stale tokens expire");
     }
