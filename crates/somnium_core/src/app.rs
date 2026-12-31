@@ -9906,6 +9906,12 @@ impl<G: GameApp> Engine<G> {
             self.cover_batches.begin_frame();
         }
 
+        // Per ground set: how far its cover reaches, and (with a shadow distance) the parts its cover draws. Tiles share
+        // them; made for each of a world's loaded tiles, with 1,142 cover kinds, they were 6-7 ms a frame (Sunscar,
+        // 31 Dec 2026).
+        let mut cover_reach: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+        let mut cover_parts: std::collections::HashMap<(String, u32), Vec<Option<Vec<somnium_renderer::instance_batch::BatchPart>>>> =
+            std::collections::HashMap::new();
         for (
             terrain_id,
             model,
@@ -9935,14 +9941,22 @@ impl<G: GameApp> Engine<G> {
             // Kinds generated round the camera need their meshes as painted ones do: the ones this terrain's ground
             // set grows. Every cover kind was loaded for every terrain: Sunscar has 1,142, Monargent's ground grows
             // 707 of them, and the rest were part of a minute of half-second frames after a start (11 Nov 2026).
-            let cover_kinds: Vec<u16> = self
-                .project_foliage
-                .iter()
-                .filter(|(_, e)| e.ground_cover.as_ref().is_some_and(|cover| cover.grows_on(&layer_set)))
-                .map(|(k, _)| *k)
-                .collect();
-            for kind in kinds.iter().chain(&cover_kinds) {
-                self.ensure_palette_mesh(*kind);
+            // Once a frame for each ground set, not once a tile.
+            if !cover_reach.contains_key(&layer_set) {
+                let grown: Vec<(u16, f32)> = self
+                    .project_foliage
+                    .iter()
+                    .filter_map(|(k, e)| {
+                        e.ground_cover.as_ref().filter(|cover| cover.grows_on(&layer_set)).map(|cover| (*k, cover.radius))
+                    })
+                    .collect();
+                for &(kind, _) in &grown {
+                    self.ensure_palette_mesh(kind);
+                }
+                cover_reach.insert(layer_set.clone(), grown.iter().fold(0.0_f32, |far, g| far.max(g.1)));
+            }
+            for &kind in &kinds {
+                self.ensure_palette_mesh(kind);
             }
 
             let Some(t) = self.renderer.as_ref().and_then(|r| r.terrain(terrain_id)) else {
@@ -10087,8 +10101,14 @@ impl<G: GameApp> Engine<G> {
                 t.world_height_at(camera_local.x, camera_local.z),
                 crate::ground_cover::focus_reach(),
             );
+            // A streamed tile whose ground lies past everything its set grows has no cover to make or to draw.
+            let [wide, deep] = somnium_renderer::terrain::TerrainData::world_size(t);
+            let own = own_area.unwrap_or(glam::Vec4::new(0.0, 0.0, wide, deep));
+            let grows = !painted_batched
+                || seed_key.is_none()
+                || crate::ground_cover::reaches(own, focus_local, cover_reach.get(&layer_set).copied().unwrap_or(0.0));
             let since = std::time::Instant::now();
-            match seed_key {
+            match seed_key.filter(|_| grows) {
                 Some(key) => {
                     // A tile's drifts follow the world, so they carry across its seams.
                     let origin = glam::Vec2::new(model.w_axis.x, model.w_axis.z);
@@ -10096,62 +10116,67 @@ impl<G: GameApp> Engine<G> {
                         terrain_id, key, t, &self.project_foliage, focus_local, own_area, origin, &layer_set,
                     );
                 }
+                None if !grows => {}
                 None => self.ground_cover.update(terrain_id, t, &self.project_foliage, focus_local, own_area),
             }
             slow_foliage_step(terrain_id, "cover generate", since);
             // Batched, ground cover is one instanced batch per kind and cell (`CoverBatches`), not a draw per copy.
-            if painted_batched {
-                let mut parts: Vec<Option<Vec<somnium_renderer::instance_batch::BatchPart>>> = vec![None; span];
-                // GPU grass draws the sward itself: the kinds it replaces are not drawn while it does.
-                let replaced: Vec<String> =
-                    self.renderer.as_ref().map(|r| r.grass_replaces().to_vec()).unwrap_or_default();
-                for (&kind, entry) in self.project_foliage.iter().filter(|(_, e)| e.ground_cover.is_some()) {
-                    // Only where blades grow: a sward kind on a slot no habitat claims (a wood floor) stays.
-                    if !replaced.is_empty()
-                        && entry
-                            .source
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|stem| replaced.iter().any(|p| stem.starts_with(p.as_str())))
-                        && self.renderer.as_ref().is_some_and(|r| r.grass_grows_on(&layer_set, entry.brush.layer))
-                    {
-                        continue;
+            if painted_batched && grows {
+                let shared = (layer_set.clone(), shadow_distance.to_bits());
+                if !cover_parts.contains_key(&shared) {
+                    let mut parts: Vec<Option<Vec<somnium_renderer::instance_batch::BatchPart>>> = vec![None; span];
+                    // GPU grass draws the sward itself: the kinds it replaces are not drawn while it does.
+                    let replaced: Vec<String> =
+                        self.renderer.as_ref().map(|r| r.grass_replaces().to_vec()).unwrap_or_default();
+                    for (&kind, entry) in self.project_foliage.iter().filter(|(_, e)| e.ground_cover.is_some()) {
+                        // Only where blades grow: a sward kind on a slot no habitat claims (a wood floor) stays.
+                        if !replaced.is_empty()
+                            && entry
+                                .source
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|stem| replaced.iter().any(|p| stem.starts_with(p.as_str())))
+                            && self.renderer.as_ref().is_some_and(|r| r.grass_grows_on(&layer_set, entry.brush.layer))
+                        {
+                            continue;
+                        }
+                        let k = usize::from(kind);
+                        let Some(Some(near)) = self.foliage_meshes.get(k) else { continue };
+                        let near: Vec<_> = near
+                            .iter()
+                            .map(|p| crate::foliage_batches::Piece {
+                                vertex_offset: p.vertex_offset,
+                                index_offset: p.index_offset,
+                                index_count: p.index_count,
+                                material_id: p.material_id,
+                                local: p.local,
+                                is_leaf: p.is_leaf,
+                            })
+                            .collect();
+                        // Drawn as far as its cells reach; the copies of a run are culled as one.
+                        parts[k] = Some(crate::foliage_batches::kind_parts(
+                            kind,
+                            &near,
+                            None,
+                            None,
+                            crate::foliage_batches::KindDistances {
+                                cull_sq: f32::MAX,
+                                shadow_sq: kind_shadow[k],
+                                lod_sq: f32::INFINITY,
+                                impostor_sq: f32::INFINITY,
+                                legacy_lod: 0.0,
+                                legacy_impostor: 0.0,
+                            },
+                        ));
                     }
-                    let k = usize::from(kind);
-                    let Some(Some(near)) = self.foliage_meshes.get(k) else { continue };
-                    let near: Vec<_> = near
-                        .iter()
-                        .map(|p| crate::foliage_batches::Piece {
-                            vertex_offset: p.vertex_offset,
-                            index_offset: p.index_offset,
-                            index_count: p.index_count,
-                            material_id: p.material_id,
-                            local: p.local,
-                            is_leaf: p.is_leaf,
-                        })
-                        .collect();
-                    // Drawn as far as its cells reach; the copies of a run are culled as one.
-                    parts[k] = Some(crate::foliage_batches::kind_parts(
-                        kind,
-                        &near,
-                        None,
-                        None,
-                        crate::foliage_batches::KindDistances {
-                            cull_sq: f32::MAX,
-                            shadow_sq: kind_shadow[k],
-                            lod_sq: f32::INFINITY,
-                            impostor_sq: f32::INFINITY,
-                            legacy_lod: 0.0,
-                            legacy_impostor: 0.0,
-                        },
-                    ));
+                    cover_parts.insert(shared.clone(), parts);
                 }
                 let since = std::time::Instant::now();
                 let copies = self.cover_batches.terrain(
                     terrain_id,
                     &self.ground_cover,
                     &self.project_foliage,
-                    &parts,
+                    &cover_parts[&shared],
                     model,
                     focus_local,
                 );
@@ -10292,32 +10317,6 @@ impl<G: GameApp> Engine<G> {
             slow_foliage_step(terrain_id, "per-copy draws", per_copy);
 
             if let Some(r) = self.renderer.as_mut() {
-                // Kinds kept out of the ray-traced scene (ground cover by default): their meshes still rasterise.
-                // Kinds traced only near the camera (their shadow distance, or their own trace distance).
-                for (kind, entry) in &self.project_foliage {
-                    let reach = if entry.traced() { entry.trace_reach() } else { Some(0.0) };
-                    let Some(reach) = reach else { continue };
-                    let near = self.foliage_meshes.get(*kind as usize).and_then(Option::as_ref);
-                    let far = self.foliage_lod_meshes.get(*kind as usize).and_then(Option::as_ref);
-                    for part in near.into_iter().chain(far).flatten() {
-                        if reach <= 0.0 {
-                            r.exclude_from_tracing(part.vertex_offset);
-                        } else {
-                            r.limit_tracing(part.vertex_offset, reach);
-                        }
-                    }
-                }
-                // Generated cover casts no contact shadows: from the iso camera they read as scribbles (WS1-19d).
-                for (kind, entry) in &self.project_foliage {
-                    if entry.ground_cover.is_none() {
-                        continue;
-                    }
-                    let near = self.foliage_meshes.get(*kind as usize).and_then(Option::as_ref);
-                    let far = self.foliage_lod_meshes.get(*kind as usize).and_then(Option::as_ref);
-                    for part in near.into_iter().chain(far).flatten() {
-                        r.exclude_from_contact_shadows(part.vertex_offset);
-                    }
-                }
                 for (part, transform, casts_shadow) in self.foliage_batch.drain(..) {
                     r.submit(somnium_renderer::command::DrawCommand {
                         paint: 0,
@@ -10329,6 +10328,35 @@ impl<G: GameApp> Engine<G> {
                         transform,
                         casts_shadow,
                     });
+                }
+            }
+        }
+        // Once a frame, and before the batches are set: a batch keeps out of the traced scene what is told here.
+        if let Some(r) = self.renderer.as_mut() {
+            // Kinds kept out of the ray-traced scene (ground cover by default): their meshes still rasterise.
+            // Kinds traced only near the camera (their shadow distance, or their own trace distance).
+            for (kind, entry) in &self.project_foliage {
+                let reach = if entry.traced() { entry.trace_reach() } else { Some(0.0) };
+                let Some(reach) = reach else { continue };
+                let near = self.foliage_meshes.get(*kind as usize).and_then(Option::as_ref);
+                let far = self.foliage_lod_meshes.get(*kind as usize).and_then(Option::as_ref);
+                for part in near.into_iter().chain(far).flatten() {
+                    if reach <= 0.0 {
+                        r.exclude_from_tracing(part.vertex_offset);
+                    } else {
+                        r.limit_tracing(part.vertex_offset, reach);
+                    }
+                }
+            }
+            // Generated cover casts no contact shadows: from the iso camera they read as scribbles (WS1-19d).
+            for (kind, entry) in &self.project_foliage {
+                if entry.ground_cover.is_none() {
+                    continue;
+                }
+                let near = self.foliage_meshes.get(*kind as usize).and_then(Option::as_ref);
+                let far = self.foliage_lod_meshes.get(*kind as usize).and_then(Option::as_ref);
+                for part in near.into_iter().chain(far).flatten() {
+                    r.exclude_from_contact_shadows(part.vertex_offset);
                 }
             }
         }

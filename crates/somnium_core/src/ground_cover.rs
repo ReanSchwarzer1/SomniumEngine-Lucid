@@ -452,6 +452,14 @@ impl GroundCover {
     }
 }
 
+/// Whether cover that grows out to `radius` round `focus` has any cell on ground `own` (min x, min z, max x, max z, all
+/// terrain-local). A cell may stand out over the ground's edge by its own size.
+pub(crate) fn reaches(own: glam::Vec4, focus: Vec3, radius: f32) -> bool {
+    let dx = (own.x - focus.x).max(focus.x - own.z).max(0.0);
+    let dz = (own.y - focus.z).max(focus.z - own.w).max(0.0);
+    dx.hypot(dz) <= radius + HANDOVER + 2.0 * CELL
+}
+
 /// Horizontal distance from `camera` to the nearest point of a cell.
 fn cell_distance(cx: i32, cz: i32, camera: Vec3) -> f32 {
     let (x0, z0) = (cx as f32 * CELL, cz as f32 * CELL);
@@ -885,6 +893,24 @@ mod tests {
         assert_eq!(cell_distance(0, 0, camera), 0.0);
         assert!((cell_distance(2, 0, camera) - 24.0).abs() < 1e-4);
         assert!((cell_distance(-1, -1, camera) - 8.0f32.hypot(8.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_tile_is_left_out_only_where_no_cell_of_it_is_in_reach() {
+        let own = glam::Vec4::new(48.0, 0.0, 1000.0, 1000.0);
+        let radius = 60.0;
+        let mut left_out = 0;
+        for step in 0..400 {
+            // A walk past the tile's corner, from far outside it to its middle.
+            let focus = Vec3::new(-400.0 + 2.5 * step as f32, 0.0, -300.0 + 2.0 * step as f32);
+            let (lo_x, lo_z) = ((own.x / CELL).floor() as i32, (own.y / CELL).floor() as i32);
+            let (hi_x, hi_z) = ((own.z / CELL).ceil() as i32 - 1, (own.w / CELL).ceil() as i32 - 1);
+            let drawn = (lo_x..=hi_x)
+                .any(|x| (lo_z..=hi_z).any(|z| cell_distance(x, z, focus) <= radius + 0.5 * HANDOVER));
+            assert!(!drawn || reaches(own, focus, radius), "{focus}");
+            left_out += usize::from(!reaches(own, focus, radius));
+        }
+        assert!(left_out > 100, "{left_out}");
     }
 
     #[test]
