@@ -46,6 +46,8 @@
 //! | `SOMNIUM_DAY_FLAMES` | 0 | 0 to 1: a flame's gain per cd/m2 of sky, so a fire is seen by day (`particle.wgsl`). |
 //! | `SOMNIUM_WATER_NETS` | 0 | 0 to 1: the sun through ripples on a clear bed (`water.wgsl` `light_net`). |
 //!
+//! Without a switch, for every launch: a lamp's sample point (`shading.wgsl` `lamp_aim`) steps its turn and its distance by two numbers (1 Jan 2027).
+//!
 //! The aerosol finding behind the first switch is lucid/sky-aerosol 5291071 (sunscar-photoreal and sunscar-sky, 19 Nov
 //! 2026): Hillaire's published Mie is a very clean day, an aerosol optical depth of about 0.005 at 550 nm, against 0.1
 //! to 0.25 for late-autumn air over Italy. At the clean value a clear sky put about 4,300 lux of sky light on open

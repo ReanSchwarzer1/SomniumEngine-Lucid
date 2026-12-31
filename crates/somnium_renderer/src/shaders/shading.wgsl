@@ -124,7 +124,8 @@ fn lamp_aim(p: vec3<f32>, at: vec3<f32>, radius: f32, pixel: vec2<f32>, light_id
     frame += lamp_memory.frame;
     //!endif
     let turn = interleaved_gradient_noise(pixel, frame) * 6.2831853;
-    let out = radius * sqrt(interleaved_gradient_noise(pixel.yx + vec2<f32>(37.0, 17.0), frame));
+    // The distance steps on by its own number: by the turn's, a pixel's points lay on one spiral and TAA kept its error as a weave.
+    let out = radius * sqrt(fract(interleaved_gradient_noise(pixel.yx + vec2<f32>(37.0, 17.0), 0u) + f32(frame % 1024u) * 0.7548776662));
     return at + (side * cos(turn) + cross(to, side) * sin(turn)) * out;
 }
 
