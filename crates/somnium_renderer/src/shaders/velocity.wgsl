@@ -202,7 +202,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec2<f32> {
                 var flutter = m.wind_flutter;
                 // A grass blade (grass_pool.wgsl) sways about its own root, by its own stiffness.
                 if grass_material(m) {
-                    let blade = grass_load(inst.vertex_offset + (vis.y >> GRASS_TRI_BITS));
+                    var blade = grass_load(inst.vertex_offset + (vis.y >> GRASS_TRI_BITS));
+                    if GRASS_FAR && blade.real && blade.segments == 1u {
+                        blade = grass_tuft_leaf(blade, vis.y & ((1u << GRASS_TRI_BITS) - 1u));
+                    }
                     pivot = blade.root;
                     let w = grass_wind(blade, m.wind_bend, m.wind_flutter);
                     bend = w.x;

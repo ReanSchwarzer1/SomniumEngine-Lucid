@@ -26,6 +26,8 @@ struct GrassTri {
     wind: vec2<f32>,
     /// 1 for a seed stem with a head (`GrassBlade::head`): shading colours its shaft apart from its head.
     head: f32,
+    /// The normal of the ground it stands on (`GRASS_FAR`).
+    ground: vec3<f32>,
 }
 
 /// The triangle the grass draw rasterised for visibility word `prim` of the grass instance (`base` its
@@ -41,6 +43,7 @@ fn grass_pool_tri(base: u32, prim: u32, m: Material, clock: f32) -> GrassTri {
     out.colour = g.colour;
     out.root_ao = g.root_ao;
     out.root = g.root;
+    out.ground = g.ground;
     out.wind = grass_wind(g, m.wind_bend, m.wind_flutter);
     out.head = select(0.0, select(1.0, 2.0, (g.seed & 128u) != 0u), g.head && g.segments == 3u);
     return out;

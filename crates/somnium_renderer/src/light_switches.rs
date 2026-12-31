@@ -142,6 +142,8 @@ pub struct LightSwitches {
     pub from_eye: bool,
     /// `SOMNIUM_CALM_GLINTS=1` (lane program, 31 Dec 2026); see shading.wgsl `CALM_GLINTS`.
     pub calm_glints: bool,
+    /// `SOMNIUM_GRASS_FAR=1` (lane program, 31 Dec 2026); see grass_blade.wgsl `GRASS_FAR`.
+    pub grass_far: bool,
     /// `SOMNIUM_SUN_CLOSE=1` (lane engine, 29 Dec 2026); see restir_di.wgsl `SUN_CLOSE`.
     pub sun_close: bool,
     /// `SOMNIUM_LAMP_MEMORY=<0..>` (lane engine, 29 Dec 2026); see shading.wgsl `LAMP_MEMORY`.
@@ -163,7 +165,7 @@ impl Default for LightSwitches {
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
             impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false, living_faces: false, body_march: false, dry_ground: false, impostor_crown_sky: false, room_mirror: false,
             cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0,
-            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false, calm_glints: false, sun_close: false, lamp_memory: 0,
+            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false, calm_glints: false, grass_far: false, sun_close: false, lamp_memory: 0,
             gi_second_bounce: 0.0, lamp_soft: 0.0, local_exposure: 0.0 }
     }
 }
@@ -201,6 +203,7 @@ const WATER_NETS: &str = "const WATER_NETS: f32 = 0.0;";
 const CLIFF_TRUE: &str = "const CLIFF_TRUE: bool = false;";
 const FROM_EYE: &str = "const FROM_EYE: bool = false;";
 const CALM_GLINTS: &str = "const CALM_GLINTS: bool = false;";
+const GRASS_FAR: &str = "const GRASS_FAR: bool = false;";
 const SUN_CLOSE: &str = "const SUN_CLOSE: bool = false;";
 const LAMP_MEMORY: &str = "const LAMP_MEMORY: u32 = 0u;";
 const GI_SECOND_BOUNCE: &str = "const GI_SECOND_BOUNCE: f32 = 0.0;";
@@ -288,6 +291,7 @@ impl LightSwitches {
             cliff_true: on("SOMNIUM_CLIFF_TRUE"),
             from_eye: on("SOMNIUM_FROM_EYE"),
             calm_glints: on("SOMNIUM_CALM_GLINTS"),
+            grass_far: on("SOMNIUM_GRASS_FAR"),
             sun_close: on("SOMNIUM_SUN_CLOSE"),
             lamp_memory: std::env::var("SOMNIUM_LAMP_MEMORY").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             gi_second_bounce: float("SOMNIUM_GI_SECOND_BOUNCE", d.gi_second_bounce, |v| (0.0..=1.0).contains(&v)),
@@ -309,14 +313,14 @@ impl LightSwitches {
             || self.fog_traced || self.fog_sky_traced
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
             || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.living_faces || self.body_march || self.dry_ground || self.impostor_crown_sky || self.room_mirror || self.cloud_haze || self.heap_underside
-            || self.shore() || self.from_eye || self.calm_glints || self.sun_close || self.lamp_memory > 0 || self.gi_second_bounce > 0.0 || self.lamp_soft > 0.0 || self.local_exposure > 0.0 || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
+            || self.shore() || self.from_eye || self.calm_glints || self.grass_far || self.sun_close || self.lamp_memory > 0 || self.gi_second_bounce > 0.0 || self.lamp_soft > 0.0 || self.local_exposure > 0.0 || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
     }
 
     /// One line for the log and the shader fingerprint.
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} living_faces {} body_march {} dry_ground {} impostor_crown_sky {} room_mirror {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} from_eye {} calm_glints {} sun_close {} lamp_memory {} gi_second_bounce {} lamp_soft {} local_exposure {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {} soft_puffs {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} living_faces {} body_march {} dry_ground {} impostor_crown_sky {} room_mirror {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} from_eye {} calm_glints {} grass_far {} sun_close {} lamp_memory {} gi_second_bounce {} lamp_soft {} local_exposure {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {} soft_puffs {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -352,6 +356,7 @@ impl LightSwitches {
             self.cliff_true,
             self.from_eye,
             self.calm_glints,
+            self.grass_far,
             self.sun_close,
             self.lamp_memory,
             self.gi_second_bounce,
@@ -412,6 +417,7 @@ impl LightSwitches {
             (self.cliff_true, CLIFF_TRUE),
             (self.from_eye, FROM_EYE),
             (self.calm_glints, CALM_GLINTS),
+            (self.grass_far, GRASS_FAR),
             (self.sun_close, SUN_CLOSE),
         ] {
             if on {
@@ -508,6 +514,7 @@ mod tests {
         assert_eq!(include_str!("shaders/hiz_read.wgsl").matches(HIZ_WHOLE).count(), 1);
         assert_eq!(SHADING.matches(NIGHT_FILL).count(), 1);
         assert_eq!(SHADING.matches(CALM_GLINTS).count(), 1);
+        assert_eq!(include_str!("shaders/grass_blade.wgsl").matches(GRASS_FAR).count(), 1);
         assert_eq!(include_str!("shaders/restir_di.wgsl").matches(SUN_CLOSE).count(), 1);
         assert_eq!(SHADING.matches(LAMP_MEMORY).count(), 1);
         assert_eq!(SHADING.matches(LAMP_SOFT).count(), 1);

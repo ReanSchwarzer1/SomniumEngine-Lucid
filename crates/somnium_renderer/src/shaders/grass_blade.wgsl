@@ -26,6 +26,13 @@
 
 const GRASS_TRI_BITS: u32 = 3u;
 
+/// `SOMNIUM_GRASS_FAR=1` (light_switches.rs; lane program, 31 Dec 2026). Past some 15 m a lone blade, widened to hold the
+/// cover, was one triangle wider than it is tall (a hand wide at 40 m, a metre at 100), and lit as if it stood on level
+/// ground, so on a slope turned from the sun every far blade shone. Now a one-segment record is a tuft of three narrow
+/// leaves, and each record carries the slope it stands on, which the sward's light is taken from far off.
+/// The record's word 5 is then facing (8 bits) | lean (6) << 8 | the ground's normal x (5) << 14 | z (5) << 19.
+const GRASS_FAR: bool = false;
+
 struct GrassBlade {
     root: vec3<f32>,
     height: f32,
@@ -42,6 +49,8 @@ struct GrassBlade {
     real: bool,
     /// A seed stem with a head (the height's sign).
     head: bool,
+    /// The normal of the ground it stands on (up without `GRASS_FAR`).
+    ground: vec3<f32>,
 }
 
 struct GrassVertex {
@@ -64,6 +73,13 @@ fn grass_decode(a: vec4<f32>, b: vec4<f32>) -> GrassBlade {
     let fl = grass_int(b.y);
     g.facing = f32(fl & 0xffffu) * (6.2831855 / 65536.0);
     g.lean = f32((fl >> 16u) & 255u) * (1.5707964 / 255.0);
+    g.ground = vec3<f32>(0.0, 1.0, 0.0);
+    if GRASS_FAR && g.real {
+        g.facing = f32(fl & 255u) * (6.2831855 / 256.0);
+        g.lean = f32((fl >> 8u) & 63u) * (1.5707964 / 63.0);
+        let n = (vec2<f32>(f32((fl >> 14u) & 31u), f32((fl >> 19u) & 31u)) - 15.0) / 15.0;
+        g.ground = normalize(vec3<f32>(n.x, sqrt(max(1.0 - dot(n, n), 0.01)), n.y));
+    }
     let c = grass_int(b.z);
     let s = vec3<f32>(f32(c & 255u), f32((c >> 8u) & 255u), f32((c >> 16u) & 255u)) / 255.0;
     g.colour = s * s;
@@ -85,6 +101,12 @@ fn grass_encode_head(g: GrassBlade) -> vec4<f32> {
 fn grass_encode_tail(g: GrassBlade) -> vec4<f32> {
     let facing = u32(fract(g.facing / 6.2831855) * 65535.0 + 0.5);
     let lean = u32(clamp(g.lean / 1.5707964, 0.0, 1.0) * 255.0 + 0.5);
+    var turn = facing | (lean << 16u);
+    if GRASS_FAR && g.real {
+        // Rounded by the blade's own chance, so a bending hillside does not step.
+        let n = vec2<u32>(clamp(floor(g.ground.xz * 15.0 + 15.0 + f32(g.seed & 127u) / 127.0), vec2<f32>(0.0), vec2<f32>(30.0)));
+        turn = (facing >> 8u) | ((lean >> 2u) << 8u) | (n.x << 14u) | (n.y << 19u);
+    }
     let s = sqrt(clamp(g.colour, vec3<f32>(0.0), vec3<f32>(1.0)));
     let c = vec3<u32>(s * 255.0 + 0.5);
     let m = u32(clamp(g.bend, 0.0, 1.0) * 63.0 + 0.5)
@@ -92,7 +114,7 @@ fn grass_encode_tail(g: GrassBlade) -> vec4<f32> {
         | (u32(clamp(g.root_ao, 0.0, 1.0) * 15.0 + 0.5) << 10u)
         | ((clamp(g.segments, 1u, 4u) - 1u) << 14u)
         | ((g.seed & 255u) << 16u);
-    return vec4<f32>(select(g.width, -g.width, g.real), f32(facing | (lean << 16u)), f32(c.x | (c.y << 8u) | (c.z << 16u)),
+    return vec4<f32>(select(g.width, -g.width, g.real), f32(turn), f32(c.x | (c.y << 8u) | (c.z << 16u)),
                      f32(m));
 }
 
@@ -237,12 +259,36 @@ fn grass_leaf(g: GrassBlade, leaf: u32) -> GrassBlade {
     return l;
 }
 
+/// Leaf `leaf` (0..2) of a far tuft (`GRASS_FAR`: a real record of one segment): narrow leaves a little apart, each on
+/// the slope the record stands on.
+fn grass_tuft_leaf(g: GrassBlade, leaf: u32) -> GrassBlade {
+    let place = (u32(abs(g.root.x) * 37.0) * 3u) ^ (u32(abs(g.root.z) * 53.0) * 7u);
+    let h = grass_leaf_hash(place ^ (g.seed << 8u) ^ (leaf * 0x9e3779b9u));
+    let u = vec4<f32>(f32(h & 255u), f32((h >> 8u) & 255u), f32((h >> 16u) & 255u), f32((h >> 24u) & 255u)) / 255.0;
+    let turn = f32(leaf) * 2.0943951 + u.x * 2.0;
+    let off = vec2<f32>(cos(turn), sin(turn)) * (sqrt(u.y) * grass_tuft_reach(g));
+    var l = g;
+    l.root += vec3<f32>(off.x, -dot(g.ground.xz, off) / max(g.ground.y, 0.3), off.y);
+    l.facing = g.facing + f32(leaf) * 2.3999632 + u.w;
+    l.lean = clamp(g.lean * mix(0.6, 1.2, u.z) + 0.08 * f32(leaf), 0.02, 1.45);
+    l.height = g.height * mix(0.7, 1.1, u.w);
+    return l;
+}
+
+/// How far from its record's root a tuft's leaf may stand.
+fn grass_tuft_reach(g: GrassBlade) -> f32 {
+    return 0.35 * g.height + 1.5 * g.width;
+}
+
 /// Corner `corner` (0..2) of triangle `tri` of a record's draw, as the grass draw rasterised it and every pass rebuilds
 /// it: a strip's points tri, tri + 1 and tri + 2, or a tiller's leaf `tri` (its root pair and its tip).
 fn grass_corner(g: GrassBlade, tri: u32, corner: u32, clock: f32, wind: vec4<f32>, eye: vec3<f32>, base_bend: f32,
                 base_flutter: f32) -> GrassVertex {
     if g.segments == 4u {
         return grass_strip_vertex(grass_leaf(g, tri), corner, clock, wind, eye, base_bend, base_flutter);
+    }
+    if GRASS_FAR && g.real && g.segments == 1u {
+        return grass_strip_vertex(grass_tuft_leaf(g, tri), corner, clock, wind, eye, base_bend, base_flutter);
     }
     return grass_strip_vertex(g, tri + corner, clock, wind, eye, base_bend, base_flutter);
 }

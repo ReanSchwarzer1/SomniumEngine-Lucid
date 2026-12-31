@@ -3159,6 +3159,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var card_snow = 0.0;
     var grass_tint = vec3<f32>(1.0);
     var grass_root_ao = 0.0;
+    /// The slope a blade stands on (`GRASS_FAR`), and how far its light goes by it: not near, wholly from 40 m.
+    var grass_ground = vec3<f32>(0.0, 1.0, 0.0);
+    var grass_far = 0.0;
     // `SOMNIUM_GRASS_REAL` (grass.rs): each blade lit by its own state. The grass material keeps this in the float
     // other materials use for their blend height: grass is foliage, which never blends into the ground.
     let grass_real = is_grass && material.ground_blend > 0.5;
@@ -3177,6 +3180,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         p2 = vec3<f32>(v2.pos_x, v2.pos_y, v2.pos_z);
         grass_tint = blade.colour;
         grass_root_ao = blade.root_ao;
+        if GRASS_FAR && grass_real {
+            grass_far = smoothstep(10.0, 40.0, distance(blade.root, view.camera_pos));
+            grass_ground = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), blade.ground, grass_far));
+        }
         grass_head = blade.head;
         grass_green = saturate((blade.colour.g - blade.colour.r) / max(blade.colour.g, 1e-4) / 0.4);
         grass_rand = f32(grass_leaf_hash(u32(abs(blade.root.x) * 97.0) ^ (u32(abs(blade.root.z) * 89.0) * 3u)) & 255u)
@@ -3566,7 +3573,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // the sward is a surface (Ghost of Tsushima blends toward the clump's normal with distance).
     if is_grass {
         let tilt = mix(0.45, 0.85, smoothstep(5.0, 40.0, distance(hit_point, view.camera_pos)));
-        surface.normal = normalize(mix(geo_normal, vec3<f32>(0.0, 1.0, 0.0), tilt));
+        surface.normal = normalize(mix(geo_normal, grass_ground, tilt));
     }
     // De-tiling needs the analytic gradients: implicit ones jump at every
     // region's offset and would pick the finest mip along the seams.
@@ -4334,6 +4341,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             * terrain_parallax_shadow_factor;
     }
     shadow_factor *= crown_light;
+    if GRASS_FAR && grass_far > 0.0 {
+        // The hill itself stands in the sun's way where its face is turned from it.
+        shadow_factor *= mix(1.0, smoothstep(-0.05, 0.05, dot(grass_ground, normalize(light.direction))), grass_far);
+    }
     var body_lit = 1.0;
     if BODY_MARCH && (material.subsurface > 0.0 || (material.flags & 24u) != 0u) {
         body_lit = body_march(hit_point, geo_normal, normalize(light.direction), view_depth, in.clip_pos.xy);

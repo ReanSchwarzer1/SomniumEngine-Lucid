@@ -572,6 +572,7 @@ mod tests {
             terrain_morph_fix: true,
             sun_close: true,
             calm_glints: true,
+            grass_far: true,
             lamp_memory: 3,
             gi_second_bounce: 1.0,
             lamp_soft: 0.1,

@@ -484,6 +484,18 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     g.seed = h6 & 255u;
     g.segments = select(3u - lod_class, 4u, tiller);
     g.real = real;
+    g.ground = g0.xyz;
+    if GRASS_FAR && real {
+        // From 10 m on, more and more of the lone blades are tufts, all of them from 20 m; the cover is held by three
+        // leaves, none wider than a share of its height (a short sward's leaves are broader) or than a pixel.
+        let wide = g.height * mix(0.6, 0.25, smoothstep(0.1, 0.3, h_mean));
+        if !tiller && lod_class > 0u && (lod_class == 2u || (!is_seed && unit(hash(h5 ^ 0x3c6ef372u)) < smoothstep(10.0, 20.0, d))) {
+            g.segments = 1u;
+            g.width = clamp(0.4 * g.width, px, max(wide, px));
+        } else if tiller && lod_class == 1u {
+            g.width = mix(g.width, clamp(g.width, px, max(wide, px)), smoothstep(10.0, 20.0, d));
+        }
+    }
     // Only a three-segment stem draws its head (grass_blade.wgsl `grass_head_t`); farther a head is under a pixel.
     g.head = real && is_seed && g.segments == 3u;
     // A head's seed bit 7 says it is a flower (a dot on the tip) and not a seed head (a spindle).
@@ -511,7 +523,7 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
     }
     // Frustum, then this frame's depth.
     let rel = g.root - eye;
-    let reach = g.height + 0.5 * g.width;
+    let reach = g.height + 0.5 * g.width + select(0.0, grass_tuft_reach(g), GRASS_FAR && real && g.segments == 1u);
     let centre = rel + vec3<f32>(0.0, 0.5 * g.height, 0.0);
     for (var i = 0u; i < 6u; i++) {
         let pl = params.planes[i];
@@ -558,6 +570,10 @@ fn grass_gen(@builtin(local_invocation_index) cell: u32, @builtin(workgroup_id) 
         var base = 0u;
         if n > 0u {
             base = atomicAdd(&draws[cell].instance_count, n);
+            // A tuft is three triangles where the lone blade was one (`pass/grass.rs` writes 3 vertices every frame).
+            if GRASS_FAR && params.look.y > 0.5 && cell == 2u {
+                draws[2].vertex_count = 9u;
+            }
         }
         wg_base[cell] = base;
     }
