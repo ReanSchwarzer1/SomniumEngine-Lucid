@@ -431,6 +431,8 @@ pub struct SomniumRenderer {
     /// Unreal ships 0.01 as `r.Shadow.RadiusThreshold`. Zero disables the test,
     /// which is the A/B. Public so the editor can scrub it.
     pub shadow_radius_threshold: f32,
+    /// The two far shadow cascades are redrawn at most once in so many frames (0: whenever they ask).
+    pub distant_shadow_every: u32,
     /// Exposure multiplier applied before ACES tone mapping (default 1.0).
     pub exposure: f32,
     /// Meter the frame and adapt exposure to it, rather than using `exposure`.
@@ -1877,6 +1879,7 @@ impl SomniumRenderer {
             ),
             ldr_width: ctx.config.width,
             ldr_height: ctx.config.height,
+            distant_shadow_every: 0,
             shadow_radius_threshold: std::env::var("SOMNIUM_SHADOW_RADIUS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -5932,6 +5935,7 @@ impl SomniumRenderer {
             // same 2^-7 ndc steps the rays had (Sunscar, 5 Nov 2026).
             compute_cascades(self.light_direction, self.view_proj_forward.as_dmat4().inverse());
         let shadow_cache_enabled = std::env::var("SOMNIUM_SHADOW_CACHE").as_deref() != Ok("0");
+        self.cascade_shadow_cache.distant_every = self.distant_shadow_every;
         let cascade_cache_frame = self.cascade_shadow_cache.begin_frame(
             cascade_candidates,
             self.light_direction,

@@ -59,6 +59,11 @@ pub struct CascadeCacheFrame {
 pub struct CascadeShadowCache {
     entries: [Entry; NUM_CASCADES],
     next_distant: usize,
+    /// The two far cascades are redrawn at most once in so many frames; 0 or 1: whenever they ask. A held one keeps its
+    /// depth and its matrix, and asks again (the map flying over land that streams in, 31 Dec 2026).
+    pub distant_every: u32,
+    /// Frames since each was last redrawn.
+    since: [u32; NUM_CASCADES],
 }
 
 impl Default for CascadeShadowCache {
@@ -66,11 +71,17 @@ impl Default for CascadeShadowCache {
         Self {
             entries: [Entry::default(); NUM_CASCADES],
             next_distant: 2,
+            distant_every: 0,
+            since: [u32::MAX; NUM_CASCADES],
         }
     }
 }
 
 impl CascadeShadowCache {
+    fn held(&self, i: usize) -> bool {
+        i >= 2 && self.entries[i].valid && self.since[i] < self.distant_every
+    }
+
     /// Resolve camera/light invalidation before any caster culling is built.
     pub fn begin_frame(
         &mut self,
@@ -89,8 +100,9 @@ impl CascadeShadowCache {
             };
         }
 
+        self.since = self.since.map(|n| n.saturating_add(1));
         let requested = std::array::from_fn(|i| {
-            view_needs_update(&self.entries[i], candidates[i], light_direction, i)
+            !self.held(i) && view_needs_update(&self.entries[i], candidates[i], light_direction, i)
         });
         let mut selected = requested;
 
@@ -98,7 +110,8 @@ impl CascadeShadowCache {
         // Once both distant entries are valid, update only one when both ask in
         // the same frame.  The other keeps its old matrix and is selected next
         // frame because the request remains true.
-        if self.entries[2].valid && self.entries[3].valid && requested[2] && requested[3] {
+        // Held ones come together: put off once more, one would be drawn by its old matrix and held again.
+        if self.distant_every < 2 && self.entries[2].valid && self.entries[3].valid && requested[2] && requested[3] {
             let keep = self.next_distant;
             selected[if keep == 2 { 3 } else { 2 }] = false;
             self.next_distant = if keep == 2 { 3 } else { 2 };
@@ -135,8 +148,9 @@ impl CascadeShadowCache {
 
         std::array::from_fn(|i| {
             let caster_dirty = self.entries[i].caster_revision != Some(caster_revisions[i]);
-            let dirty = view_dirty[i] || caster_dirty;
+            let dirty = view_dirty[i] || (caster_dirty && !self.held(i));
             if dirty {
+                self.since[i] = 0;
                 self.entries[i].caster_revision = Some(caster_revisions[i]);
             }
             dirty
@@ -274,6 +288,32 @@ mod tests {
         assert!(!b.view_dirty[0] && !b.view_dirty[1]);
         assert_ne!(b.view_dirty[2], b.view_dirty[3]);
         assert_ne!(a.view_dirty[2], b.view_dirty[2]);
+    }
+
+    #[test]
+    fn a_held_distant_cascade_keeps_its_matrix_and_is_redrawn_when_its_turn_comes() {
+        let mut cache = CascadeShadowCache { distant_every: 4, ..Default::default() };
+        let mut drawn = [0; NUM_CASCADES];
+        for frame in 0..9u64 {
+            let at = Vec3::X * 100.0 * frame as f32;
+            let view = cache.begin_frame(candidates(at), Vec3::Y, true);
+            let dirty = cache.finish_frame([frame; 4], view.view_dirty, true);
+            for i in 0..NUM_CASCADES {
+                drawn[i] += u32::from(dirty[i]);
+                // Depth and matrix go together: a matrix moves only with its redraw.
+                assert!(dirty[i] || view.cascades[i].world_center != at);
+            }
+        }
+        assert_eq!(drawn[..2], [9, 9]);
+        assert_eq!(drawn[2..], [3, 3]);
+        // Off again, both catch up: one a frame, as ever.
+        cache.distant_every = 0;
+        for _ in 0..2 {
+            let view = cache.begin_frame(candidates(Vec3::X * 900.0), Vec3::Y, true);
+            cache.finish_frame([9; 4], view.view_dirty, true);
+        }
+        let view = cache.begin_frame(candidates(Vec3::X * 900.0), Vec3::Y, true);
+        assert_eq!(cache.finish_frame([9; 4], view.view_dirty, true), [false; 4]);
     }
 
     #[test]
