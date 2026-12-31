@@ -423,12 +423,14 @@ impl Holds {
         self.pinned
     }
 
-    /// After a frame's planning: a hold is ready when every cell within its radius is loaded.
+    /// After a frame's planning: a hold is ready when every cell within its radius is loaded. A stand-in is not waited
+    /// for: it goes once the cell it stands for is in, and no hold near one was ever ready (31 Dec 2026: every journey
+    /// over the map in Sunscar stayed dark for its whole patience of 20 s).
     pub(crate) fn mark_ready(&mut self, cells: &[CellEntry], loaded: impl Fn(usize) -> bool) {
         for hold in self.held.values_mut() {
             let at = [hold.at.x, hold.at.z];
             hold.ready =
-                cells.iter().enumerate().filter(|(_, cell)| distance_to(cell, at) <= hold.radius).all(|(index, _)| loaded(index));
+                cells.iter().enumerate().filter(|(_, cell)| cell.partner.is_none() && distance_to(cell, at) <= hold.radius).all(|(index, _)| loaded(index));
         }
     }
 }
@@ -1260,7 +1262,10 @@ mod tests {
     #[test]
     fn holds_are_capped_ready_once_in_moved_afresh_and_the_view_can_be_pinned() {
         let mut world = somnium_ecs::World::new();
-        let cells = vec![cell([5000.0, 0.0], [5256.0, 256.0], None), cell([5300.0, 0.0], [5556.0, 256.0], None)];
+        let mut cells = vec![cell([5000.0, 0.0], [5256.0, 256.0], None), cell([5300.0, 0.0], [5556.0, 256.0], None)];
+        // The first one's stand-in, which is taken out when it is in: nobody waits for it.
+        cells.push(CellEntry { partner: Some(0), ..cell([5000.0, 0.0], [5256.0, 256.0], Some(2000.0)) });
+        cells[0].stand_in = Some(2);
         let rhun = glam::Vec3::new(5280.0, 4.0, 128.0);
         assert!(!hold_ready(&mut world, "rhun"), "not held: not ready");
         assert!(hold(&mut world, "rhun", rhun));
