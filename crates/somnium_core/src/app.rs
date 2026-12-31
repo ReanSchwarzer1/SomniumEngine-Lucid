@@ -10102,7 +10102,7 @@ impl<G: GameApp> Engine<G> {
                 crate::ground_cover::focus_reach(),
             );
             // A streamed tile whose ground lies past everything its set grows has no cover to make or to draw.
-            let [wide, deep] = somnium_renderer::terrain::TerrainData::world_size(t);
+            let [wide, deep] = t.desc.world_size();
             let own = own_area.unwrap_or(glam::Vec4::new(0.0, 0.0, wide, deep));
             let grows = !painted_batched
                 || seed_key.is_none()
