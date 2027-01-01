@@ -1041,6 +1041,19 @@ fn macro_octaves_land_between_the_macro_blend_and_the_squaring() {
     );
 }
 
+/// Until 1 Jan 2027 every bump of the ground was lit as a hollow along x, and a steep face far off where it looks.
+#[test]
+fn the_lands_relief_rises_against_its_normals_tilt() {
+    let land = composed("shading.wgsl");
+    assert!(land.contains("return bitangent * g.y - tangent * g.x;"), "a scan's red tilts along u: the rise goes against it");
+    // A wall's relief comes as its rise along the world's axes: no tilt from straight up, so nothing for this function.
+    for shader in ["shading.wgsl", "clipmap_shade.wgsl"] {
+        let source = composed(shader);
+        assert!(!source.contains("ts_to_surfgrad(normalize(cliff") && !source.contains("ts_to_surfgrad(cliff"), "{shader}");
+        assert!(source.contains("cliff.normal_ts - geo_normal * dot(geo_normal, cliff.normal_ts)"), "{shader}");
+    }
+}
+
 /// TSUSHIMA-I's cliff parallax must actually reach the sampler.
 ///
 /// The failure this pins has happened twice in this phase already: a filter

@@ -375,7 +375,7 @@ fn evaluate_clipmap_material(
         albedo = mix(albedo, cliff.albedo, cliff_blend);
         roughness = mix(roughness, cliff.roughness, cliff_blend);
         occlusion = mix(occlusion, cliff.occlusion, cliff_blend);
-        let cliff_grad = ts_to_surfgrad(normalize(cliff.normal_ts), tangent, bitangent);
+        let cliff_grad = cliff.normal_ts - geo_normal * dot(geo_normal, cliff.normal_ts);
         surfgrad = mix(surfgrad, cliff_grad, cliff_blend);
     }
 

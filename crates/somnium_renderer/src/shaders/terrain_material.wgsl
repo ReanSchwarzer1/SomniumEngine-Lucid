@@ -258,8 +258,11 @@ fn terrain_pick_painted(splats: array<vec4<f32>, 8>, tm: TerrainMaterial, local_
 }
 
 fn ts_to_surfgrad(n_ts: vec3<f32>, tangent: vec3<f32>, bitangent: vec3<f32>) -> vec3<f32> {
+    // How the relief rises along the land. The scans' normals are DirectX's: red tilts to the picture's right, green
+    // down it, which is along u and v; `tangent` runs with u and `bitangent` (normal x tangent) against v. A rise goes
+    // against the tilt. Until 1 Jan 2027 the first term had no minus: every bump was lit as a hollow along x.
     let g = n_ts.xy / max(n_ts.z, 0.2);
-    return tangent * g.x + bitangent * g.y;
+    return bitangent * g.y - tangent * g.x;
 }
 
 fn resolve_surfgrad(n_geo: vec3<f32>, g: vec3<f32>) -> vec3<f32> {
@@ -1248,7 +1251,7 @@ fn terrain_wall_pbr(
     out.height = mix(sa.height, sb.height, t);
     out.roughness = mix(sa.roughness, sb.roughness, t);
     out.occlusion = mix(sa.occlusion, sb.occlusion, t);
-    out.normal_ts = normalize(mix(sa.normal_ts, sb.normal_ts, t));
+    out.normal_ts = mix(sa.normal_ts, sb.normal_ts, t);
     return out;
 }
 
@@ -1477,24 +1480,25 @@ fn terrain_projected_pbr(
     out.height = 0.0;
     out.roughness = 0.0;
     out.occlusion = 0.0;
-    out.normal_ts = vec3(0.0, 0.0, 1.0);
-    var n_world = vec3(0.0);
+    // How the scans' relief rises along the world's axes (Mikkelsen's volume gradient): each plane gives its own two.
+    var rise = vec3(0.0);
 
     if w.x > 0.001 {
-        var uv_x = p.zy;
+        // v runs down the wall, as the picture does: up it, the scan stood on its head and was lit from below.
+        let down_x = vec2(1.0, -1.0);
+        var uv_x = p.zy * down_x;
         if pom_steps >= 4.0 && w.x > pom_min_weight && pom_depth > 0.0 {
             uv_x += terrain_projected_offset(
-                tm, terrain_index, layer, uv_x, dpdx.zy, dpdy.zy, vec3<f32>(v.z, v.y, v.x * side.x), pom_depth, pom_steps);
+                tm, terrain_index, layer, uv_x, dpdx.zy * down_x, dpdy.zy * down_x, vec3<f32>(v.z, -v.y, v.x * side.x), pom_depth, pom_steps);
         }
         let s = terrain_sample_projected_maps(
-            tm, terrain_index, layer, uv_x, dpdx.zy, dpdy.zy);
+            tm, terrain_index, layer, uv_x, dpdx.zy * down_x, dpdy.zy * down_x);
         out.albedo += s.albedo * w.x;
         out.height += s.height * w.x;
         out.roughness += s.roughness * w.x;
         out.occlusion += s.occlusion * w.x;
-        let t = vec3(0.0, 1.0, 0.0);
-        let b = vec3(0.0, 0.0, 1.0) * side.x;
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(side.x, 0.0, 0.0) * s.normal_ts.z) * w.x;
+        let d = s.normal_ts.xy / max(s.normal_ts.z, 0.2);
+        rise += vec3(0.0, d.y, -d.x) * w.x;
     }
     if w.y > 0.001 {
         var uv_y = p.xz;
@@ -1508,30 +1512,28 @@ fn terrain_projected_pbr(
         out.height += s.height * w.y;
         out.roughness += s.roughness * w.y;
         out.occlusion += s.occlusion * w.y;
-        let t = vec3(1.0, 0.0, 0.0);
-        let b = vec3(0.0, 0.0, 1.0) * side.y;
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, side.y, 0.0) * s.normal_ts.z) * w.y;
+        let d = s.normal_ts.xy / max(s.normal_ts.z, 0.2);
+        rise += vec3(-d.x, 0.0, -d.y) * w.y;
     }
     if w.z > 0.001 {
-        var uv_z = p.xy;
+        let down_z = vec2(1.0, -1.0);
+        var uv_z = p.xy * down_z;
         if pom_steps >= 4.0 && w.z > pom_min_weight && pom_depth > 0.0 {
             uv_z += terrain_projected_offset(
-                tm, terrain_index, layer, uv_z, dpdx.xy, dpdy.xy, vec3<f32>(v.x, v.y, v.z * side.z), pom_depth, pom_steps);
+                tm, terrain_index, layer, uv_z, dpdx.xy * down_z, dpdy.xy * down_z, vec3<f32>(v.x, -v.y, v.z * side.z), pom_depth, pom_steps);
         }
         let s = terrain_sample_projected_maps(
-            tm, terrain_index, layer, uv_z, dpdx.xy, dpdy.xy);
+            tm, terrain_index, layer, uv_z, dpdx.xy * down_z, dpdy.xy * down_z);
         out.albedo += s.albedo * w.z;
         out.height += s.height * w.z;
         out.roughness += s.roughness * w.z;
         out.occlusion += s.occlusion * w.z;
-        let t = vec3(1.0, 0.0, 0.0);
-        let b = vec3(0.0, 1.0, 0.0) * side.z;
-        n_world += normalize(t * s.normal_ts.x + b * s.normal_ts.y + vec3(0.0, 0.0, side.z) * s.normal_ts.z) * w.z;
+        let d = s.normal_ts.xy / max(s.normal_ts.z, 0.2);
+        rise += vec3(-d.x, d.y, 0.0) * w.z;
     }
-    n_world = normalize(n_world);
-    // Store as a tangent-space perturbation against +Y so the caller can
-    // compose it with the heightfield TBN via surface gradients.
-    out.normal_ts = vec3(n_world.x, n_world.z, max(n_world.y, 0.2));
+    // Not a normal: the rise, which the callers lay along the face (`rise - n * dot(n, rise)`). As a tilt from straight
+    // up it was added to the land's own slope, and a steep face was lit 78 degrees from where it looks (1 Jan 2027).
+    out.normal_ts = rise;
     return out;
 }
 
@@ -1798,8 +1800,8 @@ fn terrain_far_gap_layer(
             vec2<f32>(dot(across, ddx), dot(along, ddx)) * scale,
             vec2<f32>(dot(across, ddy), dot(along, ddy)) * scale, false);
         let ratio = sqrt(max(dot(s.albedo, lum), 1e-4) / mean);
-        // A scan's normals stand with their second axis up the picture, against v (`terrain_stable_tangent`'s frame).
-        let slope = across * s.normal_ts.x - along * s.normal_ts.y;
+        // The relief's rise along `at`'s axes: against the normal's tilt, whose two parts run with u and v.
+        let slope = -(across * s.normal_ts.x + along * s.normal_ts.y);
         out += vec4<f32>(ratio, s.occlusion, slope) * share;
     }
     return out;
@@ -2136,7 +2138,7 @@ fn evaluate_terrain_material(
         albedo = mix(albedo, cliff.albedo, cliff_blend);
         roughness = mix(roughness, cliff.roughness, cliff_blend);
         occlusion = mix(occlusion, cliff.occlusion, cliff_blend);
-        let cliff_grad = ts_to_surfgrad(normalize(cliff.normal_ts), tangent, bitangent);
+        let cliff_grad = cliff.normal_ts - geo_normal * dot(geo_normal, cliff.normal_ts);
         surfgrad = mix(surfgrad, cliff_grad, cliff_blend);
     }
 //!if TERRAIN_FAR_DETAIL
