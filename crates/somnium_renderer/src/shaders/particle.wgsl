@@ -572,8 +572,16 @@ struct Fragment {
             let round = book_decode(book_texel(in.texture_index, fa, band0, cols, cell, in.local_uv, lod + 3.).r);
             y *= .5 * clamp(pow(y / max(round, 1.0e-7), 1.5), 0., 4.);
         }
-        let gain = in.colour.x * clamp(in.colour.y, 0., 1.) * fire_eye()
+        var gain = in.colour.x * clamp(in.colour.y, 0., 1.) * fire_eye()
             * soft_depth(in, .06);
+        if (in.flags & 256u) != 0u {
+            // No bed under it (bit 8: in the air, or on a man's clothes): the book's straight foot over its coals would
+            // hang there as a cut edge. It gathers out of nothing over its lowest fifth, later at its sides, unevenly.
+            let side = (in.local_uv.x - .5) * 2.;
+            let high = (in.tip.x - in.local_uv.y) / max(in.tip.x, .01);
+            let rag = flame_noise(vec2(in.local_uv.x * 9., in.uv_rect.x * .7 + in.uv_rect.y * .7)) - .5;
+            gain *= smoothstep(0., .22, high - .45 * side * side + .12 * rag);
+        }
         var rgb = (y * blackbody_rgb(temperature) + blue * BLUE_FOOT) * gain;
         // Far (bit 5 grown, `plume.z`): the card's whole light, its mean over its peak (`plume.x`) at this frame's power
         // (`plume.y`), as a soft blob over the grown card, so a point's light is the flame's at any distance.
