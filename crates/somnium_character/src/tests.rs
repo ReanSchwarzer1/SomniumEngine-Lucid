@@ -710,28 +710,32 @@ fn stool(stems: &[[f32; 7]]) -> Boxes {
 #[test]
 fn a_tree_of_several_stems_lets_him_go_again() {
     let way = |i: usize, of: f32| Quat::from_rotation_y(i as f32 * std::f32::consts::TAU / of) * Vec3::Z;
+    // Is he held who came from the `i`th side, and sprang at it or not? Each run is long and stands alone: side by side.
+    let held_at = |t: &Boxes, i: usize, climb: bool| {
+        let go = |velocity, jump| MoveInput { velocity, jump, climb };
+        let from = way(i, 36.0) * -2.5;
+        let mut c = at(from.x, 0.02, from.z);
+        run(&mut c, t, go(way(i, 36.0) * 4.5, false), 1.5);
+        if climb {
+            c.step(DT, &go(way(i, 36.0) * 4.5, true), t);
+            run(&mut c, t, go(way(i, 36.0) * 4.5, false), 1.0);
+        }
+        let stood = c;
+        let free = (0..12).any(|k| {
+            let mut c = stood.clone();
+            run(&mut c, t, go(way(k, 12.0) * 4.5, false), 1.5);
+            c.feet.distance(stood.feet) > 0.5
+        });
+        (!free).then_some((i, climb, stood.feet, stood.velocity.y))
+    };
     let mut held = Vec::new();
     for (name, stems) in [("apple", APPLE), ("birch", BIRCH)] {
         let t = stool(stems);
-        for (i, climb) in (0..36).flat_map(|i| [(i, false), (i, true)]) {
-            let go = |velocity, jump| MoveInput { velocity, jump, climb };
-            let from = way(i, 36.0) * -2.5;
-            let mut c = at(from.x, 0.02, from.z);
-            run(&mut c, &t, go(way(i, 36.0) * 4.5, false), 1.5);
-            if climb {
-                c.step(DT, &go(way(i, 36.0) * 4.5, true), &t);
-                run(&mut c, &t, go(way(i, 36.0) * 4.5, false), 1.0);
-            }
-            let stood = c;
-            let free = (0..12).any(|k| {
-                let mut c = stood.clone();
-                run(&mut c, &t, go(way(k, 12.0) * 4.5, false), 1.5);
-                c.feet.distance(stood.feet) > 0.5
-            });
-            if !free {
-                held.push((name, i, climb, stood.feet, stood.velocity.y));
-            }
-        }
+        let (t, held_at) = (&t, &held_at);
+        std::thread::scope(|s| {
+            let runs: Vec<_> = (0..12).map(|n| s.spawn(move || (n..36).step_by(12).flat_map(|i| [(i, false), (i, true)]).filter_map(|(i, climb)| held_at(t, i, climb)).collect::<Vec<_>>())).collect();
+            held.extend(runs.into_iter().flat_map(|r| r.join().unwrap()).map(|h| (name, h)));
+        });
     }
     assert!(held.is_empty(), "{} of 144: {held:?}", held.len());
 }
