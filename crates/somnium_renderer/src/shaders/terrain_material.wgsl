@@ -1338,7 +1338,13 @@ fn terrain_macro_sample(
 /// Centred on 1.0, so a strength of 0 is the exact identity rather than a
 /// half-strength grey — the same property the macro map's 0.5 fallback has, for
 /// the same reason.
-fn terrain_macro_octaves(world_xz: vec2<f32>, strength: vec3<f32>) -> f32 {
+///
+/// Counted from the WORLD's corner, not the tile's: a region is laid out as many terrains a kilometre wide, and bands
+/// that begin anew at every tile's corner cut the land's brightness along every border (a tenth of its value on the
+/// far shore at Celestine, 1 Jan 2027).
+fn terrain_macro_octaves(tm: TerrainMaterial, local_xz: vec2<f32>) -> f32 {
+    let world_xz = local_xz + tm.terrain_origin;
+    let strength = tm.macro_octave_strength.xyz;
     // Cycles per metre: ~1 km, ~100 m, ~10 m. Fixed rather than uniform,
     // because these are the design — the three bands the material was missing —
     // and the strengths are what an author actually wants to reach for.
@@ -1671,7 +1677,7 @@ fn terrain_generate_texel(
     // A terrain shades through whichever of the two the distance picks, and a
     // clipmap ring that disagreed with live terrain about the tint would put a
     // visible ring on the ground at the handover.
-    albedo = albedo * terrain_macro_octaves(local_xz, tm.macro_octave_strength.xyz);
+    albedo = albedo * terrain_macro_octaves(tm, local_xz);
     albedo = albedo * albedo;
     let wet = saturate(tm.wetness * moisture);
     albedo *= mix(1.0, tm.wetness_darken, wet);
@@ -1762,10 +1768,16 @@ const FAR_GAP: f32 = 2.5;
 const FAR_GAP_CONTRAST: f32 = 0.7;
 const FAR_GAP_RATIO: vec2<f32> = vec2<f32>(0.72, 1.28);
 const FAR_GAP_SLOPE: f32 = 0.8;
+/// Soft ground past its scan's own size: how much of the rock's contrast and slope it takes (`terrain_far_gap_layer`).
+const FAR_GAP_SOFT: vec2<f32> = vec2<f32>(0.75, 0.45);
 
 /// `layer`'s own scan at the two sizes, each four times the last, whose texels lie either side of a pixel's footprint,
 /// mixed so that neither ever comes or goes at a step: its lightness against its own mean, its occlusion and its slope
 /// along `at`'s two axes. Each size is turned against the one before it, so their repeats never fall together.
+///
+/// A scan of blades, straws, leaves or pebbles read at four or sixteen times its size lays straws metres long over a
+/// hillside (the bank opposite Castelmara, 1 Jan 2027). Past its own size soft ground reads the set's rock instead,
+/// whose blotches look alike at every size, and less of it; the colour stays the far colour's.
 fn terrain_far_gap_layer(
     tm: TerrainMaterial, terrain_index: u32, layer: u32, at: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>,
 ) -> vec4<f32> {
@@ -1782,7 +1794,7 @@ fn terrain_far_gap_layer(
     // One size alone for half of all footprints (either's texels are still under the pixel there): half the reads.
     let coarser = smoothstep(0.25, 0.75, level - whole);
     let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
-    let mean = max(dot(terrain_layer_fallback_albedo(tm, terrain_index, layer), lum), 1e-3);
+    let rock = terrain_wall_layer(tm, layer);
     var out = vec4<f32>(0.0);
     for (var i = 0u; i < 2u; i = i + 1u) {
         let k = whole + f32(i);
@@ -1794,22 +1806,28 @@ fn terrain_far_gap_layer(
         let across = vec2<f32>(turn.x, -turn.y);
         let along = vec2<f32>(turn.y, turn.x);
         let scale = tiling * exp2(-2.0 * k);
+        let own = k < 0.5 || rock == layer;
+        let read = select(rock, layer, own);
+        let keep = select(FAR_GAP_SOFT, vec2<f32>(1.0), own);
+        let mean = max(dot(terrain_layer_fallback_albedo(tm, terrain_index, read), lum), 1e-3);
         let s = terrain_sample_layer(
-            tm, terrain_index, layer,
+            tm, terrain_index, read,
             vec2<f32>(dot(across, at), dot(along, at)) * scale,
             vec2<f32>(dot(across, ddx), dot(along, ddx)) * scale,
             vec2<f32>(dot(across, ddy), dot(along, ddy)) * scale, false);
-        let ratio = sqrt(max(dot(s.albedo, lum), 1e-4) / mean);
+        let ratio = 1.0 + (sqrt(max(dot(s.albedo, lum), 1e-4) / mean) - 1.0) * keep.x;
         // The relief's rise along `at`'s axes: against the normal's tilt, whose two parts run with u and v.
-        let slope = -(across * s.normal_ts.x + along * s.normal_ts.y);
-        out += vec4<f32>(ratio, s.occlusion, slope) * share;
+        let slope = -(across * s.normal_ts.x + along * s.normal_ts.y) * keep.y;
+        out += vec4<f32>(ratio, mix(1.0, s.occlusion, keep.x), slope) * share;
     }
     return out;
 }
 
 /// The detail between the far colour's texels and a pixel, from the scans of a pixel's two strongest layers (`ground`;
 /// `share` is the second's part of the two, at most a half) and, on a steep face, of its walls' (`wall`), laid on it
-/// from the side: read from above, a scan stands in stripes down a cliff. `at` is terrain-local, the steps its x and z.
+/// from the side: read from above, a scan stands in stripes down a cliff. `at` is the world's own place, so a patch
+/// runs on over the edge of two terrains (past 25 m a pixel is far wider than the millimetres such a place loses);
+/// the steps are its x and z.
 fn terrain_far_gap(
     tm: TerrainMaterial,
     terrain_index: u32,
@@ -2075,7 +2093,7 @@ fn evaluate_terrain_material(
     // Applied later it would be a second, independent gain on linear radiance
     // fighting the blend rather than composing with it, and the overlay and
     // linear-light modes are defined against a perceptual operand.
-    albedo = albedo * terrain_macro_octaves(local_xz, tm.macro_octave_strength.xyz);
+    albedo = albedo * terrain_macro_octaves(tm, local_xz);
     // Far detail, in the same space and after the far colour, so it is the far colour that keeps its grain. The rail
     // is tested first and is uniform, as hex and POM are: off skips the reads.
 //!if TERRAIN_FAR_DETAIL
@@ -2147,8 +2165,7 @@ fn evaluate_terrain_material(
         let gap = terrain_far_gap(
             tm, terrain_index, vec2<u32>(selected[ia], selected[ib]),
             vec2<u32>(wall_layer, terrain_wall_layer(tm, selected[ib])), sel_w[ib] / max(sel_w[ia] + sel_w[ib], 1e-4),
-            vec3<f32>(terrain_xz.x, world_pos.y, terrain_xz.y), world_ddx, world_ddy, geo_normal,
-            terrain_macro_fade(world_pos));
+            world_pos, world_ddx, world_ddy, geo_normal, terrain_macro_fade(world_pos));
         taps += 8u;
         albedo = albedo * (gap.albedo_gain * gap.albedo_gain);
         occlusion = occlusion * gap.occlusion;

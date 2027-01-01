@@ -329,7 +329,7 @@ fn evaluate_clipmap_material(
         let fade = terrain_macro_weight(tm, macro_c.a, world_pos);
         if fade > 0.0 {
             let darken = mix(1.0, tm.wetness_darken, tap.wetness);
-            let octaves = terrain_macro_octaves(local_xz, tm.macro_octave_strength.xyz);
+            let octaves = terrain_macro_octaves(tm, local_xz);
             let detail = sqrt(albedo / max(darken, 1e-3));
             let blended = terrain_macro_blend(detail, macro_c.rgb * octaves, terrain_macro_mode(tm), fade);
             albedo = blended * blended * darken;
