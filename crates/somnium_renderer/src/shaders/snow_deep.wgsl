@@ -579,8 +579,49 @@ fn snow_tracks(xz: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(slope, deep, tread);
 }
 
-/// Snow on a finished opaque surface. `way` is `snow_way`. `geo_n` the smooth normal, `face_n` the triangle's own; `ground` the terrain,
-/// `far_ground` the stand-ins and backdrop past it.
+/// Two states of one surface, the second laid over the first.
+fn snow_blend(a: Surface, b: Surface, share: f32) -> Surface {
+    var s = b;
+    s.albedo = mix(a.albedo, b.albedo, share);
+    s.roughness = mix(a.roughness, b.roughness, share);
+    s.metallic = mix(a.metallic, b.metallic, share);
+    s.normal = normalize(mix(a.normal, b.normal, share));
+    s.bent_normal = normalize(mix(a.bent_normal, b.bent_normal, share));
+    s.occlusion = mix(a.occlusion, b.occlusion, share);
+    return s;
+}
+
+/// The mountains' thin snow (snow.wgsl) asks a made thing for its slope alone, so it lay in pale blots and bars on the
+/// upright walls of rooms above the snowline (the bell room of the Three Piers, 2 Jan 2027). Near by it lies only where
+/// the sky is open: two rays up and away from the face, and a branch before one of them shelters nothing. Stone that is
+/// marked for it (`snow_spray`) sheds it from its steep sides, with a ragged border: a fallen tower is no snow bank.
+fn snow_thin(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, face_n: vec3<f32>, made: bool, dist: f32) -> Surface {
+    var s = apply_snow(surface_in, world, geo_n);
+    if !made || all(s.albedo == surface_in.albedo) {
+        return s;
+    }
+    if snow_spray > 0.0 {
+        let footprint = dist * snow_params.p2.w;
+        let ragged = (snow_noise_3(world, 0.19) - 0.5) * 0.17 * snow_fade(footprint, 0.19)
+            + (snow_noise_3(world, 1.7) - 0.5) * 0.26 * snow_fade(footprint, 1.7);
+        let held = smoothstep(0.42, 0.6, geo_n.y + ragged - 0.3 * snow_spray) * (1.0 - smoothstep(0.6, 1.0, snow_spray));
+        if held <= 0.0 {
+            return surface_in;
+        }
+        s = snow_blend(surface_in, s, held);
+    }
+    if dist > 60.0 {
+        return s;
+    }
+    let start = world + face_n * 0.02;
+    let away = vec3<f32>(face_n.x, 0.0, face_n.z);
+    if snow_trace(0x5u, start, normalize(away * 0.5 + vec3<f32>(0.05, 1.0, 0.03)), 0.004, 200.0).x >= 0.0
+        && snow_trace(0x5u, start, normalize(away * 1.2 + vec3<f32>(-0.21, 1.0, 0.13)), 0.004, 200.0).x >= 0.0 {
+        return surface_in;
+    }
+    return s;
+}
+
 fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, face_n: vec3<f32>, ground: bool,
                    far_ground: bool, way: f32) -> Surface {
     var deep = snow_deep(world);
@@ -599,11 +640,11 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
         if far_ground && !snow_far_ground {
             return surface_in;
         }
-        return apply_snow(surface_in, world, geo_n);
+        return snow_thin(surface_in, world, geo_n, face_n, made, dist);
     }
     // A wall holds none (the steepest that could, with all the noises below at their most): most of what a town shows.
     if made && deep < 1.0 && geo_n.y < mix(0.25, -0.03, smoothstep(0.025, 0.06, footprint)) {
-        return apply_snow(surface_in, world, geo_n);
+        return snow_thin(surface_in, world, geo_n, face_n, made, dist);
     }
     // How far this point leans out of its own smooth surface: the joints between stones, the sides of clods.
     // Their flanks lean and their bottoms are dark: `gap` 0..1 across one.
@@ -903,7 +944,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
     let whole = lying_here * mix(1.0, 0.10 + 0.45 * gap, snow_glass()) * (1.0 - select(0.85, 0.12, dry) * snow_dye * (0.55 * print.w));
     var old = surface_in;
     if snow_heat <= 0.0 && (!far_ground || snow_far_ground) {
-        old = apply_snow(surface_in, world, geo_n);
+        old = snow_thin(surface_in, world, geo_n, face_n, made, dist);
     }
     old.albedo *= (1.0 - 0.4 * wet_rim);
     old.roughness = mix(old.roughness, 0.5, 0.6 * wet_rim);
@@ -941,13 +982,7 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
         }
     }
     snow_shade *= whole;
-    s.albedo = mix(old.albedo, s.albedo, whole);
-    s.roughness = mix(old.roughness, s.roughness, whole);
-    s.metallic = mix(old.metallic, s.metallic, whole);
-    s.normal = normalize(mix(old.normal, s.normal, whole));
-    s.bent_normal = normalize(mix(old.bent_normal, s.bent_normal, whole));
-    s.occlusion = mix(old.occlusion, s.occlusion, whole);
-    return s;
+    return snow_blend(old, s, whole);
 }
 
 /// Snow caught on cut-out cards (needles, leaves, bushes, far trees), 0..1: clumps of it through the crown, more on
