@@ -1391,6 +1391,11 @@ fn skin_scatter(surface: Surface, light_dir: vec3<f32>, scatter: f32) -> vec3<f3
     return surface.albedo * kd * (wrapped - vec3<f32>(saturate(n_dot_l))) * (0.8 / 3.14159265);
 }
 
+/// The colour a strand gives to what it throws back: its own, at full strength.
+fn hair_hue(albedo: vec3<f32>) -> vec3<f32> {
+    return albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 0.02);
+}
+
 /// The highlight that runs across hair (`Material.flags & 16u`, glTF extras
 /// `somnium_hair`).
 ///
@@ -1425,7 +1430,7 @@ fn hair_sky(surface: Surface, strand: vec3<f32>) -> vec3<f32> {
     let across = normalize(v - strand * dot(v, strand) + surface.normal * 0.05);
     let sheen = normalize(reflect(-v, normalize(across + strand * 0.10)) + surface.normal * 0.5);
     let through = normalize(reflect(-v, normalize(across - strand * 0.22)) + surface.normal);
-    let sky = textureSampleLevel(env_cube, env_sampler, sheen, 0.55 * ENV_MAX_MIP).rgb * 0.019
+    let sky = textureSampleLevel(env_cube, env_sampler, sheen, 0.55 * ENV_MAX_MIP).rgb * 0.019 * mix(vec3<f32>(1.0), hair_hue(surface.albedo), 0.6)
         + textureSampleLevel(env_cube, env_sampler, through, 0.8 * ENV_MAX_MIP).rgb * surface.albedo * 0.7;
     return sky * light.ibl_intensity * surface.occlusion * gi_sky_seen;
 }
@@ -1781,6 +1786,62 @@ fn apply_far_ground_detail(
 }
 
 //!endif
+/// A scanned cliff wears one picture over 17 to 30 metres (a texel is a thumb wide), so at arm's length it was blurred clay
+/// (both judges of the Spine Falls, 1 Jan 2027). There the land's own cliff stone (layer 14 of the first tile's ground set)
+/// gives the grain back: its lightness against its own mean and its slope, read through space on the planes the face lies
+/// nearest to, one repeat in two metres. Rock asks for it by a red glow of 0.00005, which is never lit.
+// ponytail: slot 0 of `terrain_materials`, whichever tile holds it; a set named by the rock if two countries' stones should differ.
+fn rock_grain(surface: ptr<function, Surface>, world: vec3<f32>, geo_normal: vec3<f32>, away: f32) {
+    let amount = 1.0 - smoothstep(5.0, 14.0, away);
+    if amount <= 0.0 || terrain_materials[0].albedo_maps[3u][2u] < 0 {
+        return;
+    }
+    var w = abs(geo_normal);
+    w = w * w * w * w;
+    w = w / max(w.x + w.y + w.z, 1.0e-4);
+    let foot = max(away, 0.3) * 0.00036;
+    let close = 1.0 - smoothstep(3.0, 8.0, away);
+    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let mean = max(dot(terrain_materials[0].layer_albedo[14u].rgb, lum), 1.0e-3);
+    var light = 0.0;
+    var lit = 0.0;
+    var grad = vec3<f32>(0.0);
+    for (var a = 0u; a < 3u; a = a + 1u) {
+        if w[a] < 0.06 {
+            light += w[a];
+            lit += w[a];
+            continue;
+        }
+        var at = world.zy;
+        var along = vec3<f32>(0.0, 0.0, 1.0);
+        var rise = vec3<f32>(0.0, 1.0, 0.0);
+        if a == 1u {
+            at = world.xz;
+            along = vec3<f32>(1.0, 0.0, 0.0);
+            rise = vec3<f32>(0.0, 0.0, 1.0);
+        } else if a == 2u {
+            at = world.xy;
+            along = vec3<f32>(1.0, 0.0, 0.0);
+        }
+        let s = terrain_sample_layer(terrain_materials[0], 0u, 14u, at * 0.5, vec2<f32>(foot, 0.0), vec2<f32>(0.0, foot), false);
+        var l = clamp(dot(s.albedo, lum) / mean, 0.4, 2.0);
+        grad += w[a] * ts_to_surfgrad(s.normal_ts, along, rise);
+        // And once more four times finer for what a hand could touch: the first repeat's own texel is a millimetre, but
+        // its stone has hardly anything smaller than a fist in it.
+        if close > 0.0 {
+            let fine = terrain_sample_layer(terrain_materials[0], 0u, 14u, at * 1.9 + vec2<f32>(0.37, 0.11),
+                vec2<f32>(foot * 3.8, 0.0), vec2<f32>(0.0, foot * 3.8), false);
+            l *= mix(1.0, clamp(dot(fine.albedo, lum) / mean, 0.5, 1.7), 0.6 * close);
+            grad += w[a] * 0.6 * close * ts_to_surfgrad(fine.normal_ts, along, rise);
+        }
+        light += w[a] * l;
+        lit += w[a] * s.occlusion;
+    }
+    (*surface).albedo = (*surface).albedo * mix(1.0, light, amount);
+    (*surface).occlusion = (*surface).occlusion * mix(1.0, lit, 0.7 * amount);
+    (*surface).normal = resolve_surfgrad((*surface).normal, grad * (0.8 * amount));
+}
+
 fn apply_weathering(
     surface: ptr<function, Surface>,
     amount: f32,
@@ -4191,6 +4252,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     surface.f0       = mix(vec3<f32>(0.04), surface.albedo, surface.metallic);
     // Under the wet coat no air touches the iris: it has no mirror of its own (two made every pupil grey under a pale sky).
     if LIVING_FACES && (material.flags & 8u) != 0u { surface.f0 = vec3<f32>(0.0); }
+    // What a head of hair throws back has the hair's own colour: a strand is a rod of tinted glass, and a wall's plain
+    // mirror on its cards made red hair grey in the sun. The white band across the strands is `hair_strand`'s.
+    if (material.flags & 16u) != 0u {
+        surface.f0 *= hair_hue(surface.albedo);
+        surface.roughness = max(surface.roughness, 0.7);
+    }
     if material.terrain_index >= 0 {
         surface.f0 = surface.f0 + vec3<f32>(terrain_wet_f0);
     } else {
@@ -4221,6 +4288,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             surface.occlusion = min(surface.occlusion, mix(0.28, 1.0, open));
         }
     }
+    if material.terrain_index < 0 && material.emissive_map < 0 && material.emissive_r > 0.0 && material.emissive_r < 0.0003 {
+        rock_grain(&surface, hit_point, geo_normal, distance(hit_point, view.camera_pos));
+    }
     // Snow lying on the finished surface (snow.wgsl; sunscar-photoreal, 6 Nov 2026): before specular antialiasing
     // and f0, after terrain, decals and wetness. Off unless a scene has a SnowCover.
     // Never on cut-out cards (leaves, needles, grass, billboards): a card's normal stands for a whole spray, so snow
@@ -4234,6 +4304,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // Fires melt it (`snow_melted`), and what glows itself is too hot for it.
         snow_pixel = in.clip_pos.xy;
         snow_glows = select(0.0, 1.0, material.emissive_map < 0 && material.emissive_r > 0.5);
+        // Stone that falling water keeps wet holds none: its material says so with a glow of 0.0002 in blue, which no eye sees.
+        snow_spray = select(0.0, saturate(material.emissive_b * 5000.0), material.emissive_map < 0 && material.emissive_b < 0.0003);
         if distance(hit_point.xz, view.camera_pos.xz) < snow_params.p5.z {
             // Nearer than winter's map: what the text without it does, and nothing more.
             if material.alpha_cutoff <= 0.0 && (snow_far_ground || (material.flags & 64u) == 0u) {
@@ -4377,6 +4449,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var body_lit = 1.0;
     if BODY_MARCH && (material.subsurface > 0.0 || (material.flags & 24u) != 0u) {
         body_lit = body_march(hit_point, geo_normal, normalize(light.direction), view_depth, in.clip_pos.xy);
+        // A lock lets a third of the light through: between two strands lies the hair's deep colour, never black.
+        if (material.flags & 16u) != 0u { body_lit = mix(0.35, 1.0, body_lit); }
         shadow_factor = min(shadow_factor, body_lit);
     }
     // Phase TSUSHIMA-F1: micro-shadowing. Folded in here for the same reason
@@ -4779,7 +4853,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 gi_texel.through);
         }
 //!endif
-        var ambient = evaluate_ibl(surface, gi_texel) * crown_sky;
+        // Skin has pores and down and throws no mirror's rim at its edge: the sky behind a cheek drew a bright line along
+        // every jaw. And what a head of hair mirrors has the hair's own colour: the plain sky in its cards was grey hair.
+        var seen = surface;
+        if material.subsurface > 0.0 {
+            seen.roughness = mix(surface.roughness, 1.0, pow(1.0 - saturate(dot(surface.normal, surface.view_dir)), 2.0));
+        }
+        var ambient = evaluate_ibl(seen, gi_texel) * crown_sky;
         if (material.flags & 8u) != 0u {
             ambient += eye_mirror(surface, geo_normal, tbn, eye_place, ambient);
         }
@@ -4843,7 +4923,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // and a traced sky reaches a room only through its windows, which left the Town's houses fog and their metal
         // and glossy things without the sky they reflect.
         if path_traced {
-            ambient = evaluate_ibl(surface, untraced_light());
+            ambient = evaluate_ibl(seen, untraced_light());
             if (material.flags & 8u) != 0u {
                 ambient += eye_mirror(surface, geo_normal, tbn, eye_place, ambient);
             }
@@ -4950,6 +5030,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // Phase 24T: self-emitted light. Independent of every light in the
         // scene by definition — a screen is just as bright in a dark room.
         var emissive = vec3<f32>(material.emissive_r, material.emissive_g, material.emissive_b);
+        // A glow under 0.0003 is a word to this shader (wet rock, a rock's grain), not a light.
+        if material.emissive_map < 0 && max(emissive.x, max(emissive.y, emissive.z)) < 0.0003 {
+            emissive = vec3<f32>(0.0);
+        }
         if material.emissive_map >= 0 {
             if analytic_grad {
                 emissive *= textureSampleGrad(

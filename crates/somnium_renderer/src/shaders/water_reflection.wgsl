@@ -142,7 +142,7 @@ fn sample_ggx_h(xi: vec2<f32>, n: vec3<f32>, roughness: f32) -> vec3<f32> {
     return normalize(orthonormal_basis(n) * h_local);
 }
 
-fn shade_hit(hit: RtHit, wo: vec3<f32>) -> vec3<f32> {
+fn shade_hit(hit: RtHit, wo: vec3<f32>, seed: ptr<function, u32>) -> vec3<f32> {
     var surface: Surface;
     surface.albedo = hit.albedo;
     surface.roughness = hit.roughness;
@@ -159,7 +159,7 @@ fn shade_hit(hit: RtHit, wo: vec3<f32>) -> vec3<f32> {
     if dot(hit.normal, sun_l) > 0.0 && light.direction.y > 0.0 {
         shadow = sample_cascade_shadow(hit.pos, view_depth)
             * cloud_sun(cloud_shadow_tex, default_sampler, cloud_shadow_params, hit.pos);
-        if shadow > 0.0 && !open_along(hit.pos + hit.normal * 0.05, sun_l, 0.05) {
+        if shadow > 0.0 && !open_along(hit.pos + hit.normal * 0.05, sun_l, 0.05, 10000.0) {
             shadow = 0.0;
         }
     }
@@ -178,7 +178,13 @@ fn shade_hit(hit: RtHit, wo: vec3<f32>) -> vec3<f32> {
     ).rgb;
     let spec_f = surface.f0 + (vec3<f32>(1.0) - surface.f0) * pow(1.0 - n_dot_v, 5.0);
     let specular = prefiltered * spec_f;
-    let ibl = (diffuse + specular) * light.ibl_intensity;
+    // How much of the sky this wall itself sees: one ray into its half of the dome a frame, gathered with the rest. Without
+    // it a cellar's wall lay in the water as bright as in the open (lane oldland, 1 Jan 2027). Under 60 m: a far hill is no roof.
+    let xi = reflect_rand(seed);
+    let phi = 6.28318530718 * reflect_rand(seed);
+    let out = orthonormal_basis(hit.normal) * vec3<f32>(sqrt(xi) * cos(phi), sqrt(xi) * sin(phi), sqrt(1.0 - xi));
+    let sky = select(0.0, 1.0, open_along(hit.pos + hit.normal * 0.05, normalize(vec3<f32>(out.x, max(out.y, 0.03), out.z)), 0.02, 60.0));
+    let ibl = (diffuse + specular) * light.ibl_intensity * sky;
 
     return sun + ibl + hit.emissive;
 }
@@ -186,11 +192,11 @@ fn shade_hit(hit: RtHit, wo: vec3<f32>) -> vec3<f32> {
 /// Whether the sky is open along `dir`. The raster cascades hold nothing where the sun is traced (and answer "lit"), so
 /// water in a hill's shade, and a shaded hill mirrored in it, shone as in full sun beside ground that lay dark.
 /// As `restir_di.wgsl` `occluded` for a ray from the ground: cut-outs by their texel, the ground's underside let through.
-fn open_along(origin: vec3<f32>, dir: vec3<f32>, t_min: f32) -> bool {
+fn open_along(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32) -> bool {
     rt_ground_origin = true;
     rt_ray_dir = dir;
     var rq: ray_query;
-    rayQueryInitialize(&rq, accel, RayDesc(0x6u, 0x1u, t_min, 10000.0, origin, dir));
+    rayQueryInitialize(&rq, accel, RayDesc(0x6u, 0x1u, t_min, t_max, origin, dir));
     while rayQueryProceed(&rq) {
         if rt_candidate_is_covered(rayQueryGetCandidateIntersection(&rq)) {
             rayQueryConfirmIntersection(&rq);
@@ -212,7 +218,7 @@ fn light_on_water(world: vec3<f32>, uv: vec2<f32>, load_coord: vec2<i32>, view_d
         let r = light.sun_angular_radius * sqrt(reflect_rand(seed));
         let turn = 6.28318530718 * reflect_rand(seed);
         let dir = normalize(orthonormal_basis(sun_l) * vec3<f32>(r * cos(turn), r * sin(turn), 1.0));
-        sun = select(0.0, 1.0, open_along(origin, dir, t_min));
+        sun = select(0.0, 1.0, open_along(origin, dir, t_min, 10000.0));
     }
     let xi = reflect_rand(seed);
     let phi = 6.28318530718 * reflect_rand(seed);
@@ -224,7 +230,7 @@ fn light_on_water(world: vec3<f32>, uv: vec2<f32>, load_coord: vec2<i32>, view_d
     let hit = rt_trace(origin, normalize(up), t_min, 400.0);
     rt_ground_origin = false;
     if hit.hit {
-        let lit = shade_hit(hit, -normalize(up));
+        let lit = shade_hit(hit, -normalize(up), seed);
         if all(lit == lit) {
             // One sunlit leaf close by must not light the river: no more than twice the open sky.
             dome = min(max(lit, vec3<f32>(0.0)), dome * 2.0);
@@ -411,7 +417,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let hit = rt_trace(origin, dir, 0.05, 4000.0);
             if hit.hit {
                 reflect_distance = distance(hit.pos, origin);
-                let lit = shade_hit(hit, -dir);
+                let lit = shade_hit(hit, -dir, &seed);
                 if all(lit == lit) {
                     reflect_result = vec4<f32>(max(lit, vec3<f32>(0.0)), 1.0);
                 } else {
@@ -456,7 +462,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let rhit = rt_trace(rorigin, rdir, 0.05, 4000.0);
             if rhit.hit {
                 refract_distance = distance(rhit.pos, rorigin);
-                let lit = shade_hit(rhit, -rdir);
+                var refract_seed = gid.x * 4513u + gid.y * 31337u + params.frame * 7919u;
+                let lit = shade_hit(rhit, -rdir, &refract_seed);
                 if all(lit == lit) {
                     refract_result = vec4<f32>(max(lit, vec3<f32>(0.0)), 1.0);
                 }

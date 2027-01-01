@@ -25,6 +25,8 @@ var<private> snow_water: bool = false;
 /// nothing lies on that.
 var<private> snow_pixel: vec2<f32> = vec2<f32>(0.0);
 var<private> snow_glows: f32 = 0.0;
+/// 1 on rock in the spray of a fall, 0.5 on rock round it (shading.wgsl sets it from the material).
+var<private> snow_spray: f32 = 0.0;
 /// How far a fire has melted this pixel bare, 0..1: `snow_deep` sets it.
 var<private> snow_heat: f32 = 0.0;
 
@@ -230,39 +232,60 @@ fn snow_lay(s_in: Surface, amount: f32, n: vec3<f32>, edge: f32) -> Surface {
     return s;
 }
 
+/// Smooth value noise through space at `cell` metres, 0..1. A noise of xz leant by the height is drawn out along the fall
+/// line on every wall whose lean cancels it (53 degrees down toward (0.61, -0.43)): the snow of whole valley sides stood
+/// there in long streaks of camouflage (Sunscar's Spine and Fjell, 1 Jan 2027).
+fn snow_noise_3(world: vec3<f32>, cell: f32) -> f32 {
+    let p = world / cell;
+    let i = vec3<i32>(floor(p));
+    let f = p - floor(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    var at = vec2<f32>(0.0);
+    for (var k = 0; k < 2; k++) {
+        let o = snow_pcg(u32(i.y + k));
+        let c = i.xz + vec2<i32>(i32(o & 0xffffu), i32(o >> 16u));
+        at[k] = mix(mix(snow_cell(c), snow_cell(c + vec2<i32>(1, 0)), u.x),
+            mix(snow_cell(c + vec2<i32>(0, 1)), snow_cell(c + vec2<i32>(1, 1)), u.x), u.z);
+    }
+    return mix(at.x, at.y, u.y);
+}
+
 /// The share of the ground (terrain and far ground) that holds snow, 0..1. Snow lies up to some 55 degrees and thins out
 /// by 65, sooner on ribs and faces the wind strikes, later in gullies and on the lee side; it breaks against the rock's
 /// own relief (`shading_n` against `geo_n`) at every size a pixel can hold, and rock too steep for it is still dusted.
 /// Where a pixel covers metres the edge is soft: rock and snow are mixed in it.
 fn snow_ground_cover(world: vec3<f32>, geo_n: vec3<f32>, shading_n: vec3<f32>, footprint: f32) -> f32 {
-    let q = world.xz + world.y * vec2<f32>(0.61, -0.43);
     let steep = length(geo_n.xz);
     let fall = select(vec2<f32>(1.0, 0.0), geo_n.xz / max(steep, 1e-4), steep > 1e-3);
     let wind = snow_params.p3.xy / max(length(snow_params.p3.xy), 1e-4);
     let on_slope = smoothstep(0.35, 0.65, steep);
-    var h = geo_n.y + (shading_n.y - geo_n.y) * 0.45 + 0.07 * dot(fall, wind) * steep;
+    // On a wall near by the rock's own ledges hold it, and the noises only say where more of it lies and where less.
+    let ledge = shading_n.y - geo_n.y;
+    let held = on_slope * snow_fade(footprint, 0.25);
+    var h = geo_n.y + ledge * mix(0.45, 0.66, held) + 0.07 * dot(fall, wind) * steep;
     // Level ground is covered whatever the noises below say (together they take 0.35 at most): most of a snow town.
     if on_slope <= 0.0 && h > 0.98 {
         return 1.0;
     }
-    h += (snow_noise(q, 71.0) - 0.5) * 0.16 * snow_fade(footprint, 71.0);
-    h += (snow_noise(q, 17.0) - 0.5) * 0.17 * snow_fade(footprint, 17.0);
-    h += (snow_noise(q, 4.3) - 0.5) * 0.15 * snow_fade(footprint, 4.3);
-    h += (snow_noise(q, 1.1) - 0.5) * 0.12 * snow_fade(footprint, 1.1);
-    h += (snow_noise(q, 0.27) - 0.5) * 0.10 * snow_fade(footprint, 0.27);
+    h += (snow_noise_3(world, 71.0) - 0.5) * 0.16 * snow_fade(footprint, 71.0);
+    h += (snow_noise_3(world, 17.0) - 0.5) * 0.17 * snow_fade(footprint, 17.0);
+    h += (snow_noise_3(world, 4.3) - 0.5) * mix(0.15, 0.24, held) * snow_fade(footprint, 4.3);
+    h += (snow_noise_3(world, 1.1) - 0.5) * mix(0.12, 0.07, held) * snow_fade(footprint, 1.1);
+    h += (snow_noise_3(world, 0.27) - 0.5) * mix(0.10, 0.04, held) * snow_fade(footprint, 0.27);
     if on_slope > 0.0 {
         h += (snow_streaks(world.xz, fall, 9.0, 60.0) - 0.5) * 0.30 * snow_fade(footprint, 9.0) * on_slope;
         h += (snow_streaks(world.xz, fall, 47.0, 260.0) - 0.5) * 0.34 * snow_fade(footprint, 47.0) * on_slope;
     }
     // With the ground's own relief under it (`FAR_GAP`) the edge is drawn by that, not by a blur.
     let relief = terrain_materials[0].strata.w > FAR_GAP;
-    let soft = mix(0.045, select(0.10, 0.06, relief), smoothstep(0.2, 3.0, footprint));
+    let soft = mix(0.045 + 0.05 * held, select(0.10, 0.06, relief), smoothstep(0.2, 3.0, footprint));
     let lies = smoothstep(0.52 - soft, 0.52 + soft, h);
-    // Blown snow in the cracks of a face: up to a third of it, none on what hangs over.
-    let speck = snow_noise(q * vec2<f32>(1.0, 0.7), 0.6) * 0.6 + snow_noise(q, 0.16) * 0.4;
+    // Blown snow on the ledges of a face too steep for it, in drifts, none on what hangs over. (By a noise alone it was a
+    // third of every wall in blots.)
+    let speck = snow_noise_3(world, 2.3) * 0.6 + snow_noise_3(world, 0.16) * 0.4;
     let near = snow_fade(footprint, 0.6);
     let far_dust = select(0.13, mix(0.13, 0.05, smoothstep(1.0, 3.0, footprint)), relief);
-    let dusted = mix(far_dust, smoothstep(0.56, 0.7, speck + 0.25 * (shading_n.y - geo_n.y)) * 0.8, near) * smoothstep(0.0, 0.35, h);
+    let dusted = mix(far_dust, smoothstep(0.08, 0.22, ledge + 0.5 * (speck - 0.5)) * 0.8, near) * smoothstep(0.0, 0.35, h);
     return max(lies, dusted);
 }
 
@@ -846,19 +869,26 @@ fn apply_snow_deep(surface_in: Surface, world: vec3<f32>, smooth_n: vec3<f32>, f
         // have one slope either way, and what lies nearly level is not broken.
         let far_mesh = smoothstep(0.025, 0.06, footprint);
         // (The face's own slope only keeps snow off what stands upright: at 0.1 a fire bowl held it in triangles, s14b.)
-        let up = mix(min(geo_n.y, face_n.y + 0.25), geo_n.y, far_mesh);
+        // A steep rock near by: its ledges are in the picture of its normals, so they hold the snow and not whole triangles
+        // (shards of white paper on a draped cliff), and its noises are taken through space (the leant ones ran down it in
+        // streaks like birch bark: the Spine Falls, 1 Jan 2027).
+        let rocky = smoothstep(0.05, 0.25, geo_n.y) * (1.0 - smoothstep(0.62, 0.80, geo_n.y)) * (1.0 - far_mesh);
+        let ledge = clamp(s.normal.y - geo_n.y, -0.45, 0.45) * snow_fade(footprint, 0.25);
+        let fine_r = mix(fine, snow_noise_3(world, 0.19) - 0.5, rocky);
+        let mid_r = mix(mid, snow_noise_3(world, 1.7) - 0.5, rocky);
+        let up = mix(mix(min(geo_n.y, face_n.y + 0.25), geo_n.y + 0.3 * ledge, rocky), geo_n.y, far_mesh);
         let wind = snow_params.p3.xy / max(length(snow_params.p3.xy), 1e-4);
-        var ragged = (fine * 0.22 * snow_fade(footprint, 0.19) + mid * 0.1 * snow_fade(footprint, 1.7));
+        var ragged = (fine_r * mix(0.22, 0.17, rocky) * snow_fade(footprint, 0.19) + mid_r * mix(0.1, 0.26, rocky) * snow_fade(footprint, 1.7));
         if far_mesh > 0.0 {
             let q = world.xz + world.y * vec2<f32>(0.61, -0.43);
             let broken = (snow_noise(q, 17.0) - 0.5) * 0.17 + (snow_noise(q, 4.3) - 0.5) * 0.22 * snow_fade(footprint, 4.3)
                 + (snow_noise(q, 1.1) - 0.5) * 0.16 * snow_fade(footprint, 1.1);
             ragged += broken * far_mesh * (1.0 - smoothstep(0.62, 0.80, geo_n.y));
         }
-        var amount = smoothstep(0.42, 0.6, up + ragged - 0.1 * saturate(-dot(geo_n.xz, wind)));
+        var amount = smoothstep(0.42 - 0.05 * rocky, 0.6 + 0.10 * rocky, up + ragged - 0.1 * saturate(-dot(geo_n.xz, wind)) - 0.3 * snow_spray) * (1.0 - smoothstep(0.6, 1.0, snow_spray));
         if amount > 0.0 {
-            let open = snow_open(world + face_n * 0.02, 0.004, dist);
-            amount *= smoothstep(0.25, 0.6, open + fine * 0.35);
+            let open = snow_open(world + mix(face_n * 0.02, geo_n * 0.10 + vec3<f32>(0.0, 0.08, 0.0), rocky), 0.004, dist);
+            amount *= smoothstep(0.25, 0.6, open + fine_r * 0.35);
             let skin = snow_skin(world.xz, footprint, 0.35);
             let lying = normalize(mix(mix(geo_n, s.normal, 0.12), vec3<f32>(0.0, 1.0, 0.0), 0.3));
             s = snow_lay(s, amount, normalize(lying - vec3<f32>(skin.x, 0.0, skin.y)), 0.0);

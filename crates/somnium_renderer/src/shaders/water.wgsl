@@ -674,6 +674,8 @@ struct VertexOutput {
     @location(1) uv: vec2<f32>,
     @location(2) screen_velocity: vec2<f32>,
     @location(3) wave_height: f32,
+    /// The mesh's own normal: falling water's carrier (fall_surface), or a level body's boil in x.
+    @location(4) fall: vec3<f32>,
 }
 
 @vertex
@@ -684,14 +686,15 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     let p = local_coord(input.uv);
     let current_wave = evaluate_waves(p, frame.current_time, shore);
     let previous_wave = evaluate_waves(p, frame.previous_time, shore);
-    let spectrum_wave = spectral_displacement(p, shore);
+    let level = select(1.0, 0.0, input.normal.y < -0.5);
+    let spectrum_wave = spectral_displacement(p, shore) * level;
     let base_world = (instance.model * vec4<f32>(input.position, 1.0)).xyz;
     let current_world = base_world + (instance.model
-        * vec4<f32>(current_wave.displacement + spectrum_wave, 0.0)).xyz;
+        * vec4<f32>(current_wave.displacement * level + spectrum_wave, 0.0)).xyz;
     // Spectral displacement history remains visual-only in this tier; reusing
     // the current sample avoids inventing a false whole-wave motion vector.
     let previous_world = base_world + (instance.model
-        * vec4<f32>(previous_wave.displacement + spectrum_wave, 0.0)).xyz;
+        * vec4<f32>(previous_wave.displacement * level + spectrum_wave, 0.0)).xyz;
     let current_clip = frame.current_view_proj * vec4<f32>(current_world, 1.0);
     let previous_clip = frame.previous_view_proj * vec4<f32>(previous_world, 1.0);
     let current_ndc = current_clip.xy / current_clip.w;
@@ -699,6 +702,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
     output.world_position = current_world;
     output.uv = input.uv;
+    output.fall = input.normal;
     // IV-K3: Pass wave height to fragment for SSS calculation.
     output.wave_height = (current_wave.displacement + spectrum_wave).y;
     output.screen_velocity = select(
@@ -795,6 +799,11 @@ const SHORE_SOFT_METRES: f32 = 0.9;
 /// cutting at it. The step is still there in the depth buffer; it stops being
 /// visible because nothing changes abruptly across it.
 fn soft_edge(clip_pos: vec4<f32>, world_position: vec3<f32>) -> f32 {
+    return clamp(metres_before(clip_pos, world_position) / SHORE_SOFT_METRES, 0.0, 1.0);
+}
+
+/// How far this surface stands before what is solid behind it, along the view.
+fn metres_before(clip_pos: vec4<f32>, world_position: vec3<f32>) -> f32 {
     let dimensions = textureDimensions(depth_texture);
     let coord = clamp(
         vec2<i32>(clip_pos.xy),
@@ -805,15 +814,171 @@ fn soft_edge(clip_pos: vec4<f32>, world_position: vec3<f32>) -> f32 {
     // Nothing behind this pixel: open water against the sky needs no fade, and
     // reconstructing a world position from a cleared depth (reversed-Z's 0) would be nonsense.
     if scene <= 0.0 {
-        return 1.0;
+        return 1000.0;
     }
     let uv = (vec2<f32>(coord) + vec2<f32>(0.5)) / vec2<f32>(dimensions);
-    let behind = view_depth(reconstruct_world(uv, scene)) - view_depth(world_position);
-    return clamp(behind / SHORE_SOFT_METRES, 0.0, 1.0);
+    return view_depth(reconstruct_world(uv, scene)) - view_depth(world_position);
+}
+
+// ── Falling water (the lead, 1 Jan 2027) ─────────────────────────────────────────────────────────────────────────
+//
+// A level body's shading takes its normal from the waves, so a hanging sheet mirrored the sky: a flat grey curtain. A mesh
+// now says that its water falls by its normals, which level water does not read:
+//   x = 4 * code + across (-1..1 from edge to edge), code = the sheet's number (0..14, 15 = mist) + 16 * its half width at
+//       the lip in quarter metres
+//   y = -(1 + metres fallen)   (mist: tenths of its height above the foot)
+//   z = seconds since this water left the lip
+// What falls keeps its shape while it falls: the picture is drawn in "when did this parcel leave the lip" (z - now), so a
+// lump that is a hand long at the lip is metres long at the foot, as in the real thing, and it speeds up by itself.
+
+/// The sheet's own two directions from the screen's steps: along its edge (column 0) and the side away from the cliff (1).
+/// Taken from the eye instead, neighbouring triangles of the lip, seen edge-on from below, mirrored sky and ground by turns.
+fn fall_frame(across_screen: vec3<f32>, down_screen: vec3<f32>, fall_x: vec3<f32>, fall_y: vec3<f32>) -> mat2x3<f32> {
+    let turn = select(-1.0, 1.0, fall_x.x * fall_y.z - fall_y.x * fall_x.z >= 0.0);
+    return mat2x3<f32>(turn * (across_screen * fall_y.z - down_screen * fall_x.z), turn * cross(across_screen, down_screen));
+}
+
+/// Value noise that fades to its mean where a cell is finer than a pixel.
+fn fall_grain(across: f32, phase: f32, per_metre: f32, per_second: f32, seed: f32, pixel: f32) -> f32 {
+    return mix(shore_noise(vec2<f32>(across * per_metre + seed * 7.31, phase * per_second + seed * 3.17)), 0.5,
+        smoothstep(0.35, 1.0, pixel * per_metre));
+}
+
+/// Lumps of water torn loose at the lip: a bright head that runs ahead and a tail left above it; `frayed` tears its outline.
+fn fall_comets(across: f32, phase: f32, wide: f32, rate: f32, seed: f32, frayed: f32) -> f32 {
+    let c = across / wide;
+    var most = 0.0;
+    for (var j = -1; j <= 1; j = j + 1) {
+        let column = floor(c) + f32(j);
+        let h = shore_hash(vec2<i32>(i32(column), i32(seed) * 57 + 11));
+        let aside = c - column - 0.5 - (h.x - 0.5) * 0.7 + frayed * 0.45;
+        let run = phase * rate * (0.75 + 0.5 * h.y) + h.x * 19.0 + 1.7 * aside * aside + frayed * 0.55;
+        let size = shore_hash(vec2<i32>(i32(column) * 31 + i32(seed), i32(floor(run)))).x;
+        let tail = fract(run);
+        most = max(most, tail * tail * (1.0 - smoothstep(0.80, 1.0, tail)) * 1.45 * exp(-2.6 * aside * aside) * (0.35 + 0.65 * size));
+    }
+    return most;
+}
+
+/// How much water stands at a point of a sheet, about 0..1.
+fn fall_density(across: f32, seconds: f32, fallen: f32, now: f32, sheet: f32, pixel: f32) -> f32 {
+    let phase = seconds - now;
+    let sway = (shore_noise(vec2<f32>(across * 0.55 + sheet * 5.1, phase * 1.4)) - 0.5) * 1.1 * smoothstep(1.0, 14.0, fallen);
+    let a = across + sway;
+    let strand = shore_noise(vec2<f32>(a * 0.62 + sheet * 11.3, seconds * 0.35 - now * 0.11 + sheet * 3.7));
+    let braid = shore_noise(vec2<f32>(a * 1.9 + sheet * 4.9, seconds * 0.6 - now * 0.23 + sheet * 1.9));
+    let coarse = fall_grain(a, phase, 2.7, 4.3, sheet + 1.0, pixel);
+    let fine = fall_grain(a, phase, 7.5, 11.0, sheet + 2.0, pixel);
+    let drops = fall_grain(a, phase, 23.0, 31.0, sheet + 3.0, pixel);
+    // Denser water comes over the lip in surges, which fall as broad arrowheads.
+    let surge = shore_noise(vec2<f32>(a * 0.24 + sheet * 3.1, phase * 1.1 + abs(a) * 0.10)) - 0.5;
+    return 0.30 * strand + 0.13 * braid + 0.24 * surge
+        + 0.26 * fall_comets(a, phase, 0.85, 1.7, sheet, coarse + fine - 1.0)
+        + 0.15 * coarse + 0.16 * fine + 0.13 * drops;
+}
+
+/// The white water where a fall strikes a pool: cells that well up and are carried off, 0..1. `strength` comes with the mesh.
+fn fall_boil(ground: vec2<f32>, strength: f32) -> f32 {
+    if strength < 0.01 {
+        return 0.0;
+    }
+    let now = frame.current_time % 600.0;
+    let a = shore_noise(ground * 0.8 + vec2<f32>(now * 0.9, -now * 0.6));
+    let b = shore_noise(ground * 2.3 + vec2<f32>(-now * 1.1, now * 1.7));
+    let c = shore_noise(ground * 6.1 + vec2<f32>(now * 2.3, now * 1.9));
+    return smoothstep(0.35, 0.85, strength * 1.25 + (0.5 * a + 0.3 * b + 0.2 * c - 0.5) * 0.9);
+}
+
+fn fall_surface(input: VertexOutput, pixel: f32, axes: mat2x3<f32>) -> vec4<f32> {
+    let code = round(input.fall.x * 0.25);
+    let u = input.fall.x - code * 4.0;
+    let sheet = code - 16.0 * floor(code / 16.0);
+    let across = u * floor(code / 16.0) * 0.25;
+    let fallen = -input.fall.y - 1.0;
+    let seconds = input.fall.z;
+    let now = frame.current_time % 600.0;
+    let depth = view_depth(input.world_position);
+    let v = normalize(view.camera_pos - input.world_position);
+    let screen_uv = input.clip_pos.xy / vec2<f32>(textureDimensions(depth_texture));
+    let soft = soft_edge(input.clip_pos, input.world_position);
+
+    let shadow = sample_shadow(input.world_position, depth)
+        * cloud_sun(cloud_shadow_tex, volumetric_sampler, cloud_shadow_params, input.world_position);
+    let sun_l = normalize(light.direction);
+    let moon_l = normalize(light.moon_direction);
+    let sun = light.color * shadow;
+    let moon = vec3<f32>(max(light.moon_intensity, 0.0));
+
+    let flat_normal = normalize(axes[1]);
+    let sky = (textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb * 0.55
+        + textureSampleLevel(env_cube, env_sampler, normalize(flat_normal + vec3<f32>(0.0, 0.45, 0.0)), ENV_MAX_MIP).rgb * 0.45)
+        * light.ibl_intensity;
+    let white = vec3<f32>(0.86, 0.90, 0.92);
+
+    if sheet > 14.5 {
+        // Mist: soft billows that leave the foot upwards and outwards.
+        let n = 0.5 * shore_noise(vec2<f32>(across * 0.30 + seconds, fallen * 0.34 - now * 0.34))
+            + 0.3 * shore_noise(vec2<f32>(across * 0.85 + seconds * 3.0 - now * 0.15, fallen * 0.95 - now * 0.75))
+            + 0.2 * shore_noise(vec2<f32>(across * 2.3 - seconds, fallen * 2.6 - now * 1.6));
+        let body = (1.0 - u * u) * (1.0 - u * u) * (1.0 - smoothstep(1.5, 9.5, fallen)) * smoothstep(0.0, 0.6, fallen + 0.2)
+            * smoothstep(0.10, 0.80, abs(dot(flat_normal, v)));
+        let near_eye = smoothstep(0.5, 5.0, depth);
+        let lit = white * (sky + (sun * (0.30 + 2.2 * hg_phase(0.45, dot(-v, sun_l))) + moon * 0.35) / PI);
+        return vec4<f32>(min(apply_volumetric_fog(lit, input.world_position, screen_uv), vec3<f32>(60000.0)),
+            clamp(0.55 * body * smoothstep(0.20, 0.78, n + 0.20 * body), 0.0, 1.0) * soft * near_eye);
+    }
+
+    let d = fall_density(across, seconds, fallen, now, sheet, pixel);
+    let step = max(0.14, pixel);
+    let aside = fall_density(across + step, seconds, fallen, now, sheet, pixel);
+    // Whole at the lip, torn into strands as it falls; the edges tear first and each later sheet is thinner.
+    let torn = smoothstep(0.5, 18.0, fallen);
+    let ragged = shore_noise(vec2<f32>(seconds * 2.1 - now * 1.5 + sheet * 5.0, sheet * 9.0 + sign(u) * 3.0)) - 0.5;
+    let edge = smoothstep(0.50, 1.0, abs(u) + 0.5 * ragged * (0.3 + 0.7 * torn));
+    let needed = mix(0.0, 0.385, torn) + 0.022 * sheet + 0.55 * edge;
+    let thick = smoothstep(needed, needed + 0.42, d);
+    var alpha = smoothstep(needed, needed + mix(0.34, 0.17, torn), d) * (1.0 - smoothstep(0.9, 1.0, abs(u)));
+
+    let side = normalize(axes[0]);
+    // Above the lip the brook hurries over its bed: long white streaks run with the water between dark, rippled lanes.
+    let before = 1.0 - smoothstep(0.2, 1.6, fallen);
+    // `grown` (the mesh says it: 0 where the sheet begins, 1 from 1.6 m before the lip): until then the brook's own
+    // surface is the water and this sheet only carries its foam, so no seam crosses the stream.
+    let grown = clamp(1.0 + min(fallen, 0.0) * 5.0, 0.0, 1.0);
+    let parcel = seconds - now;
+    let bent = across + 0.26 * sin(parcel * 2.3 + across * 1.7 + sheet) + 0.11 * sin(parcel * 5.9 - across * 3.1);
+    let run = 0.55 * shore_noise(vec2<f32>(bent * 2.3 + sheet * 3.0, parcel * 1.7)) + 0.45 * shore_noise(vec2<f32>(bent * 6.7, parcel * 4.3));
+    let patches = shore_noise(vec2<f32>(across * 0.55 + 7.0, parcel * 0.8 + sheet));
+    let white_run = before * smoothstep(0.50, 0.74, run + 0.34 * (patches - 0.5)) * smoothstep(0.0, 0.3, grown) * mix(0.55, 1.0, grown);
+    // The first metres are still clear water: dark and glassy, white only where it is already torn.
+    let clear = (1.0 - smoothstep(0.3, 3.4, fallen + 4.0 * (d - 0.42) * smoothstep(0.0, 2.0, fallen))) * (1.0 - 0.7 * edge) * (1.0 - 0.85 * white_run);
+    let n = normalize(flat_normal + vec3<f32>(0.0, 0.22, 0.0) - side * clamp((aside - d) / step * 0.45, -0.8, 0.8) * (1.0 - 0.85 * clear) + side * before * (run - 0.5) * 0.7);
+    let lit_side = clamp((dot(n, sun_l) + 0.40) / 1.40, 0.0, 1.0);
+    let moon_side = clamp((dot(n, moon_l) + 0.40) / 1.40, 0.0, 1.0);
+    let through = hg_phase(0.55, dot(-v, sun_l)) * (1.0 - 0.5 * thick);
+    let foam = white * mix(0.30, 1.0, smoothstep(0.34, 0.72, max(d, white_run))) * mix(0.72, 1.0, thick)
+        * (sky * 0.85 + (sun * (lit_side + 1.6 * through) + moon * moon_side) / PI);
+    let mirrored = textureSampleLevel(env_cube, env_sampler, reflect(-v, n), 1.5).rgb * light.ibl_intensity;
+    let glass = mix(vec3<f32>(0.042, 0.082, 0.076), vec3<f32>(0.034, 0.058, 0.056), before) * (sky + sun * lit_side / PI)
+        + mirrored * mix(1.0, 0.30, before) * environment_fresnel(max(abs(dot(n, v)), 0.05), 0.15)
+        + direct_specular(n, v, sun_l, sun, 0.16);
+    alpha = max(max(alpha, clear * mix(0.66, 0.93, before) * (1.0 - edge)) * smoothstep(0.35, 1.0, grown), white_run * (1.0 - edge));
+    // From under it nobody sees a brook: the run-up over the lip showed its underside against the sky, a curl of glass.
+    alpha *= 1.0 - (1.0 - smoothstep(0.0, 0.15, fallen)) * (1.0 - smoothstep(-0.03, 0.02, v.y));
+    // At the lip water lies on the rock; further down a nose of rock shows through the veil softly, never as a cut edge.
+    let against_rock = smoothstep(0.0, mix(0.12, 0.90, torn), metres_before(input.clip_pos, input.world_position));
+    return vec4<f32>(min(apply_volumetric_fog(mix(foam, glass, clear * mix(0.75, 1.0, before)), input.world_position, screen_uv), vec3<f32>(60000.0)),
+        clamp(alpha, 0.0, 1.0) * against_rock * smoothstep(0.2, 1.2, depth));
 }
 
 @fragment
 fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> ShadeOutput {
+    let across_screen = dpdx(input.world_position);
+    let down_screen = dpdy(input.world_position);
+    let fall_axes = fall_frame(across_screen, down_screen, dpdx(input.fall), dpdy(input.fall));
+    if input.fall.y < -0.5 {
+        return ShadeOutput(fall_surface(input, max(length(across_screen), length(down_screen)), fall_axes));
+    }
     // Reconstruct a continuous zero contour from the signed shoreline field.
     // A binary filtered mask still exposes its square texel grid at oblique
     // shorelines; the bilinear SDF contour is stable in world space and gets
@@ -1025,7 +1190,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
     let crest_foam = smoothstep(0.0, 1.0, spectrum.a * 0.75)
         * exp(-water_view_depth * 0.0075)
         * smoothstep(0.5, 2.0, authored_depth);
-    let foam_amount = clamp(max(max(shore_foam, crest_foam), wake.foam), 0.0, 1.0);
+    let boil = fall_boil(input.world_position.xz, input.fall.x);
+    let foam_amount = clamp(max(max(max(shore_foam, crest_foam), wake.foam), boil), 0.0, 1.0);
     let wet_band = (1.0 - smoothstep(0.0, max(material.surface_params.y * 2.5, 1.5),
         shore_distance)) * (0.35 + foam_amount * 0.65);
     transmitted *= 1.0 - wet_band * 0.16;
@@ -1033,7 +1199,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
     // Foam is a diffuse dielectric scatterer, not a bright emitter. Its colour
     // is a warm off-white well below unity so lit whitecaps land in range
     // rather than clipping the moment the sun hits them.
-    let foam_color = vec3<f32>(0.502, 0.412, 0.355);
+    let foam_color = mix(vec3<f32>(0.502, 0.412, 0.355), vec3<f32>(0.80, 0.84, 0.86), smoothstep(0.0, 0.3, input.fall.x));
 
     let roughness_map = 0.5 * (
         textureSample(tex_orm, sampler_linear, detail_uv_a).g
@@ -1159,6 +1325,10 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
 
 @fragment
 fn fs_prepass(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> PrepassOutput {
+    // Falling water mirrors nothing: it writes no surface for the reflections.
+    if input.fall.y < -0.5 {
+        discard;
+    }
     let sdf_cells = sdf_at(input.uv);
     let cell_metres = (material.bounds.z - material.bounds.x)
         / f32(max(textureDimensions(shore_sdf).x, 1u));
@@ -1261,7 +1431,8 @@ fn fs_prepass(input: VertexOutput, @builtin(front_facing) front_facing: bool) ->
     let crest_foam = smoothstep(0.0, 1.0, spectrum.a * 0.75)
         * exp(-water_view_depth * 0.0075)
         * smoothstep(0.5, 2.0, authored_depth);
-    let foam_amount = clamp(max(max(shore_foam, crest_foam), wake.foam), 0.0, 1.0);
+    let boil = fall_boil(input.world_position.xz, input.fall.x);
+    let foam_amount = clamp(max(max(max(shore_foam, crest_foam), wake.foam), boil), 0.0, 1.0);
     let roughness_map = 0.5 * (
         textureSample(tex_orm, sampler_linear, detail_uv_a).g
         + textureSample(tex_orm, sampler_linear, detail_uv_b).g * 0.65
