@@ -832,7 +832,7 @@ fn touch(volume: &Volume, target: &Combatant) -> Option<(Vec3, Option<usize>)> {
     test(&target.capsule()).map(|p| (p, None))
 }
 
-pub(super) fn collect_hits(w: &mut CombatWorld) {
+pub(super) fn collect_hits(w: &mut CombatWorld, query: &impl CombatQuery) {
     let ids = w.ids();
     for id in &ids {
         let Some(c) = w.get(*id) else {
@@ -857,6 +857,12 @@ pub(super) fn collect_hits(w: &mut CombatWorld) {
                 continue;
             }
             if let Some((point, part)) = touch(&vol, t) {
+                // A wall or a trunk between them takes the blow; what is met inside the target's own body is the target.
+                let (from, to) = (c.chest(), t.chest());
+                let cover = query.sweep(from, to, 0.03).map(|h| from.lerp(to, h.fraction));
+                if cover.is_some_and(|at| t.capsule().overlaps(&Capsule { a: at, b: at, radius: 0.05 }).is_none()) {
+                    continue;
+                }
                 let behind = t.facing.dot(planar_dir(c.position - t.position, t.facing)) < -0.5
                     && t.guard_time().is_none();
                 struck.push((*other, point, part, behind));

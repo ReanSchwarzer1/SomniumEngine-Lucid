@@ -1,4 +1,4 @@
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 use crate::boxes::{Boxes, Solid};
 use crate::{Controller, ControllerConfig, LocomotionEvent, MantleKind, Mode, MoveInput};
@@ -644,4 +644,111 @@ fn a_channel_is_dropped_into_and_swum_unless_jumped() {
         "{events:?}"
     );
     assert!(c.grounded() && c.feet.z > 3.0, "{}", c.feet);
+}
+
+/// Two trees of several stems as the game has them, an apple's stool and a birch's: each stem from, to, radius.
+const APPLE: &[[f32; 7]] = &[
+    [-0.07, -0.3, 0.0, -0.48, 0.7, -0.37, 0.13],
+    [-0.48, 0.7, -0.37, -0.69, 1.15, -0.73, 0.12],
+    [-0.69, 1.15, -0.73, -0.8, 1.4, -0.79, 0.11],
+    [-0.8, 1.4, -0.79, -0.87, 1.65, -0.76, 0.1],
+    [-0.87, 1.65, -0.76, -1.26, 2.25, -0.63, 0.1],
+    [-1.26, 2.25, -0.63, -1.46, 2.65, -0.72, 0.09],
+    [0.08, -0.1, 0.05, -0.02, 0.5, 0.47, 0.08],
+    [-0.02, 0.5, 0.47, -0.16, 0.7, 0.63, 0.08],
+    [0.25, -0.3, 0.05, 0.54, 1.15, -0.18, 0.07],
+    [0.54, 1.15, -0.18, 0.68, 1.9, -0.04, 0.06],
+    [0.68, 1.9, -0.04, 0.81, 2.65, -0.21, 0.06],
+    [-0.02, 0.5, 0.47, -0.25, 0.7, 0.69, 0.07],
+    [-0.25, 0.7, 0.69, -0.51, 0.9, 0.82, 0.08],
+    [-0.51, 0.9, 0.82, -0.73, 1.15, 0.96, 0.08],
+    [-0.73, 1.15, 0.96, -0.84, 1.4, 1.01, 0.06],
+    [-0.84, 1.4, 1.01, -0.84, 1.9, 0.95, 0.06],
+    [-0.84, 1.9, 0.95, -0.83, 2.65, 0.69, 0.06],
+    [0.03, -0.3, 0.18, -0.55, 0.7, 0.35, 0.06],
+    [-0.55, 0.7, 0.35, -0.98, 1.15, 0.19, 0.06],
+    [-0.98, 1.15, 0.19, -1.34, 1.4, 0.22, 0.06],
+    [-1.34, 1.4, 0.22, -1.51, 1.65, 0.32, 0.05],
+    [-1.51, 1.65, 0.32, -1.6, 1.9, 0.34, 0.05],
+    [-1.6, 1.9, 0.34, -1.75, 2.25, 0.25, 0.05],
+    [-1.75, 2.25, 0.25, -2.05, 2.65, 0.11, 0.04],
+    [0.01, -0.3, 0.01, 0.1, 0.9, -0.5, 0.04],
+    [0.1, 0.9, -0.5, 0.2, 1.15, -0.56, 0.04],
+    [0.2, 1.15, -0.56, 0.19, 1.4, -0.56, 0.03],
+    [0.19, 1.4, -0.56, 0.12, 1.9, -0.39, 0.03],
+    [0.12, 1.9, -0.39, 0.06, 2.65, -0.34, 0.03],
+];
+const BIRCH: &[[f32; 7]] = &[
+    [0.25, -0.3, 0.01, 0.62, 1.4, -0.05, 0.1],
+    [0.62, 1.4, -0.05, 1.05, 2.65, -0.02, 0.09],
+    [1.05, 2.65, -0.02, 1.56, 5.4, -0.03, 0.09],
+    [0.04, -0.3, -0.29, -0.08, 1.9, -0.38, 0.04],
+    [-0.08, 1.9, -0.38, -0.11, 2.65, -0.5, 0.04],
+    [-0.11, 2.65, -0.5, 0.13, 4.5, -0.82, 0.04],
+    [0.13, 4.5, -0.82, 0.14, 5.4, -0.92, 0.04],
+    [-0.22, -0.3, 0.09, -0.41, 0.9, 0.21, 0.04],
+    [-0.41, 0.9, 0.21, -0.53, 3.1, 0.44, 0.04],
+    [-0.53, 3.1, 0.44, -0.66, 5.4, 0.52, 0.04],
+];
+
+/// The ground and a tree on it, every stem a square post.
+fn stool(stems: &[[f32; 7]]) -> Boxes {
+    stems.iter().fold(Boxes::floor(0.0), |world, s| {
+        let (a, b, r) = (
+            Vec3::new(s[0], s[1], s[2]),
+            Vec3::new(s[3], s[4], s[5]),
+            s[6] * 0.9,
+        );
+        world.with(Solid {
+            center: (a + b) * 0.5,
+            half: Vec3::new(r, a.distance(b) * 0.5 + r, r),
+            rotation: Quat::from_rotation_arc(Vec3::Y, (b - a).normalize()),
+        })
+    })
+}
+
+#[test]
+fn a_tree_of_several_stems_lets_him_go_again() {
+    let way = |i: usize, of: f32| Quat::from_rotation_y(i as f32 * std::f32::consts::TAU / of) * Vec3::Z;
+    let mut held = Vec::new();
+    for (name, stems) in [("apple", APPLE), ("birch", BIRCH)] {
+        let t = stool(stems);
+        for (i, climb) in (0..36).flat_map(|i| [(i, false), (i, true)]) {
+            let go = |velocity, jump| MoveInput { velocity, jump, climb };
+            let from = way(i, 36.0) * -2.5;
+            let mut c = at(from.x, 0.02, from.z);
+            run(&mut c, &t, go(way(i, 36.0) * 4.5, false), 1.5);
+            if climb {
+                c.step(DT, &go(way(i, 36.0) * 4.5, true), &t);
+                run(&mut c, &t, go(way(i, 36.0) * 4.5, false), 1.0);
+            }
+            let stood = c;
+            let free = (0..12).any(|k| {
+                let mut c = stood.clone();
+                run(&mut c, &t, go(way(k, 12.0) * 4.5, false), 1.5);
+                c.feet.distance(stood.feet) > 0.5
+            });
+            if !free {
+                held.push((name, i, climb, stood.feet, stood.velocity.y));
+            }
+        }
+    }
+    assert!(held.is_empty(), "{} of 144: {held:?}", held.len());
+}
+
+#[test]
+fn a_steep_face_is_not_run_up_after_a_jump() {
+    for degrees in [50.0, 60.0, 70.0, 80.0] {
+        let face = Solid::ramp(Vec3::new(0.0, 0.0, 2.0), 40.0, 40.0, degrees);
+        let t = Boxes::floor(0.0).with(face);
+        let mut c = at(0.0, 0.02, 0.5);
+        run(&mut c, &t, walk(4.5), 0.2);
+        press_jump(&mut c, &t, Vec3::Z * 4.5);
+        let mut top = 0.0f32;
+        for _ in 0..600 {
+            c.step(DT, &walk(4.5), &t);
+            top = top.max(c.feet.y);
+        }
+        assert!(top < 2.2, "{degrees} degrees: {top} m up");
+    }
 }

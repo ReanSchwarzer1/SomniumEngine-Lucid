@@ -1645,7 +1645,7 @@ impl CombatWorld {
         }
 
         // 7. Melee volumes.
-        melee::collect_hits(self);
+        melee::collect_hits(self, query);
 
         // 8. Projectiles.
         projectile::step(self, world_dt, query);

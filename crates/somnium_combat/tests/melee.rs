@@ -2,11 +2,12 @@
 mod common;
 use common::*;
 use glam::Vec3;
+use somnium_combat::geometry::Obb;
 use somnium_combat::schools::{SwordSchool, Swordsmanship};
 use somnium_combat::weapon::{self, HitShape};
 use somnium_combat::world::Phase;
 use somnium_combat::{
-    Action, CombatEvent, CombatantDesc, Command, HitFlags, Press, Rank, StatusKind,
+    Action, BoxWorld, CombatEvent, CombatantDesc, Command, HitFlags, Press, Rank, StatusKind,
 };
 
 /// A click aimed at `at` (the command persists, so it must not stay held).
@@ -518,4 +519,29 @@ fn a_covered_line_stops_a_blow_dead_without_a_guard_or_stamina() {
         assert_eq!((blocked, damage_to(&events, hero) == 0.0), (cover, cover));
         assert_eq!(w.combatant(hero).unwrap().vitals.stamina.current, before);
     }
+}
+
+#[test]
+fn a_trunk_between_two_men_takes_the_blow() {
+    let struck = |half: Option<Vec3>, at: Vec3| {
+        let mut w = world();
+        let hero = fighter(&mut w, "Hero", PARTY, Vec3::ZERO, Vec3::Z, weapon::sword());
+        let man = Vec3::new(0.0, 0.0, 1.9);
+        let dummy = fighter(&mut w, "Dummy", RAIDERS, man, -Vec3::Z, weapon::unarmed());
+        let wood = BoxWorld(half.map(|half| Obb { center: at, half, rotation: glam::Quat::IDENTITY }).into_iter().collect());
+        let mut hits = 0;
+        for i in 0..60 {
+            let cmd = if i == 0 { attack(&w, dummy) } else { facing(&w, dummy) };
+            w.command(hero, cmd);
+            w.step(DT, &wood, None);
+            hits += w.drain_events().iter().filter(|e| matches!(e, CombatEvent::Damaged { target, .. } if *target == dummy)).count();
+        }
+        hits
+    };
+    let post = Some(Vec3::new(0.15, 2.0, 0.15));
+    assert_eq!(struck(None, Vec3::ZERO), 1);
+    assert_eq!(struck(post, Vec3::new(0.0, 2.0, 0.95)), 0, "through the trunk");
+    assert_eq!(struck(post, Vec3::new(1.2, 2.0, 0.95)), 1, "a trunk beside them");
+    // A pell's own collider is slimmer than the pell: it is the target, no cover.
+    assert_eq!(struck(post, Vec3::new(0.0, 2.0, 1.9)), 1, "the target's own post");
 }

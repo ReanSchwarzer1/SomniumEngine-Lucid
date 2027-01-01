@@ -682,6 +682,12 @@ impl Controller {
             events.push(LocomotionEvent::Landed {
                 speed: falling.max(0.0),
             });
+        } else if self.velocity.y < 0.0
+            && self.slide(terrain, self.feet, Vec3::NEG_Y * 0.05, false).0.length() < 0.02
+        {
+            // Wedged (the stems of a tree, two boulders): nothing lets him down, so he stands on what holds him.
+            self.velocity.y = 0.0;
+            self.mode = Mode::Ground;
         }
         if let Some(depth) = self.depth(terrain)
             && depth >= c.swim_depth
