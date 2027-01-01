@@ -535,7 +535,8 @@ impl VertexPaintSync {
                 None => tracing::warn!("VertexPaint on entity {} is malformed; ignored", entity.index()),
             }
         }
-        renderer.vertex_paint.retain(|k| live.contains(&k));
+        // A host may paint what is no entity (an animated body): its keys have the top bit, which no entity reaches, and are its own to drop.
+        renderer.vertex_paint.retain(|k| k >> 63 == 1 || live.contains(&k));
         self.fingerprints.retain(|k, _| live.contains(k));
         self.unresolved.retain(|k| live.contains(k));
     }
