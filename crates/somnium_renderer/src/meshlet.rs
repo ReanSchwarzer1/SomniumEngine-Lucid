@@ -12,7 +12,9 @@
 //! not as a list of triangle indices. That only works if a meshlet's triangles
 //! are contiguous, so [`build_meshlets`] returns a permuted index buffer and the
 //! caller uploads that instead of the original. Triangle order within a draw has
-//! no effect on the rendered image, so this is free.
+//! no effect on the image of a solid mesh, so there this is free. A mesh that
+//! blends over itself and lists its triangles back to front (falling water) says
+//! so by its normals, and keeps its own order.
 //!
 //! ## Clustering
 //!
@@ -190,7 +192,11 @@ pub fn build_meshlets(vertices: &[Vertex], indices: &[u32]) -> MeshletBuild {
         .collect();
     // Tie-break on the original triangle index so the output is deterministic
     // for meshes with coincident centroids.
-    order.sort_unstable_by_key(|&(code, tri)| (code, tri));
+    // Falling water blends over itself: its mesh lists the triangles back to front, and that order must survive the upload.
+    // It says so by its normals, whose y is -(1 + metres fallen); no other mesh has a normal that long.
+    if !vertices.iter().any(|v| v.normal[1] < -1.5) {
+        order.sort_unstable_by_key(|&(code, tri)| (code, tri));
+    }
 
     // Emit the permuted index buffer and cut it into fixed-size runs.
     let mut out_indices: Vec<u32> = Vec::with_capacity(order.len() * 3);
@@ -441,6 +447,16 @@ mod tests {
         let b = build_meshlets(&verts, &idx);
         assert_eq!(b.indices.len(), idx.len());
         assert_eq!(tri_set(&b.indices), tri_set(&idx));
+    }
+
+    #[test]
+    fn a_mesh_that_blends_over_itself_keeps_its_own_order() {
+        // Listed from its far end: the sort would turn it round.
+        let (mut verts, idx) = grid(300);
+        let idx: Vec<u32> = idx.chunks(3).rev().flatten().copied().collect();
+        assert_ne!(build_meshlets(&verts, &idx).indices, idx);
+        verts[0].normal[1] = -3.0;
+        assert_eq!(build_meshlets(&verts, &idx).indices, idx);
     }
 
     #[test]
