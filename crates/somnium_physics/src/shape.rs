@@ -14,6 +14,9 @@ pub enum ColliderShape {
         half_height: f32,
         radius: f32,
     },
+    /// Many capsules of one static body: both ends of each one's axis in the body's frame, and its radius. A wood's
+    /// trunks a square at a time: one body in the broad phase where each trunk would be several.
+    Capsules(Vec<[f32; 7]>),
     /// Phase 17B: static terrain surface.
     ///
     /// `samples` is a row-major `sample_count * sample_count` grid of heights in
@@ -43,6 +46,12 @@ impl ColliderShape {
                     half_height,
                     radius,
                 } => somnium_physics_sys::jph_capsule_shape_create(*half_height, *radius),
+                ColliderShape::Capsules(all) => {
+                    if all.is_empty() || !all.iter().all(|c| c.iter().all(|v| v.is_finite()) && c[6] > 0.0) {
+                        return std::ptr::null_mut();
+                    }
+                    somnium_physics_sys::jph_capsules_shape_create(all.as_ptr().cast(), all.len() as u32)
+                }
                 ColliderShape::HeightField {
                     samples,
                     sample_count,

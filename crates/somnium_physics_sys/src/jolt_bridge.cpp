@@ -10,6 +10,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
@@ -250,6 +251,23 @@ void* jph_sphere_shape_create(float radius) {
 
 void* jph_capsule_shape_create(float half_height, float radius) {
     CapsuleShapeSettings settings(half_height, radius);
+    ShapeSettings::ShapeResult result = settings.Create();
+    if (result.HasError()) return nullptr;
+    ShapeRefC shape = result.Get();
+    shape->AddRef();
+    return const_cast<Shape*>(shape.GetPtr());
+}
+
+void* jph_capsules_shape_create(const float* capsules, uint32_t count) {
+    StaticCompoundShapeSettings settings;
+    for (uint32_t i = 0; i < count; ++i) {
+        const float* c = capsules + 7 * i;
+        const Vec3 a(c[0], c[1], c[2]), b(c[3], c[4], c[5]);
+        // A capsule whose ends meet is a ball: its settings make one of it.
+        ShapeSettings::ShapeResult one = CapsuleShapeSettings(0.5f * (b - a).Length(), c[6]).Create();
+        if (one.HasError()) return nullptr;
+        settings.AddShape(0.5f * (a + b), Quat::sFromTo(Vec3::sAxisY(), (b - a).NormalizedOr(Vec3::sAxisY())), one.Get());
+    }
     ShapeSettings::ShapeResult result = settings.Create();
     if (result.HasError()) return nullptr;
     ShapeRefC shape = result.Get();

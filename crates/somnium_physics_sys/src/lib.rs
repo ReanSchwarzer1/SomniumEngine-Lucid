@@ -84,6 +84,8 @@ unsafe extern "C" {
     pub fn jph_box_shape_create(hx: f32, hy: f32, hz: f32) -> *mut c_void;
     pub fn jph_sphere_shape_create(radius: f32) -> *mut c_void;
     pub fn jph_capsule_shape_create(half_height: f32, radius: f32) -> *mut c_void;
+    /// Seven floats a capsule (both ends of its axis, its radius), `count` of them, in one shape of a static body.
+    pub fn jph_capsules_shape_create(capsules: *const f32, count: u32) -> *mut c_void;
     /// Phase 17B terrain collider. Returns null when `sample_count` is not a
     /// power of two of at least 2, or when Jolt rejects the shape.
     pub fn jph_heightfield_shape_create(
