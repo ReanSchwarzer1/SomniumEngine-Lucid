@@ -52,6 +52,8 @@ struct ReflectParams {
 
 const ENV_MAX_MIP: f32 = 5.0;
 const IOR_WATER: f32 = 1.333;
+/// The layer of `light_on_water`, as `water.wgsl` reads it.
+const LIGHT_LAYER: i32 = 5;
 // The least rise of a reflection ray off water seen from above (sine of about 0.6 degrees): 3 m over 300 m.
 const MIN_REFLECT_RISE: f32 = 0.01;
 
@@ -152,9 +154,15 @@ fn shade_hit(hit: RtHit, wo: vec3<f32>) -> vec3<f32> {
     surface.bent_normal = hit.normal;
 
     let view_depth = max(-(params.view * vec4<f32>(hit.pos, 1.0)).z, 0.05);
-    let shadow = sample_cascade_shadow(hit.pos, view_depth)
-        * cloud_sun(cloud_shadow_tex, default_sampler, cloud_shadow_params, hit.pos);
     let sun_l = normalize(light.direction);
+    var shadow = 0.0;
+    if dot(hit.normal, sun_l) > 0.0 && light.direction.y > 0.0 {
+        shadow = sample_cascade_shadow(hit.pos, view_depth)
+            * cloud_sun(cloud_shadow_tex, default_sampler, cloud_shadow_params, hit.pos);
+        if shadow > 0.0 && !open_along(hit.pos + hit.normal * 0.05, sun_l, 0.05) {
+            shadow = 0.0;
+        }
+    }
     let sun = evaluate_brdf(surface, sun_l) * light.color * shadow;
 
     let n_dot_v = max(dot(hit.normal, wo), 1e-4);
@@ -173,6 +181,66 @@ fn shade_hit(hit: RtHit, wo: vec3<f32>) -> vec3<f32> {
     let ibl = (diffuse + specular) * light.ibl_intensity;
 
     return sun + ibl + hit.emissive;
+}
+
+/// Whether the sky is open along `dir`. The raster cascades hold nothing where the sun is traced (and answer "lit"), so
+/// water in a hill's shade, and a shaded hill mirrored in it, shone as in full sun beside ground that lay dark.
+/// As `restir_di.wgsl` `occluded` for a ray from the ground: cut-outs by their texel, the ground's underside let through.
+fn open_along(origin: vec3<f32>, dir: vec3<f32>, t_min: f32) -> bool {
+    rt_ground_origin = true;
+    rt_ray_dir = dir;
+    var rq: ray_query;
+    rayQueryInitialize(&rq, accel, RayDesc(0x6u, 0x1u, t_min, 10000.0, origin, dir));
+    while rayQueryProceed(&rq) {
+        if rt_candidate_is_covered(rayQueryGetCandidateIntersection(&rq)) {
+            rayQueryConfirmIntersection(&rq);
+        }
+    }
+    rt_ground_origin = false;
+    return rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE;
+}
+
+/// What falls on the water at this point, for its body, its foam and its glitter: rgb the light of the sky dome and of
+/// what stands before it, a = 1 + how much of the sun is seen (0: nothing known, `water.wgsl` keeps the cascades).
+/// One ray at the sun's disc and one into the dome a frame, gathered over frames.
+fn light_on_water(world: vec3<f32>, uv: vec2<f32>, load_coord: vec2<i32>, view_depth: f32, seed: ptr<function, u32>) -> vec4<f32> {
+    let t_min = max(0.05, view_depth * 0.002);
+    let origin = world + vec3<f32>(0.0, 0.05, 0.0);
+    let sun_l = normalize(light.direction);
+    var sun = 1.0;
+    if sun_l.y > 0.0 {
+        let r = light.sun_angular_radius * sqrt(reflect_rand(seed));
+        let turn = 6.28318530718 * reflect_rand(seed);
+        let dir = normalize(orthonormal_basis(sun_l) * vec3<f32>(r * cos(turn), r * sin(turn), 1.0));
+        sun = select(0.0, 1.0, open_along(origin, dir, t_min));
+    }
+    let xi = reflect_rand(seed);
+    let phi = 6.28318530718 * reflect_rand(seed);
+    let up = vec3<f32>(sqrt(xi) * cos(phi), max(sqrt(1.0 - xi), 0.02), sqrt(xi) * sin(phi));
+    // Where the sky is open: the same light `water.wgsl` took for the whole dome, so open water stays as it was.
+    var dome = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb * light.ibl_intensity;
+    rt_ground_origin = true;
+    rt_ray_dir = normalize(up);
+    let hit = rt_trace(origin, normalize(up), t_min, 400.0);
+    rt_ground_origin = false;
+    if hit.hit {
+        let lit = shade_hit(hit, -normalize(up));
+        if all(lit == lit) {
+            // One sunlit leaf close by must not light the river: no more than twice the open sky.
+            dome = min(max(lit, vec3<f32>(0.0)), dome * 2.0);
+        }
+    }
+    let now = vec4<f32>(dome, 1.0 + sun);
+    let prev_uv = uv + textureLoad(velocity_tex, load_coord, 0).xy;
+    if params.history_valid < 0.5 || any(prev_uv < vec2<f32>(0.0)) || any(prev_uv > vec2<f32>(1.0)) {
+        return now;
+    }
+    let prev = textureSampleLevel(history_tex, default_sampler, prev_uv, LIGHT_LAYER, 0.0);
+    let guide = textureSampleLevel(history_tex, default_sampler, prev_uv, 2, 0.0);
+    if prev.a < 0.99 || !all(prev == prev) || guide.a <= 0.0 || abs(guide.b - view_depth) > max(0.025 * view_depth, 0.2) {
+        return now;
+    }
+    return mix(now, prev, 0.95);
 }
 
 struct TemporalResult {
@@ -288,6 +356,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out_tex, half_coord, 2, vec4<f32>(0.0));
         textureStore(out_tex, half_coord, 3, vec4<f32>(0.0));
         textureStore(out_tex, half_coord, 4, vec4<f32>(0.0));
+        textureStore(out_tex, half_coord, LIGHT_LAYER, vec4<f32>(0.0));
         return;
     }
 
@@ -299,6 +368,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out_tex, half_coord, 2, vec4<f32>(0.0));
         textureStore(out_tex, half_coord, 3, vec4<f32>(0.0));
         textureStore(out_tex, half_coord, 4, vec4<f32>(0.0));
+        textureStore(out_tex, half_coord, LIGHT_LAYER, vec4<f32>(0.0));
         return;
     }
 
@@ -404,6 +474,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         refract_moments = temporal_seed(refract_result, refract_distance).moments;
     }
     textureStore(out_tex, half_coord, 4, refract_moments);
+    var light_seed = gid.x * 7919u + gid.y * 104729u + params.frame * 15485863u;
+    textureStore(out_tex, half_coord, LIGHT_LAYER, light_on_water(world, uv, load_coord, view_depth, &light_seed));
     textureStore(
         out_tex,
         half_coord,

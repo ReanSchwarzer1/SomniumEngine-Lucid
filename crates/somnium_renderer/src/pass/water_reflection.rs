@@ -457,8 +457,9 @@ fn half_target(
             width,
             height,
             // 0 reflection, 1 refraction, 2 previous-frame water guide,
-            // 3/4 reflection/refraction moments + sample count + hit distance.
-            depth_or_array_layers: 5,
+            // 3/4 reflection/refraction moments + sample count + hit distance,
+            // 5 the light that falls on the water (`light_on_water`).
+            depth_or_array_layers: 6,
         },
         mip_level_count: 1,
         sample_count: 1,
@@ -473,9 +474,9 @@ fn half_target(
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         // The compute pass must see every history layer. The water shading
-        // consumer only samples 0/1, but exposing five is harmless there and
+        // consumer samples 0/1/5; exposing all six is harmless there and
         // avoids an out-of-bounds layer-2 guide store.
-        array_layer_count: Some(5),
+        array_layer_count: Some(6),
         ..Default::default()
     });
     (texture, view)

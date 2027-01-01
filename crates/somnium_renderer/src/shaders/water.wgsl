@@ -728,6 +728,9 @@ fn guide_normal_toward(encoded: vec2<f32>, toward: vec3<f32>) -> vec3<f32> {
     return select(below, above, dot(above, toward) >= dot(below, toward));
 }
 
+/// The layer that holds the light falling on the water (`water_reflection.wgsl` `light_on_water`).
+const LIGHT_LAYER: i32 = 5;
+
 fn upsample_rt(
     uv: vec2<f32>,
     coverage: f32,
@@ -759,7 +762,9 @@ fn upsample_rt(
             let depth_weight = exp(-abs(guide.b - current_depth) / depth_scale);
             let normal_weight = pow(max(dot(guide_normal, current_normal), 0.0), 16.0);
             let bilinear = select(frac.x, 1.0 - frac.x, x == 0) * select(frac.y, 1.0 - frac.y, y == 0);
-            let w = bilinear * depth_weight * normal_weight * max(tap.a, 0.01) * coverage;
+            // The light's alpha is the sun's share, 1 to 2, not a confidence; 0 there is a tap without water.
+            let worth = select(max(tap.a, 0.01), step(0.99, tap.a), layer == LIGHT_LAYER);
+            let w = bilinear * depth_weight * normal_weight * worth * coverage;
             acc += tap * w;
             weight += w;
         }
@@ -919,7 +924,11 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
 
     let sun_l = normalize(light.direction);
     let moon_l = normalize(light.moon_direction);
-    let shadow = sample_shadow(input.world_position, water_view_depth)
+    // The light on this water by rays, where they are traced: the cascades hold no hill far off and then say "lit", so a
+    // river in a valley's shade shone like paint in full sun (the ford below Monargent, Sunscar, 1 Jan 2027).
+    let on_water = upsample_rt(screen_uv, coverage, n, water_view_depth, LIGHT_LAYER);
+    let traced_light = on_water.a > 0.99;
+    let shadow = select(sample_shadow(input.world_position, water_view_depth), on_water.a - 1.0, traced_light)
         * cloud_sun(cloud_shadow_tex, volumetric_sampler, cloud_shadow_params, input.world_position);
     let phase_g = clamp(material.scattering_anisotropy.a, -0.8, 0.8);
     let sun_scatter = light.color * max(dot(n, sun_l), 0.0) * shadow
@@ -927,8 +936,9 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> Sh
     let moon_color = vec3<f32>(max(light.moon_intensity, 0.0));
     let moon_scatter = moon_color * max(dot(n, moon_l), 0.0)
         * hg_phase(phase_g, dot(-v, moon_l));
-    let env_up = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
+    let open_sky = textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
         * light.ibl_intensity;
+    let env_up = select(open_sky, on_water.rgb, traced_light);
     // Light that entered the water, scattered off what is suspended in it, and
     // came back out. The single-scattering albedo is far more saturated than
     // the absorption tint, which is exactly why a deep sea reads as blue-green
