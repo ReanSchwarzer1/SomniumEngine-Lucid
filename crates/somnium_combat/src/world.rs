@@ -510,6 +510,9 @@ pub struct Combatant {
     pub cooldowns: BTreeMap<String, f64>,
     /// Knockback slide velocity, decaying.
     pub knock: Vec3,
+    /// He covers the line that the next melee hit comes on: it stops dead on his steel, from before him, whatever his action.
+    /// Set by a game whose guards have sides, every step; no brain and no command takes it down.
+    pub cover: bool,
     /// Seconds the attack button has been held.
     pub attack_held: f32,
     /// Moves started, for telling one swing from the next.
@@ -1222,6 +1225,7 @@ impl CombatWorld {
                 concealed_until: f64::NEG_INFINITY,
                 cooldowns: BTreeMap::new(),
                 knock: Vec3::ZERO,
+                cover: false,
                 attack_held: 0.0,
                 swings: 0,
                 death: None,

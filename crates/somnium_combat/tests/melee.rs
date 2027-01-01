@@ -500,3 +500,22 @@ fn a_spear_keeps_reach_and_an_axe_opens_wounds() {
     assert_eq!(from(axe), 1);
     assert!(w.combatant(hero).unwrap().status.buildup(StatusKind::Bleed) > 0.0);
 }
+
+#[test]
+fn a_covered_line_stops_a_blow_dead_without_a_guard_or_stamina() {
+    for cover in [true, false] {
+        let mut w = world();
+        let hero = fighter(&mut w, "Hero", PARTY, Vec3::ZERO, Vec3::Z, weapon::sword());
+        let raider = fighter(&mut w, "Raider", RAIDERS, Vec3::new(0.0, 0.0, 2.0), -Vec3::Z, weapon::sword());
+        let before = w.combatant(hero).unwrap().vitals.stamina.current;
+        let events = run(&mut w, 0.7, |w, i| {
+            if i == 15 {
+                w.command(raider, attack(w, hero));
+            }
+            w.combatant_mut(hero).unwrap().cover = cover;
+        });
+        let blocked = events.iter().any(|e| matches!(e, CombatEvent::Blocked { target, .. } if *target == hero));
+        assert_eq!((blocked, damage_to(&events, hero) == 0.0), (cover, cover));
+        assert_eq!(w.combatant(hero).unwrap().vitals.stamina.current, before);
+    }
+}

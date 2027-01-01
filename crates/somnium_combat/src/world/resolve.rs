@@ -92,6 +92,7 @@ fn resolve_hit(w: &mut CombatWorld, target: CombatantId, mut hit: Hit, part: Opt
     let melee = hit.flags.contains(HitFlags::MELEE);
     let rimeguard = t.knows(Form::Rimeguard);
     let noon = t.knows(Form::Noon);
+    let cover = melee && t.cover;
 
     // Parry.
     if melee
@@ -157,7 +158,7 @@ fn resolve_hit(w: &mut CombatWorld, target: CombatantId, mut hit: Hit, part: Opt
     // Block.
     if !passive
         && !hit.flags.intersects(HitFlags::UNBLOCKABLE | HitFlags::AREA)
-        && guard_time.is_some()
+        && (guard_time.is_some() || cover)
         && front
     {
         let stability = if hit.flags.contains(HitFlags::SPELL) {
@@ -166,11 +167,11 @@ fn resolve_hit(w: &mut CombatWorld, target: CombatantId, mut hit: Hit, part: Opt
             guard.stability
         };
         let cost = hit.raw_total() * guard.stamina_per_damage;
-        let held = w
-            .get_mut(target)
-            .is_some_and(|t| t.vitals.drain_stamina(cost));
-        hit.scale *= 1.0 - stability;
-        hit.poise *= 0.3;
+        let held = cover
+            || w.get_mut(target)
+                .is_some_and(|t| t.vitals.drain_stamina(cost));
+        hit.scale *= if cover { 0.0 } else { 1.0 - stability };
+        hit.poise *= if cover { 0.5 } else { 0.3 };
         for s in &mut hit.status {
             s.1 *= 0.3;
         }
