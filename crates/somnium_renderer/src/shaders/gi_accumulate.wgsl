@@ -157,6 +157,28 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             sky_n += 1.0;
         }
     }
+    if indoors {
+        // Few rays find the way out of a room. One that does stood nine texels wide for a dozen frames: pale squares winking on
+        // every dark floor and wall (ol_old22, 1 Jan 2027). Its light is right, its place is luck: this frame's sums are
+        // gathered from two rings further out as well, in pairs either side so that they keep to this plane, another turn
+        // each frame and texel.
+        let spin = fract(52.9829189 * fract(dot(vec2<f32>(g) + 5.588238 * f32(acc.frame % 64u), vec2<f32>(0.06711056, 0.00583715))));
+        for (var k = 0; k < 8; k = k + 1) {
+            let angle = 3.1415927 * (f32(k % 4) + 0.5 * f32(k / 4) + spin) / 4.0;
+            let to = vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * select(3.0, 6.0, k > 3)));
+            let there = g + to;
+            let over = g - to;
+            if any(min(there, over) < vec2<i32>(0)) || any(max(there, over) >= dims) {
+                continue;
+            }
+            let da = textureLoad(gi_in, there, 0).a;
+            let db = textureLoad(gi_in, over, 0).a;
+            if one_plane(c.a, da, db) && same_region(c.a, da) {
+                sky += textureLoad(sky_in, there, 0) + textureLoad(sky_in, over, 0);
+                sky_n += 2.0;
+            }
+        }
+    }
     if SPECK_STEP > 1 {
         // The ring further out: the bounce only (the sky's ratio is exact already and keeps its 3 x 3).
         for (var k = 0; k < 9; k = k + 1) {
