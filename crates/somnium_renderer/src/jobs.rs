@@ -13,6 +13,33 @@ use rayon::prelude::*;
 /// Chunk / item count at which a parallel loop is worth the fork-join.
 pub const PARALLEL_THRESHOLD: usize = 512;
 
+/// The frame's own threads. rayon's shared pool also compresses streamed pictures, and a frame that asks it for a
+/// millisecond's work waits until one of those, tens of milliseconds long, lets a thread go.
+static FRAME: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("frame {i}"));
+    (threads > 1).then(|| pool.build().ok()).flatten()
+});
+
+/// Run `f` with the frame's own threads under its parallel iterators.
+pub fn in_frame<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match &*FRAME {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// `f` of every element into `out`, in order and in its old allocation; in parallel once there are
+/// [`PARALLEL_THRESHOLD`].
+pub fn map_into<T: Sync, R: Send>(items: &[T], out: &mut Vec<R>, f: impl Fn(&T) -> R + Sync + Send) {
+    if items.len() >= PARALLEL_THRESHOLD {
+        in_frame(|| items.par_iter().with_min_len(PARALLEL_THRESHOLD / 2).map(f).collect_into_vec(out));
+    } else {
+        out.clear();
+        out.extend(items.iter().map(f));
+    }
+}
+
 /// Apply `f` to every element, in parallel once `items.len()` clears
 /// [`PARALLEL_THRESHOLD`].
 pub fn for_each_mut<T, F>(items: &mut [T], f: F)
@@ -21,7 +48,7 @@ where
     F: Fn(&mut T) + Sync + Send,
 {
     if items.len() >= PARALLEL_THRESHOLD {
-        items.par_iter_mut().for_each(f);
+        in_frame(|| items.par_iter_mut().for_each(f));
     } else {
         items.iter_mut().for_each(f);
     }
@@ -55,6 +82,19 @@ mod tests {
         let input: Vec<u32> = (0..64).collect();
         let out = map_expensive(&input, |&x| x * x);
         assert_eq!(out, input.iter().map(|x| x * x).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn map_into_gives_the_serial_answer_in_the_same_room() {
+        for n in [3, PARALLEL_THRESHOLD * 9 + 5] {
+            let items: Vec<usize> = (0..n).collect();
+            let mut out = Vec::with_capacity(PARALLEL_THRESHOLD * 10);
+            out.push(7);
+            let room = out.as_ptr();
+            map_into(&items, &mut out, |i| i * 3);
+            assert_eq!(out, items.iter().map(|i| i * 3).collect::<Vec<_>>());
+            assert_eq!(out.as_ptr(), room);
+        }
     }
 
     #[test]

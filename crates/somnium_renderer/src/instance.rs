@@ -107,6 +107,11 @@ impl InstancePool {
         self.instances.clear();
     }
 
+    /// The frame's first instances, one for each of `items`.
+    pub fn fill<T: Sync>(&mut self, items: &[T], f: impl Fn(&T) -> GpuInstanceData + Sync + Send) {
+        crate::jobs::map_into(items, &mut self.instances, f);
+    }
+
     /// Add an instance to the current frame's batch.
     pub fn add_instance(&mut self, data: GpuInstanceData) -> u32 {
         let id = self.instances.len() as u32;

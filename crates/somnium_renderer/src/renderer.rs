@@ -6383,34 +6383,33 @@ impl SomniumRenderer {
         self.profiler.cpu_end();
         // ── 3. Build and upload instance buffer ──────────────────────────────
         self.profiler.cpu_begin("Instances");
-        self.instances.clear();
-        for cmd in &self.draw_queue {
-            let mut instance = gpu_instance_from_cmd(&self.terrain_lod_by_vertex, cmd, shadow_debug);
-            if instance._padding == 0 && self.no_contact_meshes.contains(&cmd.vertex_offset) {
+        let (terrain_lods, no_contact, first_person) =
+            (&self.terrain_lod_by_vertex, &self.no_contact_meshes, &self.first_person_meshes);
+        self.instances.fill(&self.draw_queue, |cmd| {
+            let mut instance = gpu_instance_from_cmd(terrain_lods, cmd, shadow_debug);
+            if instance._padding == 0 && no_contact.contains(&cmd.vertex_offset) {
                 instance._padding = crate::instance::NO_CONTACT_SHADOW;
             }
-            if self.first_person_meshes.contains(&cmd.vertex_offset) {
+            if first_person.contains(&cmd.vertex_offset) {
                 instance._padding = crate::instance::FIRST_PERSON;
             }
-            self.instances.add_instance(instance);
-        }
+            instance
+        });
         // Which of two faces in one plane the visibility pass keeps, the same every frame (`depth_tie`).
         // `SOMNIUM_DEPTH_TIE=0` (comparisons only) leaves every tie at 0, as before 29 Oct 2026.
         static DEPTH_TIES: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var("SOMNIUM_DEPTH_TIE").as_deref() != Ok("0"));
         // A draw wholly past the ties' fade takes 0 without its hash: an open world's thousands of far draws.
         let tie_view = self.view_matrix;
-        let ties: Vec<u32> = self
-            .draw_queue
-            .iter()
-            .map(|cmd| {
-                if !*DEPTH_TIES || self.terrain_lod_by_vertex.contains_key(&cmd.vertex_offset) {
-                    return 0;
-                }
-                let aabb = self.geometry.mesh_aabb(cmd.vertex_offset);
-                if beyond_depth_ties(&tie_view, cmd, aabb) { 0 } else { depth_tie(cmd, aabb, false) }
-            })
-            .collect();
+        let geometry = &self.geometry;
+        let mut ties: Vec<u32> = Vec::new();
+        crate::jobs::map_into(&self.draw_queue, &mut ties, |cmd| {
+            if !*DEPTH_TIES || terrain_lods.contains_key(&cmd.vertex_offset) {
+                return 0;
+            }
+            let aabb = geometry.mesh_aabb(cmd.vertex_offset);
+            if beyond_depth_ties(&tie_view, cmd, aabb) { 0 } else { depth_tie(cmd, aabb, false) }
+        });
         self.vis_pass.set_depth_ties(&ctx.device, &ctx.queue, &ties);
         for cmd in &self.shadow_only_queue {
             self.instances.add_instance(gpu_instance_from_cmd(
@@ -7077,17 +7076,20 @@ impl SomniumRenderer {
             let geometry = &self.geometry;
             let raytrace = &self.raytrace_pass;
             let first_person = &self.first_person_casters;
-            let mut instances: Vec<(u32, u32, glam::Mat4, bool)> = self
-                .draw_queue
-                .iter()
+            let (untraced, trace_reach, eye) = (&self.untraced_meshes, &self.trace_reach, self.camera_pos);
+            let draws = &self.draw_queue;
+            use rayon::prelude::*;
+            let traced = || draws
+                .par_iter()
                 .enumerate()
+                .with_min_len(256)
                 // A draw with no bottom level never reaches the top one (`build` skips it): ask that first, before the
                 // bounds and the maths, which at 100,000 draws were most of this zone (`scale_probe`).
                 .filter(|(_, cmd)| raytrace.has_blas(cmd.vertex_offset))
                 .filter(|(_, cmd)| {
                     first_person.is_empty() || !first_person.contains(&(cmd.vertex_offset, cmd.index_offset))
                 })
-                .filter(|(_, cmd)| !self.untraced_meshes.contains(&cmd.vertex_offset))
+                .filter(|(_, cmd)| !untraced.contains(&cmd.vertex_offset))
                 // A posed mesh out of reach keeps whatever pose its bottom level last had: left out, not shown stale.
                 .filter(|(_, cmd)| {
                     posed.is_empty()
@@ -7099,11 +7101,11 @@ impl SomniumRenderer {
                         let half = (glam::Vec3::from(max) - glam::Vec3::from(min)) * 0.5;
                         cmd.transform.transform_vector3(half).length()
                     });
-                    if let Some(&reach) = self.trace_reach.get(&cmd.vertex_offset) {
+                    if let Some(&reach) = trace_reach.get(&cmd.vertex_offset) {
                         let centre = geometry.mesh_aabb(cmd.vertex_offset).map_or(cmd.transform.w_axis.truncate(), |(min, max)| {
                             cmd.transform.transform_point3((glam::Vec3::from(min) + glam::Vec3::from(max)) * 0.5)
                         });
-                        if centre.distance(self.camera_pos) - radius.min(1.0e6) > reach {
+                        if centre.distance(eye) - radius.min(1.0e6) > reach {
                             return None;
                         }
                     }
@@ -7117,6 +7119,7 @@ impl SomniumRenderer {
                     })
                 })
                 .collect();
+            let mut instances: Vec<(u32, u32, glam::Mat4, bool)> = crate::jobs::in_frame(traced);
             if batches_live {
                 // The nearest batched copies, after every submitted draw: past the top level's cap the build drops from
                 // the end, so they never push a submitted draw out unless the distance budget below chooses so.
