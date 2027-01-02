@@ -7036,7 +7036,9 @@ impl SomniumRenderer {
             let repose = self.rt_pose_tick % 2 == 0;
             for cmd in self.draw_queue.iter().filter(|_| !posed.is_empty()) {
                 let Some(&count) = posed.get(&cmd.vertex_offset) else { continue };
-                if self.first_person_casters.contains(&(cmd.vertex_offset, cmd.index_offset)) {
+                // By mesh, not by caster: a body whose lighter level casts for it is seen in parts that cast nothing, and
+                // was built again every second frame (1.4 million triangles of vertices, 5 ms; Sunscar, 2 Jan 2027).
+                if self.first_person_meshes.contains(&cmd.vertex_offset) {
                     continue;
                 }
                 let Some((min, max)) = self.geometry.mesh_aabb(cmd.vertex_offset) else { continue };
