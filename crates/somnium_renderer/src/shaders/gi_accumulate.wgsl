@@ -268,13 +268,19 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     if count > 1 {
         ceiling = min(ceiling, SPECK_RATIO * second + 1.0e-6);
     }
+    let mine = textureLoad(gi_in, g, 0).a < 0.0;
+    if mine {
+        // By all the places his light is averaged over: nine dark ones would cut down the rings round them too, and that
+        // stood as blotches on his hand.
+        let all_round = rays_around(g, dims, c.a, mine, 1.0e30, 0, 2);
+        ceiling = FIREFLY_RATIO * (total + accumulate_luma(all_round.bounce)) / (f32(count) + all_round.count) + 1.0e-6;
+    }
     var bounce = vec3<f32>(0.0);
     for (var k = 0; k < count; k = k + 1) {
         bounce += near[k].rgb * min(1.0, ceiling / max(near[k].a, 1.0e-6));
     }
     bounce = bounce / f32(count);
     sky = sky / sky_n;
-    let mine = textureLoad(gi_in, g, 0).a < 0.0;
     if mine {
         // He keeps a quarter of a second only, and nine rays a frame then stood as blotches on his fingers: two rings more.
         let more = rays_around(g, dims, c.a, mine, ceiling, 0, 2);
