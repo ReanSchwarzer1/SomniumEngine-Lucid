@@ -33,6 +33,7 @@
 //! | `SOMNIUM_IMPOSTOR_CROWN_SKY` | 0 | 1: a far tree's crown lets the sun through at its edge and is darker beneath (`shading.wgsl`). |
 //! | `SOMNIUM_SUN_CLOSE` | off | The first 5 cm of the sun's ray, near the eye, meet other drawn things too (`restir_di.wgsl`). |
 //! | `SOMNIUM_GI_SECOND_BOUNCE` | 0 | 0 to 1: a ReSTIR GI hit on a mesh is also lit by that share of the light gathered last frame (`restir_gi.wgsl`). |
+//! | `SOMNIUM_GI_EVERY` | 1 | 1 to 4: a place whose bounce light has settled traces its next ray every Nth frame (`restir_gi.wgsl`). |
 //! | `SOMNIUM_LAMP_SOFT` | 0 | 0 to 1: metres; a lamp's shadow ray aims over a flame at least this large (`shading.wgsl` `lamp_aim`). |
 //! | `SOMNIUM_LOCAL_EXPOSURE` | 0 | 0 to 1: seen from inside a room, what lies outside is held back by that share of its stops over the room (`postprocess.wgsl` `outside_hold`). |
 //! | `SOMNIUM_LAMP_MEMORY` | 0 | N: a pixel keeps its lamps' shadows and traces each lamp every Nth frame (`shading.wgsl`). |
@@ -150,6 +151,8 @@ pub struct LightSwitches {
     pub sun_close: bool,
     /// `SOMNIUM_LAMP_MEMORY=<0..>` (lane engine, 29 Dec 2026); see shading.wgsl `LAMP_MEMORY`.
     pub lamp_memory: u32,
+    /// `SOMNIUM_GI_EVERY=<1..4>` (lane engine, 2 Jan 2027); see restir_gi.wgsl `GI_EVERY`.
+    pub gi_every: u32,
     /// `SOMNIUM_GI_SECOND_BOUNCE=<0..1>` (lane engine, 29 Dec 2026); see restir_gi.wgsl `GI_SECOND_BOUNCE`.
     pub gi_second_bounce: f32,
     /// `SOMNIUM_LAMP_SOFT=<0..1>` (lane engine, 29 Dec 2026); see shading.wgsl `LAMP_SOFT`.
@@ -167,7 +170,7 @@ impl Default for LightSwitches {
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
             impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false, living_faces: false, body_march: false, dry_ground: false, impostor_crown_sky: false, room_mirror: false,
             cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0,
-            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false, calm_glints: false, grass_far: false, sun_close: false, lamp_memory: 0,
+            smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false, calm_glints: false, grass_far: false, sun_close: false, lamp_memory: 0, gi_every: 1,
             gi_second_bounce: 0.0, lamp_soft: 0.0, local_exposure: 0.0 }
     }
 }
@@ -208,6 +211,7 @@ const CALM_GLINTS: &str = "const CALM_GLINTS: bool = false;";
 const GRASS_FAR: &str = "const GRASS_FAR: bool = false;";
 const SUN_CLOSE: &str = "const SUN_CLOSE: bool = false;";
 const LAMP_MEMORY: &str = "const LAMP_MEMORY: u32 = 0u;";
+const GI_EVERY: &str = "const GI_EVERY: u32 = 1u;";
 const GI_SECOND_BOUNCE: &str = "const GI_SECOND_BOUNCE: f32 = 0.0;";
 const LAMP_SOFT: &str = "const LAMP_SOFT: f32 = 0.0;";
 const LOCAL_EXPOSURE: &str = "const LOCAL_EXPOSURE: f32 = 0.0;";
@@ -296,6 +300,7 @@ impl LightSwitches {
             grass_far: on("SOMNIUM_GRASS_FAR"),
             sun_close: on("SOMNIUM_SUN_CLOSE"),
             lamp_memory: std::env::var("SOMNIUM_LAMP_MEMORY").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            gi_every: std::env::var("SOMNIUM_GI_EVERY").ok().and_then(|v| v.parse().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(1),
             gi_second_bounce: float("SOMNIUM_GI_SECOND_BOUNCE", d.gi_second_bounce, |v| (0.0..=1.0).contains(&v)),
             lamp_soft: float("SOMNIUM_LAMP_SOFT", d.lamp_soft, |v| (0.0..=1.0).contains(&v)),
             local_exposure: float("SOMNIUM_LOCAL_EXPOSURE", d.local_exposure, |v| (0.0..=1.0).contains(&v)),
@@ -315,7 +320,7 @@ impl LightSwitches {
             || self.fog_traced || self.fog_sky_traced
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
             || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.living_faces || self.body_march || self.dry_ground || self.impostor_crown_sky || self.room_mirror || self.cloud_haze || self.heap_underside
-            || self.shore() || self.from_eye || self.calm_glints || self.grass_far || self.sun_close || self.lamp_memory > 0 || self.gi_second_bounce > 0.0 || self.lamp_soft > 0.0 || self.local_exposure > 0.0 || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
+            || self.shore() || self.from_eye || self.calm_glints || self.grass_far || self.sun_close || self.lamp_memory > 0 || self.gi_every > 1 || self.gi_second_bounce > 0.0 || self.lamp_soft > 0.0 || self.local_exposure > 0.0 || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
     }
 
     /// One line for the log and the shader fingerprint.
@@ -426,6 +431,9 @@ impl LightSwitches {
                 out = out.replace(line, &line.replace("false", "true"));
             }
         }
+        if self.gi_every > 1 {
+            out = out.replace(GI_EVERY, &format!("const GI_EVERY: u32 = {}u;", self.gi_every));
+        }
         if self.lamp_memory > 0 {
             out = out.replace(LAMP_MEMORY, &format!("const LAMP_MEMORY: u32 = {}u;", self.lamp_memory));
         }
@@ -519,6 +527,7 @@ mod tests {
         assert_eq!(include_str!("shaders/grass_blade.wgsl").matches(GRASS_FAR).count(), 1);
         assert_eq!(include_str!("shaders/restir_di.wgsl").matches(SUN_CLOSE).count(), 1);
         assert_eq!(SHADING.matches(LAMP_MEMORY).count(), 1);
+        assert_eq!(RESTIR_GI.matches(GI_EVERY).count(), 1);
         assert_eq!(SHADING.matches(LAMP_SOFT).count(), 1);
         assert_eq!(POSTPROCESS.matches(LOCAL_EXPOSURE).count(), 1);
         assert_eq!(RESTIR_GI.matches(GI_SECOND_BOUNCE).count(), 1);
@@ -554,6 +563,7 @@ mod tests {
             fog_traced: true,
             fog_sky_traced: true,
             gi_speck_step: 3,
+            gi_every: 2,
             gi_firefly_ratio: 4.0,
             gi_plane_test: true,
             terrain_morph_fix: true,
@@ -578,6 +588,7 @@ mod tests {
         let gi = lit.tune("restir_gi.wgsl", RESTIR_GI);
         assert!(gi.contains("const GI_SKY_TRACED: bool = true;"));
         assert!(gi.contains("const GI_PLANE_TEST: bool = true;"));
+        assert!(gi.contains("const GI_EVERY: u32 = 2u;"));
         let acc = lit.tune("gi_accumulate.wgsl", GI_ACCUMULATE);
         assert!(acc.contains("const SPECK_STEP: i32 = 3;") && acc.contains("const FIREFLY_RATIO: f32 = 4.0;"));
         let fog = lit.tune("volumetric.wgsl", VOLUMETRIC);

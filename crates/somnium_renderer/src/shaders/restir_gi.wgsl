@@ -181,6 +181,12 @@ const GI_ROOM_FILL: f32 = 0.35;
 /// frame at the hit's place that the hit sends on as well, in a room (`GI_ROOM_TO`). One bounce alone leaves a room whose
 /// walls no longer glow with a sky they cannot see too dark. 0, nothing changes.
 const GI_SECOND_BOUNCE: f32 = 0.0;
+/// `SOMNIUM_GI_EVERY=<1..4>` (light_switches.rs; lane engine, 2 Jan 2027): a place whose light has been gathered for
+/// GI_SETTLED frames sends its next ray every Nth frame, groups of 8 x 8 in turn, so that a whole group is spared and
+/// not half of its lanes. In between its reservoir goes on as it stands and its sky's sums get nothing, which leaves
+/// their ratio alone. What the eye has just uncovered, and his own body, send one every frame. 1, nothing changes.
+const GI_EVERY: u32 = 1u;
+const GI_SETTLED: f32 = 32.0;
 /// Last frame's result (`gi_accumulate.wgsl`, layer 0: the bounce, and the camera distance it was traced at, 0: none).
 @group(1) @binding(15) var gi_before: texture_2d_array<f32>;
 /// What was gathered at the place this texel's ray starts from: the bounce, and in alpha the share of the sky.
@@ -701,6 +707,20 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = gi_full_coord(gid.xy, full);
     let index = gid.y * dims.x + gid.x;
 
+    let surface = gi_primary_surface(coord, full);
+    // The surface's own history, found through last frame's camera and told from another's by its distance. It was the
+    // texel's until 2 Jan 2027: under a turn every sample came from a surface beside, and his hand took the road's.
+    let seen = textureLoad(vis_tex, coord, 0).x;
+    let own = seen != 0u && instances[seen - 1u]._padding == FIRST_PERSON;
+    var stood = vec2<i32>(-1);
+    if surface.valid && (u32(gi.history_valid) & 1u) != 0u {
+        stood = gi_texel_before(vec2<i32>(gid.xy), dims, surface.pos, own);
+    }
+    let settled = GI_EVERY > 1u && !own && stood.x >= 0 && textureLoad(gi_before, stood, 2, 0).r >= GI_SETTLED;
+    let rests = settled && (gid.x / 8u + gid.y / 8u + gi.frame) % GI_EVERY != 0u;
+    // A settled place's rays follow on each other as if the frames between were not there.
+    let turn = select(gi.frame, gi.frame / GI_EVERY, settled);
+
     var seed = index * 9781u + gi.frame * 6271u + 17u;
     // The ray's direction from two uniforms. With the shared masks on they come from the mask at this texel of the
     // GI grid (not of the screen: the texels averaged together are grid neighbours), so neighbours and successive
@@ -708,12 +728,11 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     // slices repeat, so each round of them is turned by a further step of the R2 sequence.
     var u = vec2<f32>(gi_rand(&seed), gi_rand(&seed));
     if gi.history_valid >= 2.0 {
-        let grain = textureLoad(grain_masks, vec2<i32>(gid.xy & vec2<u32>(63u)), i32(gi.frame & 63u), 0);
+        let grain = textureLoad(grain_masks, vec2<i32>(gid.xy & vec2<u32>(63u)), i32(turn & 63u), 0);
         seed = seed ^ u32(grain.a * 4294967295.0);
-        u = fract(grain.rg + vec2<f32>(0.7548777, 0.5698403) * f32((gi.frame / 64u) & 1023u));
+        u = fract(grain.rg + vec2<f32>(0.7548777, 0.5698403) * f32((turn / 64u) & 1023u));
     }
 
-    let surface = gi_primary_surface(coord, full);
     gi_surfaces[index] = GiCachedSurface(gi_pack_unit(surface.normal), (gi_pack_unit(surface.face) & 0xfffefffeu)
         | select(0u, 0x10000u, surface.valid) | select(0u, 1u, surface.ground));
     if !surface.valid {
@@ -726,7 +745,7 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     var r = gi_empty();
     // A thin leaf's far side gets every other ray: a checkerboard that turns each frame, so each texel sees both
     // sides in two frames and each neighbourhood sees both in one.
-    let far_side = surface.leaf > 0.0 && ((gid.x + gid.y + gi.frame) & 1u) == 1u;
+    let far_side = surface.leaf > 0.0 && ((gid.x + gid.y + turn) & 1u) == 1u;
     let ray_normal = select(surface.normal, -surface.normal, far_side);
     let push = select(surface.face, -surface.face, far_side);
     var dir = gi_sample_cosine(ray_normal, u);
@@ -738,21 +757,24 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let origin = surface.pos + push * 0.05;
     rt_ground_origin = surface.ground;
     rt_ray_dir = dir;
-    let hit = gi_trace(origin, dir, 0.05, gi.max_distance);
+    var hit = rt_miss(origin);
+    if !rests {
+        hit = gi_trace(origin, dir, 0.05, gi.max_distance);
+    }
     rt_ground_origin = false;
     // The sky's share: the environment along the ray, and again if the ray left the scene (see `sky_out`).
     let env_up = gi_luma(textureSampleLevel(gi_env, gi_env_sampler, vec3<f32>(0.0, 1.0, 0.0), GI_ENV_ROUGHEST).rgb);
     let env = min(gi_luma(textureSampleLevel(gi_env, gi_env_sampler, dir, 2.0).rgb) / max(env_up, 1.0e-9),
         GI_SKY_CEILING);
     let open = select(env, 0.0, hit.hit);
-    textureStore(sky_out, vec2<i32>(gid.xy),
-        select(vec4<f32>(open, env, 0.0, 0.0), vec4<f32>(0.0, 0.0, open, 1.0), far_side));
+    let sums = select(vec4<f32>(open, env, 0.0, 0.0), vec4<f32>(0.0, 0.0, open, 1.0), far_side);
+    textureStore(sky_out, vec2<i32>(gid.xy), select(sums, vec4<f32>(0.0), rests));
     // Bevy Solari's NO_WORLD_CACHE path rejects emissive hits. This estimator
     // does not importance-sample emissive geometry, so retaining the extremely
     // rare hits produces high-variance fireflies that wander under temporal
     // and spatial reuse. Emissive GI needs a light-sampling strategy of its own.
-    if far_side {
-        // No candidate this frame: the far side's ray counted the sky and nothing else, and the reservoir, which
+    if far_side || rests {
+        // No candidate this frame: the group rests, or the far side's ray counted the sky and nothing else, and the reservoir, which
         // holds the near side's bounce, goes on from its history as it stands.
     } else if hit.hit && all(hit.emissive <= vec3<f32>(0.0)) {
         if GI_SKY_TRACED || GI_SECOND_BOUNCE > 0.0 {
@@ -780,12 +802,7 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // ── Temporal reuse ───────────────────────────────────────────────────────
-    // The surface's own history, found through last frame's camera and told from another's by its distance. It was the
-    // texel's until 2 Jan 2027: under a turn every sample came from a surface beside, and his hand took the road's.
-    let seen = textureLoad(vis_tex, coord, 0).x;
-    let own = seen != 0u && instances[seen - 1u]._padding == FIRST_PERSON;
-    let stood = gi_texel_before(vec2<i32>(gid.xy), dims, surface.pos, own);
-    if (u32(gi.history_valid) & 1u) != 0u && stood.x >= 0 {
+    if stood.x >= 0 {
         var prev = gi_a[u32(stood.y) * dims.x + u32(stood.x)];
         if prev.m > 0.0 {
             prev.m = min(prev.m, min(GI_M_CAP, gi.history_m_cap));
