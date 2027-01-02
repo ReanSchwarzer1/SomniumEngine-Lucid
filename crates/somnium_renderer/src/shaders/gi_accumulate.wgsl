@@ -74,6 +74,18 @@ const ROOM_BLUR: f32 = 0.16;
 const ROOM_BLUR_TEXELS: f32 = 3.5;
 const ROOM_BLUR_SKY: f32 = 0.06;
 
+/// A texel's bounce and its surface's distance; the sign of the distance says whose surface it is (`OWN_FRAMES`).
+fn gi_light(at: vec2<i32>) -> vec4<f32> {
+    let t = textureLoad(gi_in, at, 0);
+    return vec4<f32>(t.rgb, abs(t.a));
+}
+
+/// The player's own body (restir_gi.wgsl writes its distance below zero) goes where the eye goes: a frame ago it stood at
+/// the same place in the picture, not where a point of the still world stood. Looked for there, its light came from twelve
+/// pixels beside at an easy turn, and the blotches crawled over the hand that holds the sword (2 Jan 2027). Its light does
+/// change as he turns, so it is kept for a quarter of a second, not for a whole one.
+const OWN_FRAMES: f32 = 16.0;
+
 fn sky_seen(sums: vec4<f32>) -> f32 {
     return saturate(sums.x / max(sums.y, 1.0e-6));
 }
@@ -115,7 +127,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     if g.x >= dims.x || g.y >= dims.y {
         return;
     }
-    let c = textureLoad(gi_in, g, 0);
+    let c = gi_light(g);
     if c.a <= 0.0 {
         textureStore(gi_out, g, 0, vec4<f32>(0.0));
         textureStore(gi_out, g, 1, vec4<f32>(0.0));
@@ -141,10 +153,10 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         if any(at < vec2<i32>(0)) || any(at >= dims) {
             continue;
         }
-        let t = textureLoad(gi_in, at, 0);
+        let t = gi_light(at);
         if indoors {
             let over = clamp(2 * g - at, vec2<i32>(0), dims - 1);
-            if !one_plane(c.a, t.a, textureLoad(gi_in, over, 0).a) {
+            if !one_plane(c.a, t.a, gi_light(over).a) {
                 continue;
             }
         }
@@ -171,8 +183,8 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             if any(min(there, over) < vec2<i32>(0)) || any(max(there, over) >= dims) {
                 continue;
             }
-            let da = textureLoad(gi_in, there, 0).a;
-            let db = textureLoad(gi_in, over, 0).a;
+            let da = gi_light(there).a;
+            let db = gi_light(over).a;
             if one_plane(c.a, da, db) && same_region(c.a, da) {
                 sky += textureLoad(sky_in, there, 0) + textureLoad(sky_in, over, 0);
                 sky_n += 2.0;
@@ -189,7 +201,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             if any(at < vec2<i32>(0)) || any(at >= dims) {
                 continue;
             }
-            let t = textureLoad(gi_in, at, 0);
+            let t = gi_light(at);
             if same_surface(c.a, t.a) {
                 near[count] = vec4<f32>(t.rgb, accumulate_luma(t.rgb));
                 count = count + 1;
@@ -228,9 +240,10 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ray = acc.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
         let before = normalize(ray.xyz / ray.w) * c.a + acc.camera_step;
         let clip = acc.prev_view_proj * vec4<f32>(before, 1.0);
-        if clip.w > 1.0e-4 {
-            let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
-            let expected = length(before);
+        let own = textureLoad(gi_in, g, 0).a < 0.0;
+        if own || clip.w > 1.0e-4 {
+            let uv = select(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, texel_pixel(g) * acc.inv_resolution, own);
+            let expected = select(length(before), c.a, own);
             // In GI texels by the grid's step, not by `dims`: the grid rounds up, so its last texel overhangs.
             let at = uv / (acc.inv_resolution * max(acc.scale, 1.0)) - 0.5;
             var old_bounce = vec3<f32>(0.0);
@@ -280,6 +293,8 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
                 frames = old_frames / weight;
                 if borrowed {
                     frames = min(frames, BORROWED_FRAMES);
+                } else if own {
+                    frames = min(frames, OWN_FRAMES);
                 }
                 old_bounce = old_bounce / weight;
                 old_sky = old_sky / weight;

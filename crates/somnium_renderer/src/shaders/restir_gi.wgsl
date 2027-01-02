@@ -866,6 +866,9 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ── Pass 2: spatial reuse, visibility, shade ─────────────────────────────────
 
+/// The player's own body (instance.rs `FIRST_PERSON`).
+const FIRST_PERSON: u32 = 0x800u;
+
 /// Keep the transport boundary representable by out_tex's rgba16float format.
 /// This is the format's largest finite value, not an exposure/firefly cutoff.
 /// In particular Inf * a zero bilateral weight must not poison a whole block
@@ -971,5 +974,11 @@ fn spatial_and_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     let indirect = r.radiance * r.w * ndl * gi.intensity;
     // Alpha carries the traced surface's camera distance (0 = nothing traced):
     // the shading pass's upsample weights by it so light never crosses an edge.
-    textureStore(out_tex, g, gi_encode_output(indirect, max(length(surface.pos - gi.camera_pos), 1.0e-3)));
+    // Below zero: the player's own body, which goes where the eye goes (gi_accumulate.wgsl finds its last frame by that).
+    var light = gi_encode_output(indirect, max(length(surface.pos - gi.camera_pos), 1.0e-3));
+    let seen = textureLoad(vis_tex, coord, 0).x;
+    if seen != 0u && instances[seen - 1u]._padding == FIRST_PERSON {
+        light.a = -light.a;
+    }
+    textureStore(out_tex, g, light);
 }
