@@ -246,3 +246,70 @@ fn practical_shadow_respects_switch_and_caster_policy_without_hiding_gi_geometry
         readback.unmap();
     }
 }
+
+/// A quick turn drew every shadow again beside itself, and a swung blade wore the light of the road behind it: the sun's
+/// share was kept by the pixel (2 Jan 2027). Row 0 turns by three pixels, in row 1 a blade has just left the third one.
+#[test]
+#[ignore = "Requires a GPU; run for changes to the traced sun"]
+fn the_suns_memory_follows_the_surface() {
+    use wgpu::util::DeviceExt;
+    let (device, queue) = gpu::device();
+    let sun = include_str!("../src/shaders/restir_di.wgsl");
+    let (kept, before) = (item(sun, "struct KeptReservoir"), item(sun, "fn kept_of("));
+    let source = format!(r#"
+        struct Params {{ camera_step: vec3<f32> }}
+        var<private> params: Params;
+        {kept}
+        @group(0) @binding(0) var<storage, read> prev_reservoirs: array<KeptReservoir>;
+        @group(0) @binding(1) var velocity_tex: texture_2d<f32>;
+        @group(0) @binding(2) var<storage, read_write> out: array<vec2<f32>>;
+        {before}
+        @compute @workgroup_size(8, 2) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+            let k = kept_of(vec2<i32>(id.xy), vec2<i32>(8, 2), vec3<f32>(0.0, 0.0, -3.0));
+            out[id.y * 8u + id.x] = vec2<f32>(k.seen, k.m);
+        }}
+    "#);
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None, layout: None, module: &shader, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
+    });
+    // Both rows: shade on the left half, sun on the right, 3 m away; the blade at 0.6 m, in the sun.
+    let was: Vec<[f32; 3]> = (0..16).map(|i| if i == 10 { [1.0, 0.6, 20.0] } else { [f32::from(u8::from(i % 8 >= 4)), 3.0, 20.0] }).collect();
+    let moved: Vec<[f32; 2]> = (0..16).map(|i| [if i < 8 { 3.0 / 8.0 } else { 0.0 }, 0.0]).collect();
+    let prev = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, contents: bytemuck::cast_slice(&was), usage: wgpu::BufferUsages::STORAGE,
+    });
+    let velocity = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor {
+        label: None, size: wgpu::Extent3d { width: 8, height: 2, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+        dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rg32Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    }, wgpu::util::TextureDataOrder::LayerMajor, bytemuck::cast_slice(&moved));
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 128, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 128, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    });
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None, layout: &pipeline.get_bind_group_layout(0), entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: prev.as_entire_binding() },
+            gpu::view(1, &velocity.create_view(&Default::default())),
+            wgpu::BindGroupEntry { binding: 2, resource: output.as_entire_binding() },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 128);
+    queue.submit([encoder.finish()]);
+    readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mapped = readback.slice(..).get_mapped_range().unwrap();
+    let got: &[[f32; 2]] = bytemuck::cast_slice(&mapped);
+    let (shade, lit, new) = ([0.0, 20.0], [1.0, 20.0], [0.0, 0.0]);
+    assert_eq!(got[..8], [shade, lit, lit, lit, lit, new, new, new], "the shadow goes with the wall, and what came in from beyond the edge has nothing");
+    assert_eq!(got[8..], [shade, shade, new, shade, lit, lit, lit, lit], "the road the blade has left keeps nothing of the blade's");
+}

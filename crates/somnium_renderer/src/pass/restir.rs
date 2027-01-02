@@ -28,6 +28,8 @@ struct RestirParams {
     /// How the sun's ray is traced: 0 opaque, as it was; 1 a ray from the ground passes the ground's underside;
     /// 2 that, and every ray passes through a cut-out's holes (`restir_di.wgsl`).
     sun_rays: f32,
+    camera_step: [f32; 3],
+    _pad: f32,
 }
 
 pub struct RestirPass {
@@ -50,6 +52,8 @@ pub struct RestirPass {
     write_index: usize,
     frame: u32,
     history_valid: bool,
+    /// The eye of the last picture recorded.
+    prev_camera: glam::Vec3,
     supported: bool,
     pub enabled: bool,
 }
@@ -84,6 +88,7 @@ impl RestirPass {
                 write_index: 0,
                 frame: 0,
                 history_valid: false,
+                prev_camera: glam::Vec3::ZERO,
                 supported: false,
                 enabled: false,
             };
@@ -176,6 +181,16 @@ impl RestirPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -220,6 +235,7 @@ impl RestirPass {
             write_index: 0,
             frame: 0,
             history_valid: false,
+            prev_camera: glam::Vec3::ZERO,
             supported: true,
             enabled: std::env::var("SOMNIUM_RESTIR").as_deref() == Ok("1"),
         };
@@ -307,6 +323,7 @@ impl RestirPass {
         tlas: &wgpu::Tlas,
         depth: &wgpu::TextureView,
         ids: &wgpu::TextureView,
+        velocity: &wgpu::TextureView,
     ) {
         if !self.binds.is_empty() {
             return;
@@ -365,6 +382,10 @@ impl RestirPass {
                             binding: 8,
                             resource: wgpu::BindingResource::TextureView(ids),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(velocity),
+                        },
                     ],
                 }));
         }
@@ -421,6 +442,8 @@ impl RestirPass {
         depth_view: &wgpu::TextureView,
         // The visibility buffer (instance and triangle a pixel drew): which pixels are the ground.
         id_view: &wgpu::TextureView,
+        // This picture's (`pass/velocity.rs`), recorded before this pass.
+        velocity_view: &wgpu::TextureView,
         view_proj: glam::Mat4,
         camera_pos: glam::Vec3,
         sun_direction: glam::Vec3,
@@ -433,7 +456,7 @@ impl RestirPass {
         if !self.active() {
             return;
         }
-        self.ensure_binds(device, tlas, depth_view, id_view);
+        self.ensure_binds(device, tlas, depth_view, id_view, velocity_view);
         let (Some(pipeline), Some(params)) = (self.pipeline.as_ref(), self.params.as_ref()) else {
             return;
         };
@@ -456,8 +479,11 @@ impl RestirPass {
                     + 2.0 * f32::from(u8::from(self.grain_enabled)),
                 camera_pos: camera_pos.to_array(),
                 sun_rays,
+                camera_step: (camera_pos - self.prev_camera).to_array(),
+                _pad: 0.0,
             }),
         );
+        self.prev_camera = camera_pos;
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ReSTIR DI"),

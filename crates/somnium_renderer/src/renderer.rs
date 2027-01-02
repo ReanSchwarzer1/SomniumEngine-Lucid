@@ -7142,6 +7142,21 @@ impl SomniumRenderer {
         // GTAO read it. Keeping the prepass as well would draw every chunk a
         // second time, from whatever LOD state the previous frame left behind.
 
+        // ── 6.8 Velocity (Phase 24AD) ────────────────────────────────────────
+        // After the visibility pass has finished writing depth and before
+        // anything that walks backwards through time reads it: the sun's traced shadow is the first.
+        self.profiler.begin(&mut encoder, "Velocity");
+        self.velocity_pass.record(
+            &ctx.queue,
+            &mut encoder,
+            &self.global_pool.lean_bind_group,
+            self.view_proj_unjittered_rel,
+            self.camera_pos,
+            self.render_width,
+            self.render_height,
+        );
+        self.profiler.end(&mut encoder);
+
         self.profiler.cpu_end();
         self.profiler.cpu_begin("Acceleration structures");
         self.frame_gen_split(ctx, encoder, crate::pass::frame_gen::SPLIT_AFTER_VISIBILITY);
@@ -7318,6 +7333,7 @@ impl SomniumRenderer {
                     tlas,
                     &self.vis_pass.depth_view,
                     &self.vis_pass.view,
+                    self.velocity_pass.view(),
                     self.view_proj_rel,
                     self.camera_pos,
                     traced_dir,
@@ -7485,20 +7501,6 @@ impl SomniumRenderer {
         // After the visibility pass has filled depth, before shading reads it.
         self.gtao_pass
             .ensure_bind_groups(&ctx.device, &self.vis_pass.depth_view);
-        // ── 6.8 Velocity (Phase 24AD) ────────────────────────────────────────
-        // After the visibility pass has finished writing depth and before
-        // anything that walks backwards through time reads it.
-        self.profiler.begin(&mut encoder, "Velocity");
-        self.velocity_pass.record(
-            &ctx.queue,
-            &mut encoder,
-            &self.global_pool.lean_bind_group,
-            self.view_proj_unjittered_rel,
-            self.camera_pos,
-            self.render_width,
-            self.render_height,
-        );
-        self.profiler.end(&mut encoder);
 
         // ── 6.85 The real-time path tracer (17 Oct 2026; path_tracer.rs) ────
         // After velocity (its history reprojects through it). Its reflections (mode 1) record here, before shading,

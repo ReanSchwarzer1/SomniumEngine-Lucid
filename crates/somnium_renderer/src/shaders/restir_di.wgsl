@@ -39,6 +39,9 @@ struct RestirParams {
     /// passes the ground's underside (the default, and debug view 39). 2: that, and every ray passes through a
     /// cut-out's holes (a game that sets `SOMNIUM_SUN_CUTOUTS=1`).
     sun_rays: f32,
+    /// What the eye has moved since the last picture.
+    camera_step: vec3<f32>,
+    _pad: f32,
 }
 
 /// A reservoir over light samples.
@@ -58,9 +61,12 @@ struct Reservoir {
 
 /// What the next frame reads of one. The direction and the total were kept too, 32 bytes a pixel and 225 MB at
 /// 2560 x 1440, and nothing ever read them: the history is not traced again (29 Dec 2026).
+///
+/// `seen` is the share of the sun's disc (`w` x `p_hat`, which for a disc half a degree wide is `w`), `far` the surface's
+/// distance from the eye: the next picture looks a surface's own history up by where it stood and tells it by that.
 struct KeptReservoir {
-    p_hat: f32,
-    w: f32,
+    seen: f32,
+    far: f32,
     m: f32,
 }
 
@@ -77,6 +83,8 @@ struct KeptReservoir {
 @group(1) @binding(7) var default_sampler: sampler;
 /// The visibility buffer: x = instance + 1 (0: nothing drawn), y = triangle.
 @group(1) @binding(8) var vis_tex: texture_2d<u32>;
+/// Where each pixel's surface stood in the last picture, as now to then in uv (velocity.wgsl).
+@group(1) @binding(9) var velocity_tex: texture_2d<f32>;
 
 fn empty_reservoir() -> Reservoir {
     return Reservoir(vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
@@ -221,6 +229,28 @@ const CANDIDATES: i32 = 8;
 /// has been accumulating, which is the classic ReSTIR failure.
 const M_CAP: f32 = 20.0;
 
+/// What is kept of the surface that `coord` shows now, `rel` from the eye; m = 0: nothing is. Until 2 Jan 2027 it was
+/// what the same PIXEL had kept: a quick turn drew every shadow again beside itself for a dozen pictures, eaves left level
+/// bands along the walls, and a swung blade wore the light of the road behind it.
+fn kept_of(coord: vec2<i32>, dims: vec2<i32>, rel: vec3<f32>) -> KeptReservoir {
+    let none = KeptReservoir(0.0, 0.0, 0.0);
+    let moved = vec2<i32>(round(textureLoad(velocity_tex, coord, 0).xy * vec2<f32>(dims)));
+    let at = coord + moved;
+    if any(at < vec2<i32>(0)) || any(at >= dims) {
+        return none;
+    }
+    let kept = prev_reservoirs[at.y * dims.x + at.x];
+    // His own body goes where the eye goes, all else stays where it stood: near enough to either.
+    let now = length(rel);
+    let off = min(abs(kept.far - now), abs(kept.far - length(rel + params.camera_step)));
+    // In a still picture a leaf's edge shows the leaf and what is behind it by turns, and may keep the light of both.
+    let like = select(0.08, 0.3, all(moved == vec2<i32>(0)));
+    if off > like * min(kept.far, now) + 0.05 {
+        return none;
+    }
+    return kept;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(depth_tex);
@@ -304,19 +334,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // ── Temporal reuse ──────────────────────────────────────────────────────
-    // Reprojection is the previous frame's own pixel: the camera-motion case is
-    // handled by 24F's history and a full velocity buffer is still outstanding
-    // (24AD), so reuse here is conservative rather than wrong.
     if (u32(params.history_valid) & 1u) != 0u {
-        let prev = prev_reservoirs[index];
+        let prev = kept_of(coord, vec2<i32>(dims), rel);
         if prev.m > 0.0 {
             var combined = r;
             let prev_m = min(prev.m, M_CAP);
             reservoir_update(
                 &combined,
                 r.sample_dir,   // the history's own is not kept, and nothing asks for it after this
-                prev.p_hat,
-                prev.p_hat * prev.w * prev_m,
+                1.0,
+                prev.seen * prev_m,
                 rand(&seed),
             );
             combined.m = r.m + prev_m;
@@ -327,11 +354,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    curr_reservoirs[index] = KeptReservoir(r.p_hat, r.w, r.m);
-
     // Visibility in [0,1]. The reservoir's weight already carries the
     // resampling normalisation, so this is the fraction of the sun's disc the
     // point can see — a real penumbra rather than a filtered hard edge.
     let visibility = saturate(r.w * r.p_hat);
+    curr_reservoirs[index] = KeptReservoir(visibility, length(rel), r.m);
     textureStore(out_tex, coord, vec4<f32>(vec3<f32>(visibility), 1.0));
 }
