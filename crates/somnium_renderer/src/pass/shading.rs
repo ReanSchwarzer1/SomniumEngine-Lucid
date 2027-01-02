@@ -1087,25 +1087,13 @@ impl ShadingPass {
         pass
     }
 
-    /// `shading.wgsl` without the counter wgpu adds to each of its loops, lamps, shadow taps and glints among them, for
-    /// every pixel. `SOMNIUM_LOOP_GUARDS=1` puts it back, to measure it. Bounds checks and the tracking of rays stay.
+    /// `shading.wgsl` with the counter wgpu adds to each of its loops, on purpose: without it the card's compiler made
+    /// slower code of this shader, 10.6 ms against 8.35 on one clock in Monargent's square (2 Jan 2027).
     fn shader_module(device: &wgpu::Device, source: String) -> wgpu::ShaderModule {
-        let checks = wgpu::ShaderRuntimeChecks {
-            force_loop_bounding: std::env::var("SOMNIUM_LOOP_GUARDS").as_deref() == Ok("1"),
-            ..wgpu::ShaderRuntimeChecks::checked()
-        };
-        // SAFETY: every loop in the module ends: a `for` counts to a constant or to a count read before it begins, and
-        // the six others take a bit out of a mask, halve a number or stop after their last step
-        // (`a_new_open_loop_in_the_shading_is_looked_at`).
-        unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("Shading Shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                },
-                checks,
-            )
-        }
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Shading Shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        })
     }
 
     /// Rebuild the shader module and every pipeline built from it.

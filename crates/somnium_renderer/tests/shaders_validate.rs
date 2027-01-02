@@ -228,19 +228,6 @@ fn the_restir_gi_module_validates() {
     check("restir_gi", &composed("restir_gi.wgsl"));
 }
 
-/// The shading module is compiled without wgpu's loop counter (`ShadingPass::shader_module`), so a loop that never ends
-/// would hang the card. These six were read: each ends. A seventh is read, then counted here.
-#[test]
-fn a_new_open_loop_in_the_shading_is_looked_at() {
-    let flags = define::ALL_SURFACE.with(define::DREAMS_STF).with(somnium_renderer::shaders::define::LOCAL_SHADOWS);
-    let text = Shaders::new().source("shading.wgsl", flags).unwrap();
-    let open = |line: &&str| {
-        let code = line.split("//").next().unwrap_or("").trim_start();
-        code.starts_with("while ") || code.starts_with("loop {")
-    };
-    assert_eq!(text.lines().filter(open).count(), 6, "{:#?}", text.lines().filter(open).collect::<Vec<_>>());
-}
-
 #[test]
 fn practical_shadows_compile_only_for_the_ray_query_variant() {
     let shaders = Shaders::new();
