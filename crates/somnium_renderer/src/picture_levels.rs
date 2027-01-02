@@ -69,6 +69,12 @@ fn share_for(mut share: f32, room: u64, bytes: impl Fn(f32) -> u64) -> f32 {
     share
 }
 
+/// Levels that a picture of `size` without its first `top` lacks for `texels` along its short side: what the eye could
+/// see of it, were it looking.
+fn lacks(size: (u32, u32), top: u32, texels: f32) -> u32 {
+    top.saturating_sub(level_for(size, texels))
+}
+
 /// How many levels a picture of `size` is brought in without.
 pub(crate) fn first_level(size: (u32, u32)) -> u32 {
     let mut k = 0;
@@ -112,6 +118,8 @@ pub(crate) struct Pictures {
     held: HashMap<i32, Held>,
     /// Texels kept for a texel needed ([`share_for`]).
     share: f32,
+    /// Pictures softer than a pixel shows at the last round's end, and the most levels one of them lacked.
+    soft: (usize, u32),
     wanted: Vec<i32>,
     coming: VecDeque<Coming>,
     reading: usize,
@@ -122,7 +130,7 @@ pub(crate) struct Pictures {
 
 impl Default for Pictures {
     fn default() -> Self {
-        Self { held: HashMap::new(), share: ROOM, wanted: Vec::new(), coming: VecDeque::new(), reading: 0, flying: 0, done: channel() }
+        Self { held: HashMap::new(), share: ROOM, soft: (0, 0), wanted: Vec::new(), coming: VecDeque::new(), reading: 0, flying: 0, done: channel() }
     }
 }
 
@@ -164,10 +172,17 @@ impl Pictures {
     }
 
     /// What the scan found: how many texels a picture needs along the unit of its coordinates; one it does not name is
-    /// worn by nothing that stands near. `room`: the bytes they may take, where the card's size is known.
-    pub fn want(&mut self, texels: &HashMap<i32, f32>, room: Option<u64>) {
+    /// worn by nothing that stands near. `room`: the bytes they may take, where the card's size is known. The second
+    /// number, what the eye has of it now, only tells how many pictures came too late ("softer than a pixel shows").
+    pub fn want(&mut self, texels: &HashMap<i32, [f32; 2]>, room: Option<u64>) {
         self.wanted.clear();
-        let needed = |slot: &i32| texels.get(slot).copied().unwrap_or(0.0);
+        let needed = |slot: &i32| texels.get(slot).map_or(0.0, |t| t[0]);
+        let late = self.held.iter().filter_map(|(slot, h)| Some(lacks(h.size, h.top, texels.get(slot)?[1])).filter(|&n| n > 0));
+        let soft = late.fold((0_usize, 0_u32), |(count, most), n| (count + 1, most.max(n)));
+        if soft != self.soft {
+            tracing::info!(pictures = soft.0, levels = soft.1, "Pictures softer than a pixel shows");
+            self.soft = soft;
+        }
         let bytes = |share: f32| {
             let top = |slot, h: &Held| if h.whole { h.top } else { level_for(h.size, needed(slot) * share) };
             self.held.iter().map(|(slot, h)| h.bytes_from(top(slot, h))).sum()
@@ -321,6 +336,9 @@ mod tests {
         assert_eq!(level_for((1000, 1000), 0.0), 1, "500 is whole blocks, 250 is not");
         assert_eq!(first_level((4096, 4096)), 4);
         assert_eq!(first_level((256, 128)), 0);
+        assert_eq!(lacks((4096, 4096), 2, 1024.0), 0, "as many texels as pixels: nobody can tell");
+        assert_eq!(lacks((4096, 4096), 2, 1025.0), 1);
+        assert_eq!(lacks((4096, 4096), 4, 4000.0), 4);
     }
 
     #[test]

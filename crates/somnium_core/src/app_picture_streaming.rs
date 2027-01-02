@@ -18,8 +18,9 @@ const JUMP: f32 = 150.0;
 pub(crate) struct PictureScan {
     things: Vec<Entity>,
     at: usize,
-    /// Material -> the most of its coordinates' units that lie in a radian of the view, turned over.
-    needed: HashMap<u32, f32>,
+    /// Material -> the most of its coordinates' units that lie in a radian of the view, turned over: as it should be by
+    /// the time the next round has ended, and as the eye has it now.
+    needed: HashMap<u32, [f32; 2]>,
     eye: glam::Vec3,
     began: Option<std::time::Instant>,
     margin: f32,
@@ -69,10 +70,11 @@ impl<G: GameApp> Engine<G> {
             let (Some(bounds), Some(uv)) = (geometry.mesh_aabb(mesh.vertex_offset), geometry.mesh_uv_scale(mesh.vertex_offset)) else { continue };
             let Some(model) = world.get::<WorldTransform>(entity).map(|w| w.0).or_else(|| world.get::<Transform>(entity).map(Transform::to_matrix)) else { continue };
             let size = model.x_axis.length().max(model.y_axis.length()).max(model.z_axis.length());
-            let away = (distance_to(model, bounds, eye) - scan.margin).max(0.1);
-            let needed = if uv > 0.0 { size / (uv * away) } else { 0.0 };
+            let away = distance_to(model, bounds, eye);
             let most = scan.needed.entry(material.runtime_id).or_default();
-            *most = most.max(needed);
+            for (most, away) in most.iter_mut().zip([away - scan.margin, away]) {
+                *most = most.max(if uv > 0.0 { size / (uv * away.max(0.1)) } else { 0.0 });
+            }
         }
         scan.at = end;
         // What a settled still waits for, beside the cells: a round begun after the last model came in, and its pictures.

@@ -2966,16 +2966,16 @@ impl SomniumRenderer {
 
     /// What the scan of the streamed world found (`app_picture_streaming.rs`): for each material the texture coordinate
     /// units a radian of the view crosses on the nearest thing that wears it, turned over (0: nothing wears it near).
-    /// Its pictures come and go by it from the next frame on.
-    pub fn want_pictures(&mut self, ctx: &RenderContext, per_radian: &std::collections::HashMap<u32, f32>) {
+    /// Its pictures come and go by the first number from the next frame on; the second is what the eye has now.
+    pub fn want_pictures(&mut self, ctx: &RenderContext, per_radian: &std::collections::HashMap<u32, [f32; 2]>) {
         // Radians a pixel of the shown picture: its height is 2 / proj[1][1] at a distance of 1.
         let pixel = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1.0e-3) * ctx.config.height.max(self.render_height).max(1) as f32);
         let mut texels = std::collections::HashMap::new();
         for (material, slots) in &self.material_texture_refs {
             let Some(needed) = per_radian.get(material) else { continue };
             for &slot in slots {
-                let most: &mut f32 = texels.entry(slot).or_default();
-                *most = most.max(needed / pixel);
+                let most: &mut [f32; 2] = texels.entry(slot).or_default();
+                *most = [0, 1].map(|i| most[i].max(needed[i] / pixel));
             }
         }
         let used = ctx.device.get_internal_counters().hal;
