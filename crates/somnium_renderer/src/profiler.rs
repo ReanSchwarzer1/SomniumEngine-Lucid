@@ -462,6 +462,8 @@ pub struct GpuProfiler {
     /// profiling). A walk into a canyon of 13,000 rock pieces lost the device and nothing in the log said how full
     /// the card was (Sunscar, 11 Nov 2026).
     pub gpu_memory_mib: [u64; 2],
+    /// Pictures the global group carries: wgpu follows each of them again at every binding of it.
+    pub pool_bound: usize,
 }
 
 impl GpuProfiler {
@@ -566,6 +568,7 @@ impl GpuProfiler {
             surface_acquire_ms: 0.0,
             submit_present_ms: 0.0,
             submit_parts_ms: [0.0; 4],
+            pool_bound: 0,
             collected: 0,
             frame_index: 0,
             counters: FrameCounters::default(),
@@ -1004,6 +1007,17 @@ impl GpuProfiler {
                 let indent = "  ".repeat(r.depth as usize);
                 out.push(format!("{indent}{:<26} {:>7.3} ms", r.name, r.ms));
             }
+            // The picture before this one's: these close after the scopes were handed over.
+            let [finish, submit, after, present] = self.submit_parts_ms;
+            for (name, ms) in [
+                ("Window picture wait", self.surface_acquire_ms),
+                ("Command list closed", finish),
+                ("Queue submit", submit),
+                ("After submit", after),
+                ("Present", present),
+            ] {
+                out.push(format!("{name:<26} {ms:>7.3} ms"));
+            }
         }
         // Phase DOOM-A: the "why" beside the "how long". A fullscreen pass whose
         // fragment invocations exceed its pixel count is running the 2×2
@@ -1056,6 +1070,7 @@ impl GpuProfiler {
             "{:<26} {} MiB in use / {} MiB reserved",
             "gpu memory", self.gpu_memory_mib[0], self.gpu_memory_mib[1]
         ));
+        out.push(format!("{:<26} {} bound", "picture pool", self.pool_bound));
         out
     }
 }

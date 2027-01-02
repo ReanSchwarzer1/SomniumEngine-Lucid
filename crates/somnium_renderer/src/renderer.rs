@@ -5573,6 +5573,7 @@ impl SomniumRenderer {
             }
         }
         self.profiler.end(&mut encoder); // Frame
+        self.profiler.pool_bound = self.global_pool.bound_len();
         self.profiler.end_frame(&mut encoder);
         let submit_started = std::time::Instant::now();
         let command_buffer = encoder.finish();
