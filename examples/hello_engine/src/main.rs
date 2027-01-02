@@ -253,8 +253,7 @@ fn play_session(ctx: &EngineContext) -> bool {
 
 /// World matrix of the Outliner Camera actor, if one exists.
 fn scene_camera_world(world: &somnium_ecs::World) -> Option<glam::Mat4> {
-    world.entities().find_map(|e| {
-        world.get::<CameraSettingsComponent>(e)?;
+    world.entities_with::<CameraSettingsComponent>().find_map(|e| {
         world
             .get::<WorldTransform>(e)
             .map(|wt| wt.0)
@@ -2892,11 +2891,14 @@ impl GameApp for HelloGame {
             // every level from the editor camera at the origin, 13-17 km off, and drew far levels up close).
             let draw_eye = self.game_eye.unwrap_or(renderer.camera_pos);
             // Cutaways: the viewer a game names (its player, its camera's focus), else the camera.
+            renderer.profiler.cpu_begin("Shell levels");
             self.cutaways.update(
                 ctx.world,
                 somnium_core::cutaway::viewer(ctx.world).unwrap_or(draw_eye),
             );
             self.lods.update(ctx.world, draw_eye);
+            renderer.profiler.cpu_end();
+            renderer.profiler.cpu_begin("Shell draws");
             self.imported_draws.begin_frame();
 
             // Phase 11.5A-2: Use WorldTransform for rendering instead of Transform::to_matrix().
@@ -2984,6 +2986,8 @@ impl GameApp for HelloGame {
                     }
                 }
             }
+
+            renderer.profiler.cpu_end();
 
             // The Viking boat is a single ECS/physics entity backed by the
             // original GLB's multi-node render hierarchy. Submit every part

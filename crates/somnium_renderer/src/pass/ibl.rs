@@ -30,6 +30,8 @@ const MOVING_JOBS_PER_FRAME: u32 = 2;
 const MOVING_BLEND_FRAMES: u32 = 30;
 const MOVING_QUICK_JOBS_PER_FRAME: u32 = 12;
 const MOVING_QUICK_BLEND_FRAMES: u32 = 6;
+// `blend_front` takes every second face and mip a frame.
+const _: () = assert!(MOVING_BLEND_FRAMES % 2 == 0 && MOVING_QUICK_BLEND_FRAMES % 2 == 0);
 /// cos 0.5 degrees: a sun this far ahead of the bound cube's takes the quick cycle.
 const MOVING_QUICK_COS: f32 = 0.999_962;
 /// A sun that moved further than this since the bound cube was built (a key that moves the clock an hour) rebuilds
@@ -664,7 +666,7 @@ impl IblPass {
                 true
             }
             MovingPhase::Blending { done, of } => {
-                self.blend_front(device, queue, &m, 1.0 / f64::from(of - done));
+                self.blend_front(device, queue, &m, done, of);
                 m.phase = if done + 1 < of {
                     MovingPhase::Blending { done: done + 1, of }
                 } else {
@@ -715,12 +717,15 @@ impl IblPass {
         m.phase = MovingPhase::Building { job, per_frame, blend };
     }
 
-    /// Every face and mip of the bound cube moves `share` of the way to the second cube's (`fs_blend`).
-    fn blend_front(&self, device: &wgpu::Device, queue: &wgpu::Queue, m: &MovingSky, share: f64) {
+    /// Frame `done` of a crossfade of `of`: every second face and mip of the bound cube moves its part of the way to the
+    /// second cube's (`fs_blend`), the others in the next. All 36 every frame were 1.3 ms of the processor's time
+    /// (Sunscar, 2 Jan 2027).
+    fn blend_front(&self, device: &wgpu::Device, queue: &wgpu::Queue, m: &MovingSky, done: u32, of: u32) {
+        let share = 1.0 / f64::from((of - done).div_ceil(2));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("IBL Blend Encoder"),
         });
-        for (view, source) in self.face_mip_views.iter().zip(&m.blend_bind_groups) {
+        for (view, source) in self.face_mip_views.iter().zip(&m.blend_bind_groups).skip((done % 2) as usize).step_by(2) {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("IBL Blend Pass"),
                 multiview_mask: None,

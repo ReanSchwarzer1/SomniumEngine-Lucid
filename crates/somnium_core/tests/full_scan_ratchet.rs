@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 /// Full scans per file as of 2026-09-27, none of them per frame.
 const BASELINE: &[(&str, usize)] = &[
     ("crates/somnium_core/src/ai.rs", 1),
-    ("crates/somnium_core/src/ai_editor.rs", 4),
-    ("crates/somnium_core/src/ai_script.rs", 1),
+    // 2 Jan 2027: the perception step and the behaviour scripts ran one each every frame (now component queries).
+    ("crates/somnium_core/src/ai_editor.rs", 3),
     ("crates/somnium_core/src/animation_authoring.rs", 1),
     // 12 Oct 2026: the light, audio and spline gizmos ran a full scan every
     // frame (now component queries), and the viewport drop probe, which still

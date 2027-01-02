@@ -319,7 +319,7 @@ impl Default for AudioEmitterComponent {
 impl somnium_ecs::Component for AudioEmitterComponent {}
 
 /// ECS Component for spatial transformation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform {
     /// Local-space position.
     pub translation: glam::Vec3,
@@ -2506,7 +2506,9 @@ impl somnium_ecs::Component for ImportedMesh {}
 /// where almost nothing moves. The BFS order is now cached with the world
 /// and rebuilt only when the hierarchy changes (entities or `Parent`s), and
 /// the whole pass is skipped when no `Transform`, `Parent` or `WorldTransform`
-/// was written since it last ran.
+/// was written since it last ran. What was written is then looked for: only things whose own `Transform` is another one,
+/// and what hangs on them, are worked out and written again. A boat that bobs cost a city's 38,000 things 1.7 ms a frame
+/// (Sunscar, 2 Jan 2027).
 pub fn propagate_transforms(world: &mut World) {
     use somnium_ecs::ComponentId;
 
@@ -2523,24 +2525,28 @@ pub fn propagate_transforms(world: &mut World) {
     let hierarchy = world
         .change_signature(&[ComponentId::of::<Parent>()])
         .wrapping_add(world.population_tick(ComponentId::of::<Transform>()));
+    // A new order, or world transforms that somebody else wrote: every one is written again.
+    let mut all = cache.written != Some(world.change_signature(&watched[2..]));
     if cache.hierarchy != Some(hierarchy) {
         cache.rebuild(world);
         cache.hierarchy = Some(hierarchy);
+        all = true;
     }
 
-    cache.world.clear();
-    cache.world.reserve(cache.order.len());
-    for &(entity, parent) in &cache.order {
-        let local = world
-            .get::<Transform>(entity)
-            .map_or(glam::Mat4::IDENTITY, Transform::to_matrix);
-        let matrix = match cache.world.get(parent as usize) {
-            Some(parent_world) => *parent_world * local,
-            None => local,
-        };
-        cache.world.push(matrix);
-    }
-    for (&(entity, _), &matrix) in cache.order.iter().zip(&cache.world) {
+    cache.local.resize(cache.order.len(), None);
+    cache.world.resize(cache.order.len(), glam::Mat4::IDENTITY);
+    cache.moved.clear();
+    for (i, &(entity, parent)) in cache.order.iter().enumerate() {
+        let local = world.get::<Transform>(entity).copied();
+        let up = parent as usize;
+        let moved = all || cache.local[i] != local || cache.moved.get(up).is_some_and(|moved| *moved);
+        cache.moved.push(moved);
+        if !moved {
+            continue;
+        }
+        let matrix = local.as_ref().map_or(glam::Mat4::IDENTITY, Transform::to_matrix);
+        let matrix = if up < i { cache.world[up] * matrix } else { matrix };
+        (cache.local[i], cache.world[i]) = (local, matrix);
         if let Some(wt) = world.get_mut::<WorldTransform>(entity) {
             wt.0 = matrix;
         } else {
@@ -2549,6 +2555,7 @@ pub fn propagate_transforms(world: &mut World) {
     }
     // Taken after the writes above, which are this pass's own.
     cache.settled = Some(world.change_signature(&watched));
+    cache.written = Some(world.change_signature(&watched[2..]));
     world.put_cache(cache);
 }
 
@@ -2557,7 +2564,12 @@ pub fn propagate_transforms(world: &mut World) {
 #[derive(Default)]
 struct TransformOrder {
     order: Vec<(Entity, u32)>,
+    /// Each one's own transform and place as last worked out, and whether this pass did so.
+    local: Vec<Option<Transform>>,
     world: Vec<glam::Mat4>,
+    moved: Vec<bool>,
+    /// The world transforms' signature after this pass's own writes.
+    written: Option<u64>,
     hierarchy: Option<u64>,
     settled: Option<u64>,
 }
@@ -2628,6 +2640,16 @@ mod propagate_tests {
         world.get_mut::<Transform>(root).unwrap().translation = Vec3::new(5.0, 0.0, 0.0);
         propagate_transforms(&mut world);
         assert_eq!(at(&world, grandchild), Vec3::new(5.0, 1.0, 1.0));
+
+        // One thing moves beside it: the rest keeps its place, and what hangs on the one follows.
+        let alone = world.spawn((Transform::from_translation(Vec3::ONE),));
+        propagate_transforms(&mut world);
+        world.get_mut::<Transform>(child).unwrap().translation = Vec3::new(0.0, 2.0, 0.0);
+        propagate_transforms(&mut world);
+        assert_eq!(at(&world, grandchild), Vec3::new(5.0, 2.0, 1.0));
+        assert_eq!((at(&world, root), at(&world, alone)), (Vec3::new(5.0, 0.0, 0.0), Vec3::ONE));
+        world.get_mut::<Transform>(child).unwrap().translation = Vec3::Y;
+        propagate_transforms(&mut world);
 
         // Reparenting rebuilds the order.
         world.get_mut::<Parent>(grandchild).unwrap().entity = root;

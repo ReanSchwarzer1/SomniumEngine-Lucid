@@ -1267,6 +1267,10 @@ pub struct Engine<G: GameApp> {
     /// Runtime pool slots reconstructed from material asset ids.
     material_runtime: std::collections::HashMap<somnium_asset::database::AssetId, u32>,
     material_textures: std::collections::HashMap<somnium_asset::database::AssetId, i32>,
+    /// The materials' signature when every one of them was last whole (`sync_authored_material_components`).
+    materials_seen: Option<u64>,
+    /// Water as last handed to the renderer: its signature, the bodies there, and where the channels stood.
+    water_seen: Option<(u64, usize, Vec<(somnium_ecs::Entity, Option<Transform>)>)>,
     material_texture_jobs: std::collections::HashMap<
         somnium_asset::database::AssetId,
         JobHandle<somnium_asset::LoadedTexture>,
@@ -2074,6 +2078,8 @@ impl<G: GameApp + 'static> Engine<G> {
             material_documents: std::collections::HashMap::new(),
             material_runtime: std::collections::HashMap::new(),
             material_textures: std::collections::HashMap::new(),
+            materials_seen: None,
+            water_seen: None,
             material_texture_jobs: std::collections::HashMap::new(),
             material_texture_failures: std::collections::HashMap::new(),
             material_sessions: std::collections::HashMap::new(),
@@ -2411,6 +2417,16 @@ impl<G: GameApp> Engine<G> {
     /// Resolving per referencing entity, each walking the whole world, cost
     /// 70 ms a frame on Town (323 decals x 10,167 entities).
     fn sync_authored_material_components(&mut self) {
+        // While no material was given, taken or written and no texture is on its way there is nothing to do: a city's
+        // 20,000 were gone through every frame (0.6 ms; Sunscar, 2 Jan 2027). Every 32nd frame goes through them all the
+        // same: a texture whose file could not be read is asked for again.
+        let watched = [somnium_ecs::ComponentId::of::<MaterialComponent>()];
+        if self.materials_seen == Some(self.world.change_signature(&watched))
+            && self.material_texture_jobs.is_empty()
+            && self.time.frame_count() % 32 != 0
+        {
+            return;
+        }
         let bound: Vec<_> = self
             .world
             .entities_with::<MaterialComponent>()
@@ -2438,6 +2454,8 @@ impl<G: GameApp> Engine<G> {
                 component.runtime_id = id;
             }
         }
+        let whole = runtime.values().all(Option::is_some);
+        self.materials_seen = whole.then(|| self.world.change_signature(&watched));
     }
 
     // ── Phase 16-C: driving scripts from the frame loop ──────────────────
@@ -5489,30 +5507,58 @@ impl<G: GameApp> ApplicationHandler for Engine<G> {
         // Phase IV-C: ECS membership is authoritative for renderer-owned water
         // data. Delete drops textures; undo/redo recreates them from the small
         // stable descriptor, so no stale GPU handle survives in a component.
-        let water_descriptors: Vec<_> = self
-            .world
-            .entities_with::<WaterComponent>()
-            .filter(|entity| !crate::is_hidden(&self.world, *entity))
-            .filter_map(|entity| {
-                let water = self.world.get::<WaterComponent>(entity).copied()?;
-                (water.enabled && water.water_id != u32::MAX && water.preset != 0)
-                    .then(|| self.water_descriptor(entity, water))
-            })
-            .collect();
-        if let (Some(renderer), Some(render_ctx)) = (&mut self.renderer, &self.render_ctx) {
-            let active: std::collections::HashSet<u32> = water_descriptors
-                .iter()
-                .map(|descriptor| descriptor.water_id)
+        // Not while nothing of it changed: every river's spline was baked again each frame to find it the same (0.6 ms;
+        // Sunscar, 2 Jan 2027).
+        let watched = [
+            somnium_ecs::ComponentId::of::<WaterComponent>(),
+            somnium_ecs::ComponentId::of::<EditorFlags>(),
+            somnium_ecs::ComponentId::of::<crate::SplineComponent>(),
+        ];
+        let water_now = self.world.change_signature(&watched);
+        let water_still = self.water_seen.as_ref().is_some_and(|(seen, bodies, places)| {
+            *seen == water_now
+                && self.renderer.as_ref().is_some_and(|r| r.water_bodies.active_count() == *bodies)
+                && places.iter().all(|(e, at)| self.world.get::<Transform>(*e).copied() == *at)
+        });
+        if !water_still {
+            let water_descriptors: Vec<_> = self
+                .world
+                .entities_with::<WaterComponent>()
+                .filter(|entity| !crate::is_hidden(&self.world, *entity))
+                .filter_map(|entity| {
+                    let water = self.world.get::<WaterComponent>(entity).copied()?;
+                    (water.enabled && water.water_id != u32::MAX && water.preset != 0)
+                        .then(|| self.water_descriptor(entity, water))
+                })
                 .collect();
-            for descriptor in water_descriptors {
-                if let Err(error) = renderer.ensure_water_body(render_ctx, descriptor) {
-                    warn!(
-                        "Failed to restore water body {}: {error}",
-                        descriptor.water_id
-                    );
+            self.water_seen = None;
+            if let (Some(renderer), Some(render_ctx)) = (&mut self.renderer, &self.render_ctx) {
+                let mut whole = true;
+                let active: std::collections::HashSet<u32> = water_descriptors
+                    .iter()
+                    .map(|descriptor| descriptor.water_id)
+                    .collect();
+                for descriptor in water_descriptors {
+                    if let Err(error) = renderer.ensure_water_body(render_ctx, descriptor) {
+                        whole = false;
+                        warn!(
+                            "Failed to restore water body {}: {error}",
+                            descriptor.water_id
+                        );
+                    }
+                }
+                renderer.water_bodies.retain_ids(&active);
+                // One that could not be made is tried again next frame.
+                if whole {
+                    let places = self
+                        .world
+                        .entities_with::<WaterComponent>()
+                        .filter(|e| self.world.get::<crate::SplineComponent>(*e).is_some())
+                        .map(|e| (e, self.world.get::<Transform>(e).copied()))
+                        .collect();
+                    self.water_seen = Some((water_now, renderer.water_bodies.active_count(), places));
                 }
             }
-            renderer.water_bodies.retain_ids(&active);
         }
 
         self.zone_end();

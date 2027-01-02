@@ -154,10 +154,7 @@ impl ScriptHost {
             time,
             input: input.clone(),
         };
-        let mut entities: Vec<_> = world
-            .entities()
-            .filter(|entity| world.get::<crate::ai::BehaviorComponent>(*entity).is_some())
-            .collect();
+        let mut entities: Vec<_> = world.entities_with::<crate::ai::BehaviorComponent>().collect();
         for &entity in &entities {
             let _ = world.ensure_persistent_id(entity);
         }

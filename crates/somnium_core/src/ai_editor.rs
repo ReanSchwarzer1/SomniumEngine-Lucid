@@ -873,10 +873,7 @@ impl NavigationEditor {
         }
     }
     fn update_perception(&self, world: &mut World) {
-        let entities: Vec<_> = world
-            .entities()
-            .filter(|e| world.get::<PerceptionComponent>(*e).is_some())
-            .collect();
+        let entities: Vec<_> = world.entities_with::<PerceptionComponent>().collect();
         for entity in entities {
             let controls = world.get::<PerceptionComponent>(entity).unwrap().clone();
             if !controls.enabled {

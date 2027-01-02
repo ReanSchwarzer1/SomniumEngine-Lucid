@@ -110,15 +110,8 @@ impl Previews {
         json!({"loaded":self.instances.iter().map(|(e,i)|json!({"entity":format!("{e:?}"),"clips":i.asset.clips.keys().collect::<Vec<_>>(),"selected":i.clip,"time":i.clock,"frames":i.frames,"meshes":i.draws.len()})).collect::<Vec<_>>(),"errors":self.failed.values().map(|v|&v.3).collect::<Vec<_>>()})
     }
     pub fn render(&mut self, ctx: &mut EngineContext) {
-        let mirrors: Vec<_> = ctx
-            .world
-            .entities()
-            .filter(|e| {
-                ctx.world
-                    .get::<somnium_core::staged_mirror::StagedMirror>(*e)
-                    .is_some()
-            })
-            .collect();
+        // Asked by kind, not of every thing in the world: a city of 38,000 cost these two walks most of the render hook.
+        let mirrors: Vec<_> = ctx.world.entities_with::<somnium_core::staged_mirror::StagedMirror>().collect();
         for entity in mirrors {
             ctx.world
                 .get_mut::<somnium_core::staged_mirror::StagedMirror>(entity)
@@ -146,14 +139,8 @@ impl Previews {
             .retain(|e, _| ctx.world.get::<AnimatedPreview>(*e).is_some());
         let entities: Vec<_> = ctx
             .world
-            .entities()
-            .filter_map(|e| {
-                Some((
-                    e,
-                    ctx.world.get::<AnimatedPreview>(e)?.clone(),
-                    ctx.world.get::<Transform>(e).copied().unwrap_or_default(),
-                ))
-            })
+            .iter_with::<AnimatedPreview>()
+            .map(|(e, preview)| (e, preview.clone(), ctx.world.get::<Transform>(e).copied().unwrap_or_default()))
             .collect();
         for (e, settings, transform) in entities {
             let reload = self.instances.get(&e).is_some_and(|i| {
