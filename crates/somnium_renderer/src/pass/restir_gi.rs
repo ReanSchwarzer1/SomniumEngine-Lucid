@@ -86,6 +86,10 @@ struct GiParams {
     history_m_cap: f32,
     /// How deep in winter's snow the eye stands (`snow`).
     snow: f32,
+    /// As in `AccumulateParams`: where a surface stood in the last picture.
+    prev_view_proj: [[f32; 4]; 4],
+    camera_step: [f32; 3],
+    _pad: f32,
 }
 
 #[cfg(test)]
@@ -99,8 +103,8 @@ mod tests {
     /// WGSL and to 4 in Rust. `tests/shaders_validate.rs` proves the WGSL side
     /// of every struct it checks; this pins the Rust side of this one.
     #[test]
-    fn the_params_struct_is_the_112_byte_uniform_layout() {
-        assert_eq!(std::mem::size_of::<GiParams>(), 112);
+    fn the_params_struct_is_the_192_byte_uniform_layout() {
+        assert_eq!(std::mem::size_of::<GiParams>(), 192);
         assert_eq!(std::mem::size_of::<GiParams>() % 16, 0);
         // gi_accumulate.wgsl's: two matrices, then a vec3 and scalars that pack to 176 in both languages.
         assert_eq!(std::mem::size_of::<super::AccumulateParams>(), 176);
@@ -1044,6 +1048,9 @@ impl RestirGiPass {
                 scale: gi_scale() as f32,
                 history_m_cap: self.history_m_cap,
                 snow: self.snow,
+                prev_view_proj: self.prev_view_proj.to_cols_array_2d(),
+                camera_step: (camera_pos - self.prev_camera).to_array(),
+                _pad: 0.0,
             }),
         );
 

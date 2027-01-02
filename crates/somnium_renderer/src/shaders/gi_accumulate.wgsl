@@ -15,8 +15,8 @@
 //
 // A place with no history of its own (a silhouette texel that traced the far side last frame, ground a trunk has just
 // uncovered, the edge the camera is turning towards) borrows: first from the texels beside where it was that lie in
-// the same region of space, then from whatever stood there, credited with a few frames only so its own rays soon
-// outweigh the loan. What is left with nothing says so in its frame count, and the shading pass leans on its smooth
+// the same region of space, then from that region further out, then from whatever stood there unless it hid the place
+// from much nearer, credited with a few frames only so its own rays soon outweigh the loan. What is left with nothing says so in its frame count, and the shading pass leans on its smooth
 // fallback there rather than show one frame's rays.
 //
 // The bounce is bounded before it is averaged, by the two rules `gi_despeckle.wgsl` held (this is that pass, grown):
@@ -64,6 +64,13 @@ const SPECK_STEP: i32 = 1;
 /// Frames a texel is credited with when its history is a loan from whatever stood beside it on screen: enough to
 /// start smooth, few enough that its own rays outweigh the loan within a quarter of a second.
 const BORROWED_FRAMES: f32 = 4.0;
+
+/// How far out a place without a history looks for its own region, in texels, round after round; the last asks whatever
+/// stood there. His hand at half a metre hides 60 texels of road: at every quick turn the road took over the hand's
+/// light where it had been, and its print faded for a dozen frames (the yard, 2 Jan 2027).
+const BORROW_REACH: array<i32, 5> = array<i32, 5>(1, 4, 12, 32, 1);
+/// What stood nearer than this share of the place's distance hid it, and its light is no guess at the place's.
+const HID_IT: f32 = 0.7;
 
 /// The switch of restir_gi.wgsl, the same words: under a roof the light comes through a window few rays find, and 64 frames
 /// of nine rays still stood as blotches on every wall. There the kept light is read a little blurred, every frame again,
@@ -268,25 +275,31 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
                     weight += w;
                 }
             }
-            // Not there (a silhouette texel that traced the far side last frame): the texels beside it that hold this
-            // region lend theirs. Failing that, whatever stood there does, for a few frames' credit.
+            // Not there (a silhouette texel that traced the far side last frame, road his hand has just uncovered): the
+            // texels beside it that hold this region lend theirs, then those further out. Failing that, whatever stood
+            // there does, for a few frames' credit: not what hid the place, and never anything else to his own body.
             let nearest = clamp(vec2<i32>(round(at)), vec2<i32>(0), dims - 1);
             var borrowed = false;
-            for (var round_index = 0; round_index < 2; round_index = round_index + 1) {
-                if weight >= 0.25 || (round_index == 1 && weight > 0.0) {
+            for (var round_index = 0; round_index < 5; round_index = round_index + 1) {
+                if weight >= 0.25 || (round_index > 0 && weight > 0.0) {
+                    break;
+                }
+                let anything = round_index == 4;
+                if anything && own {
                     break;
                 }
                 for (var k = 0; k < 9; k = k + 1) {
-                    let tap = clamp(nearest + vec2<i32>(k % 3, k / 3) - vec2<i32>(1), vec2<i32>(0), dims - 1);
+                    let step = (vec2<i32>(k % 3, k / 3) - vec2<i32>(1)) * BORROW_REACH[round_index];
+                    let tap = clamp(nearest + step, vec2<i32>(0), dims - 1);
                     let a = textureLoad(history, tap, 0, 0);
-                    if a.a <= 0.0 || (round_index == 0 && !same_region(expected, a.a)) {
+                    if a.a <= 0.0 || (anything && a.a < HID_IT * expected) || (!anything && !same_region(expected, a.a)) {
                         continue;
                     }
                     old_bounce += a.rgb;
                     old_sky += textureLoad(history, tap, 1, 0);
                     old_frames += textureLoad(history, tap, 2, 0).r;
                     weight += 1.0;
-                    borrowed = round_index == 1;
+                    borrowed = round_index > 0;
                 }
             }
             if weight > 0.0 {

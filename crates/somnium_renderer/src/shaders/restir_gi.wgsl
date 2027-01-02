@@ -73,6 +73,11 @@ struct GiParams {
     /// How deep in winter's snow the eye stands, 0..1 (snow_deep.wgsl; 0 without SOMNIUM_DEEP_SNOW): the ground its
     /// rays meet is snow, and snow sends eight tenths of its light on.
     snow: f32,
+    /// Last frame's projection x view rotation without jitter, and this frame's camera less last frame's
+    /// (gi_accumulate.wgsl has the same two): where a surface stood in the last picture.
+    prev_view_proj: mat4x4<f32>,
+    camera_step: vec3<f32>,
+    _pad: f32,
 }
 
 /// The full-resolution pixel a GI texel traces this frame.
@@ -748,6 +753,38 @@ fn gi_primary_surface(coord: vec2<i32>, dims: vec2<u32>) -> GiSurface {
     return s;
 }
 
+/// The GI texel that showed this surface in the last picture; x below 0: none did. His own body goes where the eye
+/// goes and stood where it stands. Another thing at that place is told by its distance (the width of
+/// gi_accumulate.wgsl `same_region`: a crown's leaves lie at every depth).
+fn gi_texel_before(here: vec2<i32>, dims: vec2<u32>, pos: vec3<f32>, own: bool) -> vec2<i32> {
+    let none = vec2<i32>(-1);
+    let now = pos - gi.camera_pos;
+    var before = now;
+    var at = here;
+    if !own {
+        before = now + gi.camera_step;
+        let clip = gi.prev_view_proj * vec4<f32>(before, 1.0);
+        if clip.w <= 1.0e-4 {
+            return none;
+        }
+        let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
+        let g = uv / (gi.inv_resolution * max(gi.scale, 1.0));
+        // A camera that holds still finds each texel's own: the jitter moves the point by less than this.
+        if any(abs(g - (vec2<f32>(here) + 0.5)) > vec2<f32>(0.75)) {
+            at = vec2<i32>(floor(g));
+        }
+        if any(at < vec2<i32>(0)) || any(at >= vec2<i32>(dims)) {
+            return none;
+        }
+    }
+    let stood = textureLoad(gi_before, at, 0, 0).a;
+    let far = length(before);
+    if stood > 0.0 && abs(stood - far) > 0.08 * min(stood, far) + 0.3 {
+        return none;
+    }
+    return at;
+}
+
 // ── Pass 1: initial candidate + temporal reuse ───────────────────────────────
 
 @compute @workgroup_size(8, 8, 1)
@@ -842,13 +879,13 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // ── Temporal reuse ───────────────────────────────────────────────────────
-    // Reprojection is the pixel's own history, as in 24K: the velocity buffer
-    // (24AD) is still outstanding, so this is conservative under camera motion
-    // rather than wrong. The similarity test is the sample point's distance
-    // from the shading point, which rejects history that has slid onto
-    // different geometry.
-    if (u32(gi.history_valid) & 1u) != 0u {
-        var prev = gi_a[index];
+    // The surface's own history, found through last frame's camera and told from another's by its distance. It was the
+    // texel's until 2 Jan 2027: under a turn every sample came from a surface beside, and his hand took the road's.
+    let seen = textureLoad(vis_tex, coord, 0).x;
+    let own = seen != 0u && instances[seen - 1u]._padding == FIRST_PERSON;
+    let stood = gi_texel_before(vec2<i32>(gid.xy), dims, surface.pos, own);
+    if (u32(gi.history_valid) & 1u) != 0u && stood.x >= 0 {
+        var prev = gi_a[u32(stood.y) * dims.x + u32(stood.x)];
         if prev.m > 0.0 {
             prev.m = min(prev.m, min(GI_M_CAP, gi.history_m_cap));
             gi_merge(&r, surface.pos, surface.normal, prev, surface.pos, &seed);
