@@ -676,6 +676,7 @@ impl RenderContext {
                 } else {
                     wgpu::ExperimentalFeatures::disabled()
                 },
+                memory_hints: memory_blocks(std::env::var("SOMNIUM_GPU_BLOCK_MIB").ok().as_deref()),
                 ..Default::default()
             })
             .await
@@ -779,9 +780,29 @@ impl RenderContext {
     }
 }
 
+/// How big the card's memory blocks are that resources are laid into. wgpu's own choice, 128 to 256 MiB, suits a game
+/// whose resources stay; a block goes back only when nothing is left in it, so in a streamed world one small mesh held a
+/// quarter of a gigabyte: 15,040 MiB reserved with 11,625 in use at a start where the game once ran out of memory
+/// (Sunscar, 2 Jan 2027). 32 to 64 MiB: some 250 blocks, far under the 4,096 a driver allows.
+/// `SOMNIUM_GPU_BLOCK_MIB=<largest>` tries another; 256 is wgpu's own.
+fn memory_blocks(largest: Option<&str>) -> wgpu::MemoryHints {
+    const MIB: u64 = 1 << 20;
+    let largest = largest.and_then(|v| v.parse::<u64>().ok()).map_or(64, |v| v.clamp(4, 256));
+    wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (largest / 2).max(4) * MIB..largest * MIB }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{nvidia_driver_version, ray_query_compiler_is_safe};
+
+    #[test]
+    fn memory_blocks_are_small_unless_told_otherwise() {
+        let range = |v: Option<&str>| match super::memory_blocks(v) {
+            wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: r } => (r.start >> 20, r.end >> 20),
+            _ => panic!("a fixed range"),
+        };
+        assert_eq!([None, Some("256"), Some("1"), Some("x")].map(range), [(32, 64), (128, 256), (4, 4), (32, 64)]);
+    }
 
     #[test]
     fn a_repeating_gpu_error_is_logged_once_then_every_thousandth_time() {

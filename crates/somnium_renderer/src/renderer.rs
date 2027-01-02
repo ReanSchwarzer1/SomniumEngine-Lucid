@@ -5420,9 +5420,11 @@ impl SomniumRenderer {
                 }
                 let mut held: Vec<_> = held.into_iter().collect();
                 held.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-                for (name, (bytes, count)) in held.into_iter().take(16) {
+                for (name, (bytes, count)) in held.into_iter().take(60) {
                     tracing::info!("GPU memory: {:>6} MiB in {count:>5} of {name}", bytes >> 20);
                 }
+                let (small, all) = self.raytrace_pass.shrunk();
+                tracing::info!("GPU memory: {} blocks; {small} of {all} traced meshes are small copies", report.blocks.len());
                 // The two pools are single allocations of a fixed size, so the table above shows their size, never how
                 // full they are: this does (the geometry pool's number, Sunscar, 12 Nov 2026).
                 let (live_vertex, live_index) = self.geometry.live_bytes();
@@ -7129,6 +7131,7 @@ impl SomniumRenderer {
                 instances
             };
             self.profiler.begin(&mut encoder, "TLAS build");
+            self.raytrace_pass.shrink(&ctx.queue);
             self.raytrace_pass.build(
                 &ctx.device,
                 &mut encoder,

@@ -30,6 +30,18 @@ struct MeshBlas {
     index_offset: u32,
     /// Built at least once, so the TLAS may name it (`BLAS_TRIANGLES_PER_FRAME`).
     ready: bool,
+    shrink: Shrink,
+}
+
+/// Where a structure stands on its way to its small copy (`RaytracePass::shrink`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shrink {
+    /// Posed, or the terrain's: built again and again, and a small copy may never be.
+    Never,
+    /// Built, or about to be: the driver has not been asked for its small size.
+    Large,
+    Asked,
+    Small,
 }
 
 /// The most BLAS triangles one frame builds. A burst of new meshes (a region's tree kinds streaming in at once)
@@ -37,6 +49,18 @@ struct MeshBlas {
 /// ~130 new tree kinds in one frame). The rest wait for the next frames, and their instances join the TLAS when
 /// their BLAS is built.
 const BLAS_TRIANGLES_PER_FRAME: u64 = 2_000_000;
+
+/// The most structures one frame copies small, and how many frames lie between two such frames: each makes the top
+/// level anew.
+const SHRINK_AT_ONCE: usize = 128;
+const SHRINK_EVERY: u32 = 8;
+
+/// A structure is built into room for the worst case; its compacted copy is about half of that, and traces the same.
+/// 1,524 MiB lay in 5,116 of them at the town's start (Sunscar, 2 Jan 2027). `SOMNIUM_BLAS_SHRINK=0` keeps them large.
+fn shrinks() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("SOMNIUM_BLAS_SHRINK").as_deref() != Ok("0"));
+    *ON
+}
 
 pub struct RaytracePass {
     /// `None` when the device did not grant ray query.
@@ -69,6 +93,8 @@ pub struct RaytracePass {
     cutout: crate::fast_hash::FastSet<u32>,
     /// The terrain's own meshes, on mask 0x8 as well: a ray for the ground alone (restir_gi.wgsl `gi_under_ground`).
     ground: crate::fast_hash::FastSet<u32>,
+    /// Frames since structures were last copied small.
+    since_shrink: u32,
 }
 
 /// FNV-1a over the words that decide a TLAS, including shadow participation.
@@ -96,6 +122,25 @@ fn instance_signature(instances: &[(u32, u32, glam::Mat4, bool)]) -> u64 {
 // hovers at the cap turns water reflection on and off frame to frame (a few MiB of VRAM at 16,384).
 const MAX_TLAS_INSTANCES: u32 = 16384;
 
+/// A mesh that is built once: for a fast trace, and with a small copy to come.
+fn static_flags() -> wgpu::AccelerationStructureFlags {
+    let trace = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
+    if shrinks() { trace | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION } else { trace }
+}
+
+fn mesh_blas(device: &wgpu::Device, size: &wgpu::BlasTriangleGeometrySizeDescriptor, flags: wgpu::AccelerationStructureFlags) -> wgpu::Blas {
+    device.create_blas(
+        &wgpu::CreateBlasDescriptor {
+            label: Some("Mesh BLAS"),
+            flags,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        },
+        wgpu::BlasGeometrySizeDescriptors::Triangles {
+            descriptors: vec![size.clone()],
+        },
+    )
+}
+
 impl RaytracePass {
     pub fn new(device: &wgpu::Device, supported: bool) -> Self {
         if !supported {
@@ -113,6 +158,7 @@ impl RaytracePass {
                 built: None,
                 cutout: Default::default(),
                 ground: Default::default(),
+                since_shrink: 0,
             };
         }
 
@@ -155,6 +201,7 @@ impl RaytracePass {
             built: None,
                 cutout: Default::default(),
                 ground: Default::default(),
+                since_shrink: 0,
         }
     }
 
@@ -184,7 +231,7 @@ impl RaytracePass {
         index_offset: u32,
         index_count: u32,
     ) {
-        self.register(device, vertex_offset, vertex_count, index_offset, index_count, wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE);
+        self.register(device, vertex_offset, vertex_count, index_offset, index_count, static_flags());
     }
 
     /// A skinned mesh's bottom level, rebuilt from its pose again and again: built for a fast build rather than a
@@ -224,16 +271,7 @@ impl RaytracePass {
             flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
         };
 
-        let blas = device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("Mesh BLAS"),
-                flags,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![size.clone()],
-            },
-        );
+        let blas = mesh_blas(device, &size, flags);
 
         self.blas.insert(
             vertex_offset,
@@ -244,6 +282,7 @@ impl RaytracePass {
                 vertex_offset,
                 index_offset,
                 ready: false,
+                shrink: if flags.contains(wgpu::AccelerationStructureFlags::ALLOW_COMPACTION) { Shrink::Large } else { Shrink::Never },
             },
         );
         self.pending_blas.push(vertex_offset);
@@ -290,6 +329,41 @@ impl RaytracePass {
             self.built = None;
         }
         self.pending_blas.retain(|offset| *offset != vertex_offset);
+    }
+
+    /// Trade built structures for their compacted copies, a batch every few frames. Asked for once built; the driver's
+    /// answer comes some frames later, with the next poll of the device. Before [`Self::build`]: the top level built
+    /// there names the copies, and the large ones go when nothing names them any more.
+    pub fn shrink(&mut self, queue: &wgpu::Queue) {
+        self.since_shrink += 1;
+        if !self.supported || self.since_shrink < SHRINK_EVERY {
+            return;
+        }
+        self.since_shrink = 0;
+        let mut copied = 0;
+        for (offset, mesh) in &mut self.blas {
+            match mesh.shrink {
+                Shrink::Large if mesh.ready && !self.ground.contains(offset) => {
+                    mesh.blas.prepare_compaction_async(|_| {});
+                    mesh.shrink = Shrink::Asked;
+                }
+                Shrink::Asked if copied < SHRINK_AT_ONCE && mesh.blas.ready_for_compaction() => {
+                    mesh.blas = queue.compact_blas(&mesh.blas);
+                    mesh.shrink = Shrink::Small;
+                    copied += 1;
+                }
+                _ => {}
+            }
+        }
+        if copied > 0 {
+            self.built = None;
+        }
+    }
+
+    /// How many structures are small copies by now, and how many there are.
+    #[must_use]
+    pub fn shrunk(&self) -> (usize, usize) {
+        (self.blas.values().filter(|m| m.shrink == Shrink::Small).count(), self.blas.len())
     }
 
     /// Build any BLAS whose geometry changed, and a TLAS from `instances`.
@@ -353,6 +427,11 @@ impl RaytracePass {
         for offset in &pending {
             if let Some(mesh) = self.blas.get_mut(offset) {
                 mesh.ready = true;
+                // Its geometry changed: a small copy cannot be built again, and the answer for the old shape is void.
+                if matches!(mesh.shrink, Shrink::Asked | Shrink::Small) {
+                    mesh.blas = mesh_blas(device, &mesh.size, static_flags());
+                    mesh.shrink = Shrink::Large;
+                }
             }
         }
         let entries: Vec<wgpu::BlasBuildEntry> = pending

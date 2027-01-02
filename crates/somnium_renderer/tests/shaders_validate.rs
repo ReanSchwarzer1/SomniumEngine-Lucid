@@ -997,7 +997,7 @@ fn macro_octaves_land_between_the_macro_blend_and_the_squaring() {
     for (blend, _) in source.match_indices("albedo = terrain_macro_blend(") {
         let rest = &source[blend..];
         let octaves = rest
-            .find("terrain_macro_octaves(local_xz, tm.macro_octave_strength.xyz)")
+            .find("terrain_macro_octaves(tm, local_xz)")
             .expect("the macro blend is no longer followed by the octaves");
         let square = rest
             .find("albedo = albedo * albedo;")

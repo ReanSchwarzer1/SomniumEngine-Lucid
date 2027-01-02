@@ -88,6 +88,8 @@ struct View {
     lod_scale:     f32,
     depth_tie_slope: f32,  // pass/visibility.rs `depth_tie_slope`
     frame:         f32,  // renderer.rs view_buffer_bytes: 0 = glass reflection off, else the frame + 1 (1..64)
+    wind:          vec4<f32>,
+    wind_time:     vec4<f32>,  // zw: the eye in clip space (depth_tie.wgsl `depth_tie_clip`)
 }
 
 struct DirectionalLight {
