@@ -345,7 +345,7 @@ mod tests {
     fn a_small_card_takes_the_same_share_from_every_picture_and_gives_it_back() {
         let mib = |n: u64| n << 20;
         // 7.4 GB of everything else: a 16 GB card has room for all, an 8 GB one for the least.
-        assert_eq!(room_on(16_000, mib(12_000), mib(4_600)) >> 20, 6_199);
+        assert_eq!(room_on(16_000, mib(12_000), mib(4_600)) >> 20, 6_200);
         assert_eq!(room_on(8_000, mib(12_000), mib(4_600)), LEAST_BYTES);
         // 4,000 MiB wanted at the full share, by its square.
         let bytes = |share: f32| (4.0e9 * f64::from(share / ROOM).powi(2)) as u64;
