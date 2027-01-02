@@ -309,12 +309,31 @@ struct ChangeTicks {
     by_type: Vec<u64>,
     /// Per component type: entities that gained or lost it (spawn, despawn, insert, remove).
     population: Vec<u64>,
+    /// Per component type, where somebody asked: who had it written (`World::written_since`).
+    logs: Vec<Option<WriteLog>>,
 }
+
+/// Who had one component written, oldest first; `base` counts those no longer kept.
+#[derive(Default)]
+struct WriteLog {
+    written: Vec<Entity>,
+    base: u64,
+}
+
+/// A log longer than this is dropped: a reader that far behind looks at every entity, which costs it less.
+const WRITE_LOG: usize = 1 << 16;
 
 impl ChangeTicks {
     #[inline]
-    fn touch(&mut self, id: ComponentId) {
+    fn touch(&mut self, id: ComponentId, entity: Entity) {
         let i = id.raw() as usize;
+        if let Some(Some(log)) = self.logs.get_mut(i) {
+            if log.written.len() == WRITE_LOG {
+                log.base += WRITE_LOG as u64;
+                log.written.clear();
+            }
+            log.written.push(entity);
+        }
         if i >= self.by_type.len() {
             self.by_type.resize(i + 1, 0);
         }
@@ -450,7 +469,7 @@ impl World {
         let id = ComponentId::of::<T>();
         let arch = &mut self.archetypes[loc.archetype_id.raw() as usize];
         let col_idx = arch.column_index(id)?;
-        self.changes.touch(id);
+        self.changes.touch(id, entity);
         Some(unsafe { arch.column_mut(col_idx).get_mut::<T>(loc.row) })
     }
 
@@ -561,7 +580,7 @@ impl World {
     ) -> Result<(), EcsError> {
         let loc = self.location_of(entity)?;
         let old_idx = loc.archetype_id.raw() as usize;
-        self.changes.touch(info.id);
+        self.changes.touch(info.id, entity);
 
         // Already present: drop the old value and overwrite the slot. No
         // archetype change, so no migration.
@@ -647,7 +666,7 @@ impl World {
             return Ok(false);
         }
         self.changes.structure += 1;
-        self.changes.touch(id);
+        self.changes.touch(id, entity);
         self.changes.populate(id);
 
         let new_set = self.archetypes[old_idx].component_set().without(id);
@@ -733,6 +752,10 @@ impl World {
         // everything rather than guess what the caller writes.
         self.changes.structure += 1;
         self.changes.rows += 1;
+        for log in self.changes.logs.iter_mut().flatten() {
+            log.base += log.written.len() as u64 + 1;
+            log.written.clear();
+        }
         self.archetypes.iter_mut().filter(move |arch| {
             arch.component_set().contains_all(required)
                 && (excluded.is_empty() || arch.component_set().contains_none(excluded))
@@ -775,6 +798,20 @@ impl World {
         ids.iter().fold(self.changes.rows, |sum, id| {
             sum.wrapping_add(self.changes.of(*id)).wrapping_add(self.population_tick(*id))
         })
+    }
+
+    /// Who had component `id` written since this reader last asked (`cursor` is the reader's own, `None` at first), each as
+    /// often as it was. `None`: not known (the first time, after raw archetype access, or too many), so look at every
+    /// one. An entity spawned with `id` or despawned is not in it: [`Self::population_tick`] moves for those. The first
+    /// call for an `id` starts its log; one nobody asks for costs a write nothing but a look.
+    pub fn written_since(&mut self, id: ComponentId, cursor: &mut Option<u64>) -> Option<Vec<Entity>> {
+        let i = id.raw() as usize;
+        if i >= self.changes.logs.len() {
+            self.changes.logs.resize_with(i + 1, || None);
+        }
+        let log = self.changes.logs[i].get_or_insert_with(WriteLog::default);
+        let before = cursor.replace(log.base + log.written.len() as u64)?;
+        (before >= log.base).then(|| log.written[(before - log.base) as usize..].to_vec())
     }
 
     /// Every entity with a `T` and its value, visiting only the archetypes
@@ -947,6 +984,31 @@ mod tests {
         let c = world.spawn((Health(1.0),));
         world.despawn(c);
         assert_eq!(at(&world), (4, 3));
+    }
+
+    #[test]
+    fn a_reader_learns_who_was_written_or_that_it_must_look_at_all() {
+        let mut world = World::new();
+        let pos = ComponentId::of::<Pos>();
+        let a = world.spawn((Pos { x: 0.0, y: 0.0 },));
+        let b = world.spawn((Pos { x: 1.0, y: 0.0 }, Vel { dx: 0.0, dy: 0.0 }));
+        let (mut one, mut two) = (None, None);
+        assert_eq!(world.written_since(pos, &mut one), None, "the first time");
+        world.get_mut::<Pos>(b).unwrap().x = 2.0;
+        world.get_mut::<Vel>(b).unwrap().dx = 2.0;
+        assert_eq!(world.written_since(pos, &mut one), Some(vec![b]), "another component's write is not in it");
+        assert_eq!(world.written_since(pos, &mut two), None, "each reader has its own first time");
+        world.insert_component(a, Pos { x: 3.0, y: 0.0 }).unwrap();
+        assert_eq!(world.written_since(pos, &mut one), Some(vec![a]));
+        assert_eq!(world.written_since(pos, &mut two), Some(vec![a]));
+        assert_eq!(world.written_since(pos, &mut one), Some(vec![]));
+        let _ = world.query_archetypes_mut(&ComponentSet::empty(), &ComponentSet::empty()).count();
+        assert_eq!(world.written_since(pos, &mut one), None, "raw access could have written any");
+        for _ in 0..WRITE_LOG + 3 {
+            world.get_mut::<Pos>(a).unwrap().x += 1.0;
+        }
+        assert_eq!(world.written_since(pos, &mut one), None, "too many to keep");
+        assert_eq!(world.written_since(pos, &mut one), Some(vec![]));
     }
 
     #[test]

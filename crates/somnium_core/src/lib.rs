@@ -2506,9 +2506,9 @@ impl somnium_ecs::Component for ImportedMesh {}
 /// where almost nothing moves. The BFS order is now cached with the world
 /// and rebuilt only when the hierarchy changes (entities or `Parent`s), and
 /// the whole pass is skipped when no `Transform`, `Parent` or `WorldTransform`
-/// was written since it last ran. What was written is then looked for: only things whose own `Transform` is another one,
-/// and what hangs on them, are worked out and written again. A boat that bobs cost a city's 38,000 things 1.7 ms a frame
-/// (Sunscar, 2 Jan 2027).
+/// was written since it last ran. The world says who was written (`World::written_since`): only those, where their own
+/// `Transform` is another one or somebody else wrote their `WorldTransform`, and what hangs on them are worked out and
+/// written again. A boat that bobs cost a city's 38,000 things 1.7 ms a frame (Sunscar, 2 Jan 2027).
 pub fn propagate_transforms(world: &mut World) {
     use somnium_ecs::ComponentId;
 
@@ -2525,37 +2525,53 @@ pub fn propagate_transforms(world: &mut World) {
     let hierarchy = world
         .change_signature(&[ComponentId::of::<Parent>()])
         .wrapping_add(world.population_tick(ComponentId::of::<Transform>()));
-    // A new order, or world transforms that somebody else wrote: every one is written again.
-    let mut all = cache.written != Some(world.change_signature(&watched[2..]));
-    if cache.hierarchy != Some(hierarchy) {
+    let own = world.written_since(watched[0], &mut cache.read_own);
+    let foreign = world.written_since(watched[2], &mut cache.read_world);
+    let new_order = cache.hierarchy != Some(hierarchy);
+    if new_order {
         cache.rebuild(world);
         cache.hierarchy = Some(hierarchy);
-        all = true;
     }
-
     cache.local.resize(cache.order.len(), None);
     cache.world.resize(cache.order.len(), glam::Mat4::IDENTITY);
-    cache.moved.clear();
-    for (i, &(entity, parent)) in cache.order.iter().enumerate() {
-        let local = world.get::<Transform>(entity).copied();
-        let up = parent as usize;
-        let moved = all || cache.local[i] != local || cache.moved.get(up).is_some_and(|moved| *moved);
-        cache.moved.push(moved);
-        if !moved {
-            continue;
+
+    // Parents stand before children in the order, and a child is put behind again when its parent is worked out.
+    let (all, mut due) = match (own, foreign) {
+        (Some(own), Some(foreign)) if !new_order => {
+            let mut due: Vec<u32> = own
+                .iter()
+                .filter_map(|e| cache.place_of(*e))
+                .filter(|&i| cache.local[i as usize].as_ref() != world.get::<Transform>(cache.order[i as usize].0))
+                .collect();
+            due.extend(foreign.iter().filter_map(|e| cache.place_of(*e)));
+            due.sort_unstable();
+            due.dedup();
+            (false, due)
         }
+        _ => (true, (0..cache.order.len() as u32).collect()),
+    };
+    let mut next = 0;
+    while let Some(&i) = due.get(next) {
+        next += 1;
+        let i = i as usize;
+        let (entity, parent) = cache.order[i];
+        let local = world.get::<Transform>(entity).copied();
         let matrix = local.as_ref().map_or(glam::Mat4::IDENTITY, Transform::to_matrix);
-        let matrix = if up < i { cache.world[up] * matrix } else { matrix };
+        let matrix = cache.world.get(parent as usize).map_or(matrix, |above| *above * matrix);
         (cache.local[i], cache.world[i]) = (local, matrix);
         if let Some(wt) = world.get_mut::<WorldTransform>(entity) {
             wt.0 = matrix;
         } else {
             let _ = world.insert_component(entity, WorldTransform(matrix));
         }
+        if !all {
+            let (first, many) = cache.kids[i];
+            due.extend(first..first + many);
+        }
     }
     // Taken after the writes above, which are this pass's own.
     cache.settled = Some(world.change_signature(&watched));
-    cache.written = Some(world.change_signature(&watched[2..]));
+    let _ = world.written_since(watched[2], &mut cache.read_world);
     world.put_cache(cache);
 }
 
@@ -2564,42 +2580,75 @@ pub fn propagate_transforms(world: &mut World) {
 #[derive(Default)]
 struct TransformOrder {
     order: Vec<(Entity, u32)>,
-    /// Each one's own transform and place as last worked out, and whether this pass did so.
+    /// Where each one's children stand in the order: the first, and how many.
+    kids: Vec<(u32, u32)>,
+    /// By entity index: its place in the order.
+    place: Vec<u32>,
+    /// Each one's own transform and place in the world as last worked out.
     local: Vec<Option<Transform>>,
     world: Vec<glam::Mat4>,
-    moved: Vec<bool>,
-    /// The world transforms' signature after this pass's own writes.
-    written: Option<u64>,
+    /// How far the world's logs of written `Transform`s and `WorldTransform`s have been read.
+    read_own: Option<u64>,
+    read_world: Option<u64>,
     hierarchy: Option<u64>,
     settled: Option<u64>,
 }
 
 impl TransformOrder {
+    fn place_of(&self, entity: Entity) -> Option<u32> {
+        let at = *self.place.get(entity.index() as usize)?;
+        (self.order.get(at as usize)?.0 == entity).then_some(at)
+    }
+
     /// Roots are entities with a `Transform` and no live parent (no `Parent`,
     /// `Parent { entity: DANGLING }`, or a dead one). Children are found
     /// through `Parent`, which is authored; `Children` is an editor cache.
     /// A child whose parent has no `Transform`, or that sits in a cycle, is
     /// never reached, exactly as before.
     fn rebuild(&mut self, world: &World) {
+        const NONE: u32 = u32::MAX;
         let transformed: Vec<Entity> = world.entities_with::<Transform>().collect();
-        let mut children = std::collections::HashMap::<Entity, Vec<Entity>>::new();
         self.order.clear();
-        for &entity in &transformed {
+        self.kids.clear();
+        // Each parent's children as a chain through `transformed`, found by the parent's index (only live ones are in it).
+        let mut chain: Vec<(u32, u32)> = Vec::new();
+        let mut after = vec![NONE; transformed.len()];
+        for (k, &entity) in transformed.iter().enumerate() {
             match world.get::<Parent>(entity) {
                 Some(p) if p.entity != Entity::DANGLING && world.is_alive(p.entity) => {
-                    children.entry(p.entity).or_default().push(entity);
+                    let (k, up) = (k as u32, p.entity.index() as usize);
+                    if chain.len() <= up {
+                        chain.resize(up + 1, (NONE, NONE));
+                    }
+                    let (first, last) = &mut chain[up];
+                    if *first == NONE {
+                        *first = k;
+                    } else {
+                        after[*last as usize] = k;
+                    }
+                    *last = k;
                 }
-                _ => self.order.push((entity, u32::MAX)),
+                _ => self.order.push((entity, NONE)),
             }
         }
         let mut i = 0;
         while i < self.order.len() {
-            let (entity, _) = self.order[i];
-            if let Some(kids) = children.get(&entity) {
-                let at = u32::try_from(i).unwrap_or(u32::MAX);
-                self.order.extend(kids.iter().map(|&child| (child, at)));
+            let first = self.order.len() as u32;
+            let mut kid = chain.get(self.order[i].0.index() as usize).map_or(NONE, |c| c.0);
+            while kid != NONE {
+                self.order.push((transformed[kid as usize], i as u32));
+                kid = after[kid as usize];
             }
+            self.kids.push((first, self.order.len() as u32 - first));
             i += 1;
+        }
+        self.place.clear();
+        for (i, (entity, _)) in self.order.iter().enumerate() {
+            let at = entity.index() as usize;
+            if self.place.len() <= at {
+                self.place.resize(at + 1, NONE);
+            }
+            self.place[at] = i as u32;
         }
     }
 }
@@ -2615,6 +2664,60 @@ mod propagate_tests {
             .unwrap()
             .0
             .transform_point3(Vec3::ZERO)
+    }
+
+    /// Whatever is moved, hung elsewhere, spawned, taken away or overwritten, in any order: every world transform is the
+    /// one its chain of parents gives, as if all had been worked out.
+    #[test]
+    fn only_what_was_written_is_worked_out_and_nothing_else_is_wrong() {
+        let mut world = World::new();
+        let mut all: Vec<Entity> = Vec::new();
+        let mut seed = 7_u32;
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n.max(1)
+        };
+        for round in 0..400 {
+            for _ in 0..roll(4) {
+                let to = Transform::from_translation(Vec3::new(roll(9) as f32, roll(9) as f32, 1.0));
+                match roll(if all.len() > 60 { 6 } else { 4 }) {
+                    0 | 1 => {
+                        // A parent is always an older one: no cycles.
+                        let e = world.spawn((to,));
+                        if !all.is_empty() && roll(3) != 0 {
+                            let up = all[roll(all.len())];
+                            world.insert_component(e, Parent { entity: up }).unwrap();
+                        }
+                        all.push(e);
+                    }
+                    2 if !all.is_empty() => *world.get_mut::<Transform>(all[roll(all.len())]).unwrap() = to,
+                    3 if !all.is_empty() => {
+                        if let Some(w) = world.get_mut::<WorldTransform>(all[roll(all.len())]) {
+                            w.0 = glam::Mat4::ZERO;
+                        }
+                    }
+                    4 => {
+                        let i = 1 + roll(all.len() - 1);
+                        let up = all[roll(i)];
+                        world.insert_component(all[i], Parent { entity: up }).unwrap();
+                    }
+                    _ if !all.is_empty() => {
+                        world.despawn(all.swap_remove(all.len() - 1));
+                    }
+                    _ => {}
+                }
+            }
+            propagate_transforms(&mut world);
+            for &e in &all {
+                let (mut want, mut up) = (glam::Mat4::IDENTITY, Some(e));
+                while let Some(at) = up {
+                    want = world.get::<Transform>(at).unwrap().to_matrix() * want;
+                    up = world.get::<Parent>(at).map(|p| p.entity).filter(|p| world.is_alive(*p));
+                }
+                let got = world.get::<WorldTransform>(e).unwrap().0;
+                assert!(got.abs_diff_eq(want, 1.0e-4), "round {round}: {e:?} at {got} and not {want}");
+            }
+        }
     }
 
     #[test]
