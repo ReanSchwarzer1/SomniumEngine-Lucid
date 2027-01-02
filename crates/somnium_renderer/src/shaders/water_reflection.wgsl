@@ -7,6 +7,7 @@
 //!include "brdf.wgsl"
 //!include "terrain_splat_core.wgsl"
 //!include "cloud_sun.wgsl"
+//!include "lamp_bounce.wgsl"
 
 enable wgpu_ray_query;
 
@@ -186,7 +187,10 @@ fn shade_hit(hit: RtHit, wo: vec3<f32>, seed: ptr<function, u32>) -> vec3<f32> {
     let sky = select(0.0, 1.0, open_along(hit.pos + hit.normal * 0.05, normalize(vec3<f32>(out.x, max(out.y, 0.03), out.z)), 0.02, 60.0));
     let ibl = (diffuse + specular) * light.ibl_intensity * sky;
 
-    return sun + ibl + hit.emissive;
+    // ponytail: the lamps' matt part only; a lamp's glint on a wet or metal wall is missing in the mirror.
+    let lamps = gi_local_irradiance(hit.pos, hit.normal, seed) * hit.albedo * kd / 3.14159265;
+
+    return sun + ibl + lamps + hit.emissive;
 }
 
 /// Whether the sky is open along `dir`. The raster cascades hold nothing where the sun is traced (and answer "lit"), so
@@ -204,6 +208,13 @@ fn open_along(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32) -> bool
     }
     rt_ground_origin = false;
     return rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE;
+}
+
+/// What `lamp_bounce.wgsl` asks. It stops 6 cm short of the lamp, as the direct light's ray does (`practical_visibility`):
+/// a lamp's own glass is no shade.
+fn gi_visible(origin: vec3<f32>, to: vec3<f32>, t_min: f32) -> bool {
+    let reach = distance(origin, to);
+    return reach - 0.06 <= t_min || open_along(origin, (to - origin) / reach, t_min, reach - 0.06);
 }
 
 /// What falls on the water at this point, for its body, its foam and its glitter: rgb the light of the sky dome and of

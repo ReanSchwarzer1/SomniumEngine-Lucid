@@ -86,6 +86,10 @@ pub struct GlobalResourcePool {
     live: Vec<bool>,
     /// A texture was given the pool's fallback slot (the top one): bind them all.
     bind_all: bool,
+    /// A picture came in since the bind group was made. It is made again once, before the next frame draws
+    /// (`render_with_game_ui`): made for each picture, a town's 2,000 took it as many times, 2,000 views each
+    /// (2 Jan 2027). What goes still goes at once: the old group would keep its memory.
+    pub textures_stale: bool,
 }
 
 impl GlobalResourcePool {
@@ -345,6 +349,7 @@ impl GlobalResourcePool {
                 .collect(),
             live: vec![false; bindless_capacity() as usize],
             bind_all: false,
+            textures_stale: false,
         };
         let dummy = pool.dummy_view.clone();
         pool.lean_bind_group = pool.rebuild_bind_group(device, &[&dummy]);
@@ -472,6 +477,7 @@ impl GlobalResourcePool {
     pub fn update_textures(&mut self, device: &wgpu::Device) {
         let views: Vec<&wgpu::TextureView> = self.texture_views[..self.bound_len()].iter().collect();
         self.bind_group = self.rebuild_bind_group(device, &views);
+        self.textures_stale = false;
     }
 
     /// Bind group whose listed slots are the dummy view, so a compute dispatch

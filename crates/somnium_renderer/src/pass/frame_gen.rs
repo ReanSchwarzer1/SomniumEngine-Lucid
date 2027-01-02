@@ -232,6 +232,11 @@ impl FrameGenPass {
         }
     }
 
+    pub fn forced(&self) -> bool {
+        self.forced
+    }
+
+    /// Whether it is asked for.
     pub fn requested(&self) -> bool {
         self.requested
     }

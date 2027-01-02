@@ -220,6 +220,9 @@ pub struct GeometryPool {
     /// the renderer looks the box up when it builds the cull buffer, and a draw
     /// with no entry is simply never culled.
     aabbs: crate::fast_hash::FastMap<u32, ([f32; 3], [f32; 3])>,
+    /// Texture coordinate units a metre of the static mesh at `vertex_offset`, where they are drawn out the most
+    /// ([`uv_per_metre`]); only while pictures are streamed by distance.
+    uv_scales: crate::fast_hash::FastMap<u32, f32>,
 
     /// Phase 15D: per-mesh clusters, keyed by `vertex_offset` like `aabbs`.
     ///
@@ -334,6 +337,7 @@ impl GeometryPool {
             next_index: 0,
             free_blocks: Vec::new(),
             aabbs: Default::default(),
+            uv_scales: Default::default(),
             meshlets: Default::default(),
             bounds_revision: 0,
             sdf_bricks: Default::default(),
@@ -644,6 +648,7 @@ impl GeometryPool {
             return false;
         };
         self.aabbs.remove(&vertex_offset);
+        self.uv_scales.remove(&vertex_offset);
         self.meshlets.remove(&vertex_offset);
         self.sdf_bricks.remove(&vertex_offset);
         self.bounds_revision += 1;
@@ -845,6 +850,11 @@ impl GeometryPool {
         self.aabbs.get(&vertex_offset).copied()
     }
 
+    /// Texture coordinate units a metre on the mesh at `vertex_offset`, if it was measured.
+    pub fn mesh_uv_scale(&self, vertex_offset: u32) -> Option<f32> {
+        self.uv_scales.get(&vertex_offset).copied()
+    }
+
     /// Refresh a GPU-deformed span's conservative bounds before culling.
     pub fn set_mesh_bounds(&mut self, offset: u32, bounds: ([f32; 3], [f32; 3])) {
         if self.aabbs.contains_key(&offset) {
@@ -871,6 +881,9 @@ impl GeometryPool {
         // funnel through here, so every mesh gets one.
         self.aabbs
             .insert(alloc.vertex_offset, compute_aabb(vertices));
+        if crate::picture_levels::on() {
+            self.uv_scales.insert(alloc.vertex_offset, uv_per_metre(vertices, indices));
+        }
         self.bounds_revision += 1;
 
         // Phase 15C: the visibility buffer packs the primitive index into 16
@@ -1147,6 +1160,24 @@ pub fn sample_mesh_sdf(brick: &MeshSdfBrick, local: glam::Vec3) -> Option<f32> {
 ///
 /// An empty mesh yields an inverted box (min > max), which the culling test
 /// treats as "never visible" — correct, since there is nothing to draw.
+/// Texture coordinate units a metre of a mesh's surface: a twentieth of its area has them drawn out more. That part needs
+/// the sharpest picture, so this is what a picture's size is reckoned with (`picture_levels.rs`). 512 triangles tell.
+fn uv_per_metre(vertices: &[Vertex], indices: &[u32]) -> f32 {
+    let corner = |i: u32| vertices.get(i as usize).map(|v| (glam::Vec3::from(v.position), glam::Vec2::from(v.uv)));
+    let mut seen: Vec<(f32, f32)> = indices
+        .chunks_exact(3)
+        .step_by((indices.len() / 3 / 512).max(1))
+        .filter_map(|t| {
+            let ((a, ua), (b, ub), (c, uc)) = (corner(t[0])?, corner(t[1])?, corner(t[2])?);
+            let (ground, picture) = ((b - a).cross(c - a).length(), (ub - ua).perp_dot(uc - ua).abs());
+            (ground > 1.0e-8 && picture > 0.0).then(|| ((picture / ground).sqrt(), ground))
+        })
+        .collect();
+    seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut left = seen.iter().map(|s| s.1).sum::<f32>() * 0.05;
+    seen.iter().find(|s| { left -= s.1; left <= 0.0 }).map_or(0.0, |s| s.0)
+}
+
 fn compute_aabb(vertices: &[Vertex]) -> ([f32; 3], [f32; 3]) {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];

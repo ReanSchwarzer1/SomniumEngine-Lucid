@@ -39,7 +39,8 @@ fn half_to_float(bits: u16) -> f32 {
 fn fixture() -> (Vec<[f32; 4]>, Vec<f32>) {
     let production = std::env::var("SOMNIUM_GI_SHADER_UNDER_TEST")
         .map(|path| std::fs::read_to_string(path).unwrap())
-        .unwrap_or_else(|_| include_str!("../src/shaders/restir_gi.wgsl").into());
+        .unwrap_or_else(|_| include_str!("../src/shaders/restir_gi.wgsl").into())
+        + include_str!("../src/shaders/lamp_bounce.wgsl");
     let mut source = String::new();
     for prefix in ["struct GiReservoir {", "struct GiSurface {", "fn gi_empty(",
         "fn gi_grid(", "fn gi_full_coord(", "fn gi_luma(", "fn gi_rand("] {
@@ -51,7 +52,9 @@ fn fixture() -> (Vec<[f32; 4]>, Vec<f32>) {
     // Only adapt the entry-point signature so fixture setup and history
     // inspection surround the unmodified production spatial-stage body.
     source += &item(&production, "fn spatial_and_shade(")
-        .replace("@builtin(global_invocation_id) ", "");
+        .replace("@builtin(global_invocation_id) ", "")
+        // Texel i shows draw i.
+        .replace("textureLoad(vis_tex, coord, 0).x", "u32(coord.x) + 1u");
     source += r#"
         struct Params { scale:f32, frame:u32, history_valid:f32,
             camera_pos:vec3f, intensity:f32 }
@@ -62,6 +65,12 @@ fn fixture() -> (Vec<[f32; 4]>, Vec<f32>) {
         var<private> cluster_params:Counts;
         const GI_SPATIAL_TAPS=0u;
         const GI_SPATIAL_RADIUS=10.0;
+        const GI_PLANE_TEST=false;
+        const FIRST_PERSON=0x800u;
+        struct Seen { _padding:u32 }
+        var<private> instances:array<Seen,8>;
+        var<private> rt_ground_origin:bool;
+        var<private> rt_ray_dir:vec3f;
         @group(0) @binding(0) var depth_tex:texture_depth_2d;
         @group(0) @binding(1) var out_tex:texture_storage_2d<rgba16float,write>;
         @group(0) @binding(2) var<storage,read_write> gi_a:array<GiReservoir>;
@@ -69,8 +78,8 @@ fn fixture() -> (Vec<[f32; 4]>, Vec<f32>) {
         @group(0) @binding(4) var grain_masks:texture_2d_array<f32>;
         @group(0) @binding(5) var<storage,read_write> history:array<f32>;
         fn gi_visible(p:vec3f,q:vec3f,t:f32)->bool { return true; }
-        fn gi_spatial_surface(index:u32,coord:vec2i,dims:vec2u)->GiSurface {
-            return GiSurface(index!=3u,vec3f(0),vec3f(0,1,0));
+        fn gi_spatial_surface(index:u32,coord:vec2i,depth:f32)->GiSurface {
+            return GiSurface(index!=3u,vec3f(0),vec3f(0,1,0),vec3f(0,1,0),0.0,false);
         }
         fn gi_merge(r:ptr<function,GiReservoir>,p:vec3f,n:vec3f,
             other:GiReservoir,other_pos:vec3f,seed:ptr<function,u32>) {}
@@ -79,6 +88,7 @@ fn fixture() -> (Vec<[f32; 4]>, Vec<f32>) {
             gi=Params(1.0,0u,0.0,vec3f(0,0,2),1.0);
             light=Sun(vec3f(1));
             cluster_params=Counts(0u);
+            instances[1]._padding=FIRST_PERSON;
             var radiance=vec3f(2,4,8);
             if id.x<2u {
                 light.color=vec3f(0);
@@ -163,7 +173,9 @@ fn fixture() -> (Vec<[f32; 4]>, Vec<f32>) {
 fn practical_only_spatial_output_survives_and_invalid_surface_clears_history() {
     let (pixels,history)=fixture();
     assert_eq!(pixels[0],[2.0,4.0,8.0,2.0],"sun-off practical bounce was discarded");
-    assert_eq!(pixels[1],[0.0;4],"no lighting should clear the output");
+    // Sun and lamps off: the sky's light and a glowing thing's are in the sample still (f47faff). And it is the player's
+    // own body: its distance is below zero (gi_accumulate.wgsl `OWN_FRAMES`).
+    assert_eq!(pixels[1],[2.0,4.0,8.0,-2.0]);
     assert_eq!(pixels[2],[2.0,4.0,8.0,2.0],"ordinary HDR must remain unchanged");
     assert_eq!(pixels[3],[0.0;4]);
     assert_eq!(history[3],0.0,"invalid geometry left a reusable stale reservoir");
@@ -176,7 +188,7 @@ fn gi_half_float_transport_is_finite_without_clipping_representable_hdr() {
     assert_eq!(pixels[2],[2.0,4.0,8.0,2.0]);
     assert_eq!(pixels[4],[65504.0,65504.0,65504.0,2.0],"valid bright transport overflowed half-float");
     for (i,pixel) in pixels.iter().enumerate() {
-        assert!(pixel.iter().all(|v|v.is_finite() && *v>=0.0),"case {i}: {pixel:?}");
+        assert!(pixel.iter().all(|v|v.is_finite()) && pixel[..3].iter().all(|v|*v>=0.0),"case {i}: {pixel:?}");
     }
     assert_eq!(pixels[7],[2.0,4.0,8.0,65504.0],"depth overflow can poison bilateral weights");
 }

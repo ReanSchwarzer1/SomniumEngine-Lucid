@@ -39,6 +39,8 @@ pub struct ShadingSpec {
     /// wrong on purpose so the timer can say what a class of pixel costs to
     /// execute. Driven by `SOMNIUM_SHADE_ABLATE`; never set from the UI.
     pub ablate: u32,
+    /// The one kind of surface it shades, by [`ablate`]'s codes; 0 for all (surface_kind.rs).
+    pub kind: u32,
 }
 
 /// Values for [`ShadingSpec::ablate`], matching `shading.wgsl`.
@@ -87,9 +89,10 @@ impl ShadingSpec {
         terrain_active_layers: u32::MAX,
         live_terrain: true,
         ablate: ablate::OFF,
+        kind: 0,
     };
 
-    fn constants(self) -> [(&'static str, f64); 14] {
+    fn constants(self) -> [(&'static str, f64); 15] {
         static BRANCHLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let branchless = *BRANCHLESS.get_or_init(|| {
             std::env::var("SOMNIUM_TERRAIN_BRANCHLESS_SELECT").as_deref() == Ok("1")
@@ -130,6 +133,7 @@ impl ShadingSpec {
             ("terrain_storage_reads", f64::from(u32::from(storage_reads))),
             ("snow_far_ground", f64::from(u32::from(far_snow))),
             ("snow_bury", snow_bury),
+            ("shade_kind", f64::from(self.kind)),
         ]
     }
 }
@@ -213,6 +217,8 @@ pub struct ShadingPass {
     /// than by a tile list. `None` until the first frame that wants them.
     split_near: Option<(ShadingSpec, wgpu::RenderPipeline)>,
     split_aerial: Option<(ShadingSpec, wgpu::RenderPipeline)>,
+    /// One a kind of surface (surface_kind.rs), in the order they are drawn; empty while the kinds are off.
+    kind_pipelines: Vec<(ShadingSpec, wgpu::RenderPipeline)>,
     hdr_format: wgpu::TextureFormat,
     spec: ShadingSpec,
     /// Composition options are part of the live pipeline and survive hot reload.
@@ -936,13 +942,13 @@ impl ShadingPass {
         if local_shadow_tlas.is_some() {
             defines = defines.with(crate::shaders::define::LOCAL_SHADOWS);
         }
+        if device.features().contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST) {
+            defines = defines.with(crate::shaders::define::EARLY_DEPTH);
+        }
         let shader_source = shaders
             .source("shading.wgsl", defines)
             .unwrap_or_else(|error| panic!("shading.wgsl composition failed: {error}"));
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Shading Shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
+        let shader = Self::shader_module(device, shader_source);
 
         let clipmap_layout = Self::clipmap_bind_group_layout(device);
         let clipmap_sampler = Self::clipmap_sampler(device);
@@ -1025,6 +1031,7 @@ impl ShadingPass {
             bin_pipelines: Vec::new(),
             split_near: None,
             split_aerial: None,
+            kind_pipelines: Vec::new(),
             hdr_format: surface_format,
             spec,
             defines,
@@ -1074,8 +1081,31 @@ impl ShadingPass {
             _clipmap_dummy_macro: dummy_macro,
         };
         // The first frame's likeliest pipeline, compiled while the rest of startup goes on.
-        pass.warm(device, [(spec, "vs_main", None)]);
+        if !crate::pass::surface_kind::on() {
+            pass.warm(device, [(spec, "vs_main", None)]);
+        }
         pass
+    }
+
+    /// `shading.wgsl` without the counter wgpu adds to each of its loops, lamps, shadow taps and glints among them, for
+    /// every pixel. `SOMNIUM_LOOP_GUARDS=1` puts it back, to measure it. Bounds checks and the tracking of rays stay.
+    fn shader_module(device: &wgpu::Device, source: String) -> wgpu::ShaderModule {
+        let checks = wgpu::ShaderRuntimeChecks {
+            force_loop_bounding: std::env::var("SOMNIUM_LOOP_GUARDS").as_deref() == Ok("1"),
+            ..wgpu::ShaderRuntimeChecks::checked()
+        };
+        // SAFETY: every loop in the module ends: a `for` counts to a constant or to a count read before it begins, and
+        // the six others take a bit out of a mask, halve a number or stop after their last step
+        // (`a_new_open_loop_in_the_shading_is_looked_at`).
+        unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("Shading Shader"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                },
+                checks,
+            )
+        }
     }
 
     /// Rebuild the shader module and every pipeline built from it.
@@ -1100,10 +1130,7 @@ impl ShadingPass {
         shaders: &crate::shaders::Shaders,
     ) -> Result<(), somnium_shader::ShaderError> {
         let source = shaders.source("shading.wgsl", self.defines)?;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Shading Shader"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let shader = Self::shader_module(device, source);
         let pipeline = Self::make_pipeline(
             device,
             &shader,
@@ -1128,6 +1155,7 @@ impl ShadingPass {
         self.bin_pipelines.clear();
         self.split_near = None;
         self.split_aerial = None;
+        self.kind_pipelines.clear();
         Ok(())
     }
 
@@ -1391,6 +1419,20 @@ impl ShadingPass {
         }
     }
 
+    /// Compile (or reuse) the pipeline of each kind of surface.
+    pub fn ensure_kind_pipelines(&mut self, device: &wgpu::Device, kinds: [ShadingSpec; crate::pass::surface_kind::KINDS]) {
+        if self.kind_pipelines.iter().map(|(spec, _)| *spec).eq(kinds) {
+            return;
+        }
+        self.kind_pipelines = kinds
+            .map(|spec| (spec, self.variant(device, (spec, "vs_main", Some(wgpu::CompareFunction::Equal)))))
+            .into();
+    }
+
+    pub fn kind_pipelines(&self) -> impl Iterator<Item = &wgpu::RenderPipeline> {
+        self.kind_pipelines.iter().map(|(_, pipeline)| pipeline)
+    }
+
     pub fn split_near_pipeline(&self) -> Option<&wgpu::RenderPipeline> {
         self.split_near.as_ref().map(|(_, p)| p)
     }
@@ -1499,7 +1541,7 @@ impl ShadingPass {
         (TILE_PARAMS_STRIDE * bin as u64) as u32
     }
 
-    /// Write slice 0 for the depth-split path (Phase DOOM-E).
+    /// Write a slice (0 for the depth-split path, Phase DOOM-E; one a kind of surface).
     ///
     /// Only `split_depth` matters here — `vs_main` reads nothing else — but the
     /// whole struct is written so a stale tile-path value cannot survive in the
@@ -1507,6 +1549,7 @@ impl ShadingPass {
     pub fn write_split_params(
         &self,
         queue: &wgpu::Queue,
+        slice: usize,
         split_depth: f32,
         width: u32,
         height: u32,
@@ -1520,7 +1563,7 @@ impl ShadingPass {
             split_depth,
             _pad: [0; 2],
         };
-        queue.write_buffer(&self.tile_params, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&self.tile_params, TILE_PARAMS_STRIDE * slice as u64, bytemuck::bytes_of(&params));
     }
 
     fn make_bind_group(
@@ -2207,6 +2250,8 @@ mod tests {
             pass.defines = defines;
             pass.reload(&device, &shaders).unwrap();
         }
+        // And a program for each kind of surface alone.
+        pass.ensure_kind_pipelines(&device, std::array::from_fn(|i| ShadingSpec { kind: i as u32 + 1, ..ShadingSpec::COMPACT }));
         // The water and what it mirrors, and the clouds laid over it: the water's stage outgrew the device on 25 Dec 2026.
         let field = (colour.clone(), both.clone());
         crate::pass::water::WaterPass::new(&device, &shaders, F::Rgba16Float, 4, 4, &volume, &linear, &both, field.clone());

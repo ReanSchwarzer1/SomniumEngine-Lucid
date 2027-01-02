@@ -43,25 +43,21 @@ fn quadrature(disc: bool) -> f64 {
 }
 
 #[test]
-#[ignore = "Requires a graphics adapter; run for local GI changes"]
-fn practical_bounce_has_correct_flux_selection_and_sun_off_behavior() {
-    let production = include_str!("../src/shaders/restir_gi.wgsl");
+fn practical_bounce_has_correct_flux_and_selection() {
+    let production = include_str!("../src/shaders/lamp_bounce.wgsl");
     let pool = include_str!("../src/shaders/global_pool.wgsl");
     let mut source = item(pool, "struct GpuLocalLight {");
     source += &item(production, "struct GiLightSample {");
     source += production.lines().find(|line| line.starts_with("const GI_LIGHT_WALK")).unwrap();
-    for name in ["gi_rand", "gi_luma", "gi_sample_local", "gi_local_irradiance", "gi_direct_at"] {
+    for name in ["gi_rand", "gi_luma", "gi_sample_local", "gi_local_irradiance"] {
         source += &item(production, &format!("fn {name}("));
     }
+    source += include_str!("../src/shaders/spot_cookie.wgsl");
     source += r#"
         struct Counts { num_local_lights: u32 }
-        struct Sun { direction: vec3f, color: vec3f, ibl_intensity: f32 }
         var<private> cluster_params: Counts;
         var<private> local_lights: array<GpuLocalLight,256>;
-        var<private> light: Sun;
         var<private> visible: bool;
-        const rt_gi_deferred_terrain_albedo = false;
-        fn rt_terrain_albedo(i: u32, p: vec3f) -> vec3f { return vec3f(0.5); }
         fn gi_visible(p: vec3f, q: vec3f, t: f32) -> bool { return visible; }
         @group(0) @binding(0) var<storage,read_write> result: array<f32>;
         @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -91,10 +87,9 @@ fn practical_bounce_has_correct_flux_selection_and_sun_off_behavior() {
             result[base+6u] = gi_local_irradiance(vec3f(0),vec3f(0,1,0),&seed).x;
             cluster_params.num_local_lights = 1u;
             local_lights[0] = lamp;
-            light = Sun(vec3f(0,1,0),vec3f(0),0.0);
-            result[base+7u] = gi_direct_at(vec3f(0),vec3f(0,1,0),vec3f(0.5),-1,&seed).x;
+            result[base+7u] = gi_local_irradiance(vec3f(0),vec3f(0,1,0),&seed).x;
             visible = false;
-            result[base+8u] = gi_direct_at(vec3f(0),vec3f(0,1,0),vec3f(0.5),-1,&seed).x;
+            result[base+8u] = gi_local_irradiance(vec3f(0),vec3f(0,1,0),&seed).x;
             // More lights than one walk covers: every other one is visited.
             visible = true;
             cluster_params.num_local_lights = 256u;
@@ -152,7 +147,7 @@ fn practical_bounce_has_correct_flux_selection_and_sun_off_behavior() {
     // scaling by 16/4 returned up to 160 here, the interior levels' white specks.
     assert!(brightest_pick < 15.01, "a bounce returned {brightest_pick} for 15 of light");
     let cd = 800.0 / (4.0 * std::f64::consts::PI);
-    let expected = [quadrature(false), quadrature(true), 0.0, 0.0, cd/4.0, 0.0, 15.0, cd/4.0*0.5/std::f64::consts::PI, 0.0, 0.0, 15.0];
+    let expected = [quadrature(false), quadrature(true), 0.0, 0.0, cd/4.0, 0.0, 15.0, cd/4.0, 0.0, 0.0, 15.0];
     for (i, (actual, expected)) in means.iter().zip(expected).enumerate() {
         let tolerance = if i == 10 { 0.30 } else { 0.025 };
         assert!((actual-expected).abs() < tolerance, "case {i}: {actual} != {expected}");

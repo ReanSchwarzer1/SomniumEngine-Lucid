@@ -32,6 +32,7 @@ pub mod light_switches;
 pub mod material;
 pub mod meshlet;
 pub mod pass;
+pub mod picture_levels;
 pub mod profiler;
 pub mod quality;
 pub mod renderer;

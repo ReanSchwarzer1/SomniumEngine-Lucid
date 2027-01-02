@@ -67,6 +67,11 @@ struct FsrGpu {
 
 pub struct FsrPass {
     gpu: Option<FsrGpu>,
+    device: wgpu::Device,
+    /// DLSS, in place of FSR's own rebuilding while it is there.
+    dlss: Option<crate::pass::dlss::Dlss>,
+    /// It was tried and did not work: not tried again.
+    dlss_failed: bool,
     pub enabled: bool,
     pub sharpness: f32,
 }
@@ -98,8 +103,33 @@ impl FsrPass {
         });
         Self {
             gpu,
+            device: device.clone(),
+            dlss: None,
+            dlss_failed: false,
             enabled: want && supported,
             sharpness: 0.8,
+        }
+    }
+
+    /// Whether this card, its driver and the files beside the program can do DLSS.
+    pub fn dlss_offered(&self) -> bool {
+        self.gpu.is_some() && crate::pass::dlss::offered(&self.device)
+    }
+
+    pub fn dlss_active(&self) -> bool {
+        self.dlss.is_some()
+    }
+
+    /// DLSS rebuilds the picture where FSR would. Nothing happens where it is not offered. `SOMNIUM_DLSS=1` (a test)
+    /// asks for it whatever the game says.
+    pub fn set_dlss(&mut self, on: bool) {
+        let on = (on || std::env::var("SOMNIUM_DLSS").as_deref() == Ok("1")) && self.dlss_offered();
+        if on != self.dlss_active() && !(on && self.dlss_failed) {
+            self.dlss = if on { crate::pass::dlss::Dlss::new(&self.device) } else { None };
+            self.dlss_failed = on && self.dlss.is_none();
+            if let Some(gpu) = &mut self.gpu {
+                gpu.frame_index = 0;
+            }
         }
     }
 
@@ -362,7 +392,23 @@ impl FsrPass {
             view_space_to_meters_factor: 1.0,
             flags: FsrDispatchFlags::empty(),
         };
-        match gpu.context.dispatch(&mut gpu.view, encoder, &info) {
+        let by_dlss = self.dlss.as_mut().map(|dlss| dlss.record(queue, encoder, &crate::pass::dlss::Inputs {
+            color: &gpu.sanitized,
+            depth: &gpu.depth_f32,
+            motion: &gpu.motion,
+            output: &gpu.compressed,
+            jitter,
+            render: gpu.render_size,
+            upscale: gpu.upscale_size,
+            frame_ms: info.frame_time_delta,
+            reset: info.reset_history,
+        }));
+        if let Some(Err(why)) = &by_dlss {
+            tracing::warn!("DLSS gives up, FSR goes on: {why}");
+            (self.dlss, self.dlss_failed) = (None, true);
+        }
+        let done = if matches!(by_dlss, Some(Ok(()))) { Ok(()) } else { gpu.context.dispatch(&mut gpu.view, encoder, &info) };
+        match done {
             Ok(()) => {
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

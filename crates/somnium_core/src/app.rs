@@ -9514,7 +9514,7 @@ impl<G: GameApp> Engine<G> {
             // updated. Daylight FSR and real-resolution upscaling remain live.
             // SOMNIUM_FSR_NIGHT=1 lifts the gate to test a fix (C3 in the engine features record).
             let fsr_safe_for_lighting =
-                r.light_direction.y > 0.0 || std::env::var("SOMNIUM_FSR_NIGHT").as_deref() == Ok("1");
+                r.light_direction.y > 0.0 || r.fsr_pass.dlss_active() || std::env::var("SOMNIUM_FSR_NIGHT").as_deref() == Ok("1");
             r.fsr_pass
                 .set_enabled(pp.fsr_enabled() && fsr_safe_for_lighting && !retro);
             r.fsr_pass.sharpness = pp.fsr_sharpness;
@@ -15755,6 +15755,8 @@ mod story_host;
 mod cell_streaming_host;
 #[path = "app_level_streaming.rs"]
 mod level_streaming_host;
+#[path = "app_picture_streaming.rs"]
+pub(crate) mod picture_streaming_host;
 #[path = "app_prop_sets.rs"]
 mod prop_sets_host;
 #[path = "app_editing.rs"]

@@ -37,7 +37,8 @@ fn gi_scale() -> u32 {
 
 /// Matches `GiReservoir` in `restir_gi.wgsl`: 12 floats, 48 bytes.
 const RESERVOIR_BYTES: u64 = 48;
-const SURFACE_BYTES: u64 = 32;
+/// Matches `GiCachedSurface`: two packed directions.
+const SURFACE_BYTES: u64 = 8;
 
 /// Most frames the sky's share averages (`gi_accumulate.wgsl`): it depends on the scene's shape alone, so a long
 /// memory costs nothing when the lights change. About two seconds at 30 frames a second.
@@ -234,7 +235,6 @@ pub struct RestirGiPass {
     gi_b: Option<wgpu::Buffer>,
     /// Current-frame primary geometry, shared with spatial neighbours.
     surfaces: Option<wgpu::Buffer>,
-    cache_surfaces: bool,
     bind: Option<wgpu::BindGroup>,
     grain_view: wgpu::TextureView,
     grain_enabled: bool,
@@ -308,7 +308,6 @@ impl RestirGiPass {
             gi_a: None,
             gi_b: None,
             surfaces: None,
-            cache_surfaces: std::env::var("SOMNIUM_GI_SURFACE_CACHE").as_deref() == Ok("1"),
             bind: None,
             environment: None,
             grain_view: grain_view.clone(),
@@ -357,10 +356,25 @@ impl RestirGiPass {
         // MORROWIND-C: composition is declared in `restir_gi.wgsl` and
         // resolved by `somnium_shader`; this site no longer knows the order.
         let source = shaders.source_or_panic("restir_gi.wgsl");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("restir_gi.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        // Without the counter wgpu adds to every loop and its tracking of every ray query, which tests the query's state
+        // at each step, once a leaf triangle met: 3 to 4% of the first pass (22 Dec 2026, r1 and r2_b36b4ff). Bounds checks
+        // stay, and so does the tracking for the hop loop (`candidate_alpha` off), which can start a hop past its ray's
+        // end.
+        let candidate_alpha = std::env::var("SOMNIUM_GI_CANDIDATE_ALPHA").as_deref() != Ok("0");
+        let checks = wgpu::ShaderRuntimeChecks {
+            force_loop_bounding: false,
+            ray_query_initialization_tracking: !candidate_alpha,
+            ..wgpu::ShaderRuntimeChecks::checked()
+        };
+        // SAFETY: every loop in the module ends (a fixed count, or a traversal, which is finite), and with tracking off
+        // both of its query sites initialise, proceed until false and only then read the committed hit, on rays
+        // `gi_ray_sound` passed with t_min below t_max.
+        let shader = unsafe {
+            device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor {
+                label: Some("restir_gi.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            }, checks)
+        };
 
         let storage = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -521,7 +535,6 @@ impl RestirGiPass {
         // hops). Same-session native A/B/A 2026-10-04: Gardens GI initial +
         // temporal 15.5 / 21.8 / 15.6 ms; Facility I 3.2 / 2.8 / 3.2 ms (off /
         // on / off order there). `SOMNIUM_GI_CANDIDATE_ALPHA=0` restores hops.
-        let candidate_alpha = std::env::var("SOMNIUM_GI_CANDIDATE_ALPHA").as_deref() != Ok("0");
         // Native Gardens A/B/A retained identical terrain arithmetic while
         // avoiding local-array spills. Keep an explicit reference opt-out.
         let terrain_storage =
@@ -541,10 +554,6 @@ impl RestirGiPass {
             (
                 "rt_gi_deferred_terrain_albedo",
                 f64::from(u32::from(deferred_terrain_albedo)),
-            ),
-            (
-                "gi_cache_surfaces",
-                f64::from(u32::from(pass.cache_surfaces)),
             ),
             // GI by the interpolated vertex normal (restir_gi.wgsl `gi_shading_normal`); "0" gives the face's back.
             (
@@ -814,11 +823,7 @@ impl RestirGiPass {
         self.gi_b = Some(make("ReSTIR GI reservoirs B"));
         self.surfaces = Some(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ReSTIR GI current surfaces"),
-            size: if self.cache_surfaces {
-                u64::from(w) * u64::from(h) * SURFACE_BYTES
-            } else {
-                SURFACE_BYTES
-            },
+            size: u64::from(w) * u64::from(h) * SURFACE_BYTES,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         }));

@@ -332,6 +332,8 @@ pub struct LoadedMaterial {
     /// bare twigs a texel wide break into flecks at a fixed 0.5 cut-off, and a hashed test turns them into the
     /// soft, see-through haze a bare crown is from afar (TAA averages it).
     pub hashed_alpha: bool,
+    /// Casts no shadow at all (extras `somnium_no_shadow`): the tufts of a fur, which speck the coat under them.
+    pub no_shadow: bool,
     /// Far ground (glTF material extras `somnium_far_ground`): a backdrop or far stand-in whose colour texels are tens
     /// of metres wide. The shading pass adds world-space relief and colour at the scales its pixels can show, so a
     /// slope 2-6 km out reads as ground, not a smooth wash (Sunscar, 7 Nov 2026).
@@ -670,6 +672,7 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>, streamed: bool
             eye: material_extra(&mat, "somnium_eye") > 0.5,
             hair: material_extra(&mat, "somnium_hair") > 0.5,
             hashed_alpha: material_extra(&mat, "somnium_hashed_alpha") > 0.5,
+            no_shadow: material_extra(&mat, "somnium_no_shadow") > 0.5,
             far_ground: material_extra(&mat, "somnium_far_ground") > 0.5,
             ground_blend: ground_blend(&mat),
             // Authored only: see the field's own note on why no import can
@@ -772,6 +775,7 @@ fn load_gltf_checked(path: &Path, parts: Option<&HashSet<usize>>, streamed: bool
             eye: false,
             hair: false,
             hashed_alpha: false,
+            no_shadow: false,
             far_ground: false,
             ground_blend: 0.0,
             foliage_card: false,
@@ -2626,7 +2630,7 @@ mod normal_scale_tests {
             "asset":{"version":"2.0"},
             "materials":[{"extras":{"somnium_wind_bend":0.00035,"somnium_wind_flutter":0.02}},
                          {"extras":{"somnium_subsurface":0.7}},
-                         {"extras":{"somnium_eye":1}}, {"extras":{"somnium_hair":1,"somnium_hashed_alpha":1}}]
+                         {"extras":{"somnium_eye":1}}, {"extras":{"somnium_hair":1,"somnium_hashed_alpha":1,"somnium_no_shadow":1}}]
         });
         std::fs::write(&path, document.to_string()).unwrap();
         let loaded = super::load_gltf(&path).unwrap();
@@ -2635,7 +2639,8 @@ mod normal_scale_tests {
         assert_eq!(loaded.materials[1].subsurface, 0.7, "skin");
         assert_eq!(loaded.materials.iter().map(|m| (m.eye, m.hair)).collect::<Vec<_>>(),
             [(false, false), (false, false), (true, false), (false, true)]);
-        assert_eq!(loaded.materials.iter().map(|m| m.hashed_alpha).collect::<Vec<_>>(), [false, false, false, true]);
+        assert_eq!(loaded.materials.iter().map(|m| (m.hashed_alpha, m.no_shadow)).collect::<Vec<_>>(),
+            [(false, false), (false, false), (false, false), (true, true)]);
         assert_eq!(loaded.materials[0].height_depth, 0.0, "no extras, no room");
         std::fs::remove_file(&path).unwrap();
         // A window onto a room carries the room's depth as a negative height depth.

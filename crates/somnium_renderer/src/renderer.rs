@@ -270,15 +270,16 @@ pub struct SomniumRenderer {
     first_person: bool,
     first_person_casters: crate::fast_hash::FastSet<(u32, u32)>,
     /// Its meshes (vertex offsets), drawn from the eye itself: instance.rs `FIRST_PERSON`.
-    first_person_meshes: std::collections::HashSet<u32>,
+    first_person_meshes: crate::fast_hash::FastSet<u32>,
     /// Meshes (by vertex offset) left out of this frame's traced scene (`exclude_from_tracing`).
-    untraced_meshes: std::collections::HashSet<u32>,
+    untraced_meshes: crate::fast_hash::FastSet<u32>,
     /// Meshes (by vertex offset) traced only within a distance of the camera this frame (`limit_tracing`).
-    trace_reach: std::collections::HashMap<u32, f32>,
+    trace_reach: crate::fast_hash::FastMap<u32, f32>,
     /// Meshes (by vertex offset) that cast no contact shadow this frame (`exclude_from_contact_shadows`).
-    no_contact_meshes: std::collections::HashSet<u32>,
+    no_contact_meshes: crate::fast_hash::FastSet<u32>,
     /// Posed (skinned) meshes with a bottom-level structure of their own, rebuilt from each frame's pose.
-    rt_posed: std::collections::HashSet<u32>,
+    /// By vertex offset: the first index and the count of indices its bottom level holds.
+    rt_posed: std::collections::HashMap<u32, (u32, u32)>,
     /// The cascades' split depths as last fitted, for how far a skinned caster's shadow can reach (`CasterKind`),
     /// and their texel sizes, below which a caster's movement is not redrawn (`mix_caster_kind`).
     cascade_split_depths: [f32; crate::shadow::NUM_CASCADES],
@@ -302,6 +303,8 @@ pub struct SomniumRenderer {
     /// Terrain descriptors are scene-owned; imported asset descriptors are not.
     terrain_texture_slots: Vec<u32>,
     imported_texture_slots: std::collections::HashMap<[u8; 32], i32>,
+    /// The imported pictures held only as sharp as their distance shows (`picture_levels.rs`).
+    pictures: crate::picture_levels::Pictures,
     /// What imported texture uploads cost, for the scene-load log line.
     pub texture_upload_stats: TextureUploadStats,
     /// How many live imported materials sample each imported slot. Identical
@@ -643,6 +646,7 @@ pub struct SomniumRenderer {
     /// Phase DOOM-C. Routes tiles to per-bin shading pipelines. Public for the
     /// Post FX toggle and the Terrain aerial-split field.
     pub classify_pass: crate::pass::classify::ClassifyPass,
+    surface_kind_pass: Option<crate::pass::surface_kind::SurfaceKindPass>,
     /// Phase DOOM-E: camera distance past which terrain shades through the
     /// aerial pipeline. Editable on the Terrain entity.
     pub aerial_split: f32,
@@ -662,6 +666,8 @@ pub struct SomniumRenderer {
     /// Whether it is actually running this frame — false when the near spec has
     /// nothing to drop, so the second pipeline would be a copy of the first.
     aerial_split_active: bool,
+    /// The shading pass draws once a kind of surface this frame (surface_kind.rs).
+    shade_kinds_active: bool,
     /// Phase DOOM-B ablation code, from `SOMNIUM_SHADE_ABLATE`. Zero in every
     /// normal run; non-zero deliberately renders a wrong image so one class of
     /// pixel can be timed on its own.
@@ -688,7 +694,7 @@ pub struct SomniumRenderer {
     /// toggle, target and floor. Off by default.
     pub dynamic_resolution: crate::viewport_resolution::DynamicResolution,
     /// Material ids belonging to a terrain, so a capture can label its pixels.
-    terrain_material_ids: std::collections::HashSet<u32>,
+    terrain_material_ids: crate::fast_hash::FastSet<u32>,
     /// All created terrains, indexed by terrain id (`TerrainComponent::terrain_id`).
     pub terrains: Vec<crate::terrain::TerrainData>,
     /// Phase DF: one clipmap stack per terrain, same index as `terrains`.
@@ -859,6 +865,8 @@ pub struct SomniumRenderer {
     /// Phase 17D: per-material double-sided flag, used to split the visibility
     /// draws between the back-face-culled and two-sided pipelines.
     material_double_sided: Vec<bool>,
+    /// Materials whose meshes cast no shadow (`LoadedMaterial::no_shadow`).
+    material_no_shadow: std::collections::HashSet<u32>,
     /// Number of leading indirect arguments that belong to single-sided
     /// materials. Everything after it is drawn with culling off.
     single_sided_args: usize,
@@ -945,10 +953,14 @@ struct ShadingPlan {
     main: crate::pass::shading::ShadingSpec,
     split: Option<(crate::pass::shading::ShadingSpec, crate::pass::shading::ShadingSpec)>,
     bins: Option<[crate::pass::shading::ShadingSpec; crate::pass::classify::BIN_COUNT]>,
+    kinds: Option<[crate::pass::shading::ShadingSpec; crate::pass::surface_kind::KINDS]>,
 }
 
 impl ShadingPlan {
     fn keys(&self) -> Vec<crate::pass::shading::ShadingKey> {
+        if let Some(kinds) = self.kinds {
+            return kinds.map(|spec| (spec, "vs_main", Some(wgpu::CompareFunction::Equal))).into();
+        }
         let mut keys = vec![(self.main, "vs_main", None)];
         if let Some((near, aerial)) = self.split {
             keys.push((near, "vs_main", Some(wgpu::CompareFunction::Less)));
@@ -985,6 +997,7 @@ impl SomniumRenderer {
             // the PSO and put a shader compile inside the window being
             // timed.
             ablate: self.shade_ablate,
+            kind: 0,
         };
         // Phase DF audit: a clipmapped terrain shades from the cache, which
         // already holds strongest-four + hex + height-blend and never
@@ -1118,7 +1131,31 @@ impl SomniumRenderer {
                 s
             })
         });
-        ShadingPlan { main: spec, split, bins }
+        // One program a kind of surface (surface_kind.rs). Only the ground reaches the terrain's material, and a mesh whose
+        // foot blends into it. Not under the path tracer, which reads what only the program for all writes.
+        let kinds = (self.surface_kind_pass.is_some()
+            && !self.path_tracer_pass.enabled
+            && split.is_none()
+            && bins.is_none())
+        .then(|| {
+            use crate::pass::shading::ablate;
+            [ablate::SKY, ablate::MESH, ablate::FOLIAGE, ablate::TERRAIN].map(|kind| {
+                let spec = crate::pass::shading::ShadingSpec { kind, ..spec };
+                if kind == ablate::TERRAIN || (kind == ablate::MESH && ground_blend_on()) {
+                    return spec;
+                }
+                crate::pass::shading::ShadingSpec {
+                    live_terrain: false,
+                    clipmap: false,
+                    hex: false,
+                    pom: false,
+                    terrain_scan: crate::terrain::textures::TERRAIN_HERO_LAYERS,
+                    terrain_active_layers: u32::MAX,
+                    ..spec
+                }
+            })
+        });
+        ShadingPlan { main: spec, split, bins, kinds }
     }
 
     /// Every shading pipeline the frames could ask for under the switches as they are now, the likeliest first: with
@@ -1396,6 +1433,8 @@ impl SomniumRenderer {
             crate::pass::cover_census::CoverCensus::new(&ctx.device, &shaders, &global_pool.layout);
         let classify_pass =
             crate::pass::classify::ClassifyPass::new(&ctx.device, &shaders, &global_pool.layout);
+        let surface_kind_pass =
+            crate::pass::surface_kind::SurfaceKindPass::new(&ctx.device, &shaders, &global_pool.layout);
         let skin_scatter_pass = crate::pass::skin_scatter::SkinScatterPass::new(
             &ctx.device,
             &shaders,
@@ -1465,8 +1504,9 @@ impl SomniumRenderer {
             &global_pool.layout,
             raytrace_pass.supported(),
             HDR_FORMAT,
-            ctx.config.width,
-            ctx.config.height,
+            // Full size only while it runs (`path_on`): twelve targets, 360 MiB at 2560x1440.
+            1,
+            1,
         );
         let ddgi_pass = crate::pass::ddgi::DdgiPass::new(&ctx.device, &shaders);
         let clipmap_pass = crate::pass::terrain_clipmap::TerrainClipmapPass::new(
@@ -1790,11 +1830,11 @@ impl SomniumRenderer {
             shadow_caster_content_revision: 0,
             first_person: false,
             first_person_casters: Default::default(),
-            first_person_meshes: std::collections::HashSet::new(),
-            untraced_meshes: std::collections::HashSet::new(),
-            trace_reach: std::collections::HashMap::new(),
-            no_contact_meshes: std::collections::HashSet::new(),
-            rt_posed: std::collections::HashSet::new(),
+            first_person_meshes: Default::default(),
+            untraced_meshes: Default::default(),
+            trace_reach: Default::default(),
+            no_contact_meshes: Default::default(),
+            rt_posed: std::collections::HashMap::new(),
             cascade_split_depths: [f32::MAX; crate::shadow::NUM_CASCADES],
             cascade_texels: [0.0; crate::shadow::NUM_CASCADES],
             rt_pose_tick: 0,
@@ -1806,6 +1846,7 @@ impl SomniumRenderer {
             texture_pool,
             terrain_texture_slots: Vec::new(),
             imported_texture_slots: Default::default(),
+            pictures: Default::default(),
             texture_upload_stats: Default::default(),
             imported_texture_refs: Default::default(),
             material_texture_refs: Default::default(),
@@ -1980,6 +2021,7 @@ impl SomniumRenderer {
             transparent_queue: Vec::new(),
             material_blend: Vec::new(),
             material_double_sided: Vec::new(),
+            material_no_shadow: Default::default(),
             single_sided_args: 0,
             ibl_pass,
             volumetric_pass,
@@ -2056,6 +2098,7 @@ impl SomniumRenderer {
             census_pass,
             cover_census,
             classify_pass,
+            surface_kind_pass,
             // 150 m: DOOM-B put 63.9% of Coastal ground inside 100 m and 54.9%
             // of the overview between 100 and 400 m, so a split in that gap is
             // where the two viewpoints genuinely differ.
@@ -2067,11 +2110,12 @@ impl SomniumRenderer {
             aerial_split_enabled: std::env::var("SOMNIUM_AERIAL").as_deref() == Ok("1"),
             aerial_hero_bank: std::env::var("SOMNIUM_AERIAL_HERO").as_deref() == Ok("1"),
             aerial_split_active: false,
+            shade_kinds_active: false,
             shade_ablate: crate::pass::shading::ablate::from_env(),
             contact_shadows: std::env::var("SOMNIUM_CONTACT_SHADOWS").as_deref() == Ok("1"),
             base_extent: (ctx.config.width.max(1), ctx.config.height.max(1)),
             dynamic_resolution: crate::viewport_resolution::DynamicResolution::default(),
-            terrain_material_ids: std::collections::HashSet::new(),
+            terrain_material_ids: Default::default(),
             terrains: Vec::new(),
             clipmaps: Vec::new(),
             streamed_terrain_distance: 0.0,
@@ -2102,17 +2146,17 @@ impl SomniumRenderer {
     }
 
     /// Add a texture to the global bindless pool.
-    pub fn add_texture(&mut self, ctx: &RenderContext, view: wgpu::TextureView) -> u32 {
+    pub fn add_texture(&mut self, _ctx: &RenderContext, view: wgpu::TextureView) -> u32 {
         let index = self.texture_pool.add_texture(view.clone());
         if index == crate::texture_pool::fallback_slot() {
             if self.global_pool.bound_len() != crate::bindless::bindless_capacity() as usize {
                 self.global_pool.bind_every_slot();
-                self.global_pool.update_textures(&ctx.device);
+                self.global_pool.textures_stale = true;
             }
             return index;
         }
         self.global_pool.set_slot(index as usize, view);
-        self.global_pool.update_textures(&ctx.device);
+        self.global_pool.textures_stale = true;
         index
     }
 
@@ -2384,7 +2428,7 @@ impl SomniumRenderer {
         scene: &somnium_asset::LoadedScene,
         textured: Option<&std::collections::HashSet<usize>>,
     ) -> Vec<u32> {
-        self.upload_scene_materials_prepared(ctx, scene, textured, None)
+        self.upload_scene_materials_prepared(ctx, scene, textured, None, false)
     }
 
     /// The textures' keys and cached chains for `indices`, on every core: the CPU half of a texture upload, safe on
@@ -2394,6 +2438,7 @@ impl SomniumRenderer {
         indices: &[usize],
         is_colour: &[bool],
         compressing: bool,
+        near: bool,
     ) -> Vec<(usize, [u8; 32], Option<PreparedChain>)> {
         use rayon::prelude::*;
         indices
@@ -2411,7 +2456,9 @@ impl SomniumRenderer {
                         crate::imported_bc::count_prepared(true, true);
                         return (index, key, Some((alpha, None)));
                     }
-                    if let Some(blocks) = crate::imported_bc::load(&key, tex.width, tex.height, alpha) {
+                    let size = (tex.width, tex.height);
+                    let skip = if near { crate::picture_levels::first_level(size) as usize } else { 0 };
+                    if let Some(blocks) = crate::imported_bc::load_from(&key, size.0, size.1, alpha, skip) {
                         crate::imported_bc::count_prepared(true, false);
                         return (index, key, Some((alpha, Some(blocks))));
                     }
@@ -2460,14 +2507,36 @@ impl SomniumRenderer {
         textured: Option<&std::collections::HashSet<usize>>,
         compressing: bool,
     ) -> PreparedScene {
+        Self::prepare_scene_as(scene, textured, compressing, false)
+    }
+
+    /// [`Self::prepare_scene_for`] for a model of the streamed world: where it stands is known, so its pictures come in
+    /// small and sharpen as the eye nears ([`Self::want_pictures`], `SOMNIUM_PICTURES_NEAR`).
+    #[must_use]
+    pub fn prepare_streamed_scene(
+        scene: &somnium_asset::LoadedScene,
+        textured: Option<&std::collections::HashSet<usize>>,
+        compressing: bool,
+    ) -> PreparedScene {
+        Self::prepare_scene_as(scene, textured, compressing, crate::picture_levels::on())
+    }
+
+    fn prepare_scene_as(
+        scene: &somnium_asset::LoadedScene,
+        textured: Option<&std::collections::HashSet<usize>>,
+        compressing: bool,
+        near: bool,
+    ) -> PreparedScene {
         let (used_textures, is_colour, _) = Self::texture_usage(scene, textured);
         let used: Vec<usize> = (0..scene.textures.len()).filter(|&index| used_textures[index]).collect();
-        let textures = Self::prepare_textures(scene, &used, &is_colour, compressing);
+        // Far ground reads its colour at a fixed level (`shading.wgsl`): such a model keeps its pictures whole.
+        let near = near && !scene.materials.iter().any(|mat| mat.far_ground);
+        let textures = Self::prepare_textures(scene, &used, &is_colour, compressing, near);
         let meshes = {
             use rayon::prelude::*;
             scene.meshes.par_iter().map(|mesh| crate::geometry::prepare_mesh(&mesh.vertices, &mesh.indices)).collect()
         };
-        PreparedScene { textures, meshes }
+        PreparedScene { textures, meshes, near }
     }
 
     /// [`Self::prepare_scene_for`] for a scene whose meshes keep the file's triangle order
@@ -2480,9 +2549,9 @@ impl SomniumRenderer {
     ) -> PreparedScene {
         let (used_textures, is_colour, _) = Self::texture_usage(scene, textured);
         let used: Vec<usize> = (0..scene.textures.len()).filter(|&index| used_textures[index]).collect();
-        let textures = Self::prepare_textures(scene, &used, &is_colour, compressing);
+        let textures = Self::prepare_textures(scene, &used, &is_colour, compressing, false);
         let meshes = scene.meshes.iter().map(|_| crate::geometry::prepare_mesh_ordered()).collect();
-        PreparedScene { textures, meshes }
+        PreparedScene { textures, meshes, near: false }
     }
 
     /// [`Self::upload_scene_for`] from a [`PreparedScene`]: only the GPU writes are left for this thread.
@@ -2493,7 +2562,7 @@ impl SomniumRenderer {
         textured: Option<&std::collections::HashSet<usize>>,
         prepared: PreparedScene,
     ) -> Vec<UploadedNode> {
-        let material_ids = self.upload_scene_materials_prepared(ctx, scene, textured, Some(prepared.textures));
+        let material_ids = self.upload_scene_materials_prepared(ctx, scene, textured, Some(prepared.textures), prepared.near);
         self.upload_scene_meshes(ctx, scene, &material_ids, Some(prepared.meshes))
     }
 
@@ -2503,6 +2572,7 @@ impl SomniumRenderer {
         scene: &somnium_asset::LoadedScene,
         textured: Option<&std::collections::HashSet<usize>>,
         prepared_textures: Option<Vec<(usize, [u8; 32], Option<PreparedChain>)>>,
+        near: bool,
     ) -> Vec<u32> {
         // 1. Textures --------------------------------------------------------
         let (used_textures, is_colour, used_materials) = Self::texture_usage(scene, textured);
@@ -2524,15 +2594,15 @@ impl SomniumRenderer {
         let ready = prepared_textures.is_some();
         for (index, key, chain) in prepared_textures.unwrap_or_default() {
             texture_indices[index] =
-                Some(self.upload_keyed_texture(ctx, &scene.textures[index], is_colour[index], key, chain, &mut staged));
+                Some(self.upload_keyed_texture(ctx, &scene.textures[index], is_colour[index], key, chain, &mut staged, near));
         }
         for batch in used.chunks(32).filter(|_| !ready) {
             let preparing = std::time::Instant::now();
-            let prepared = Self::prepare_textures(scene, batch, &is_colour, compressing);
+            let prepared = Self::prepare_textures(scene, batch, &is_colour, compressing, false);
             self.texture_upload_stats.key_ms += preparing.elapsed().as_secs_f64() * 1000.0;
             for (index, key, chain) in prepared {
                 texture_indices[index] =
-                    Some(self.upload_keyed_texture(ctx, &scene.textures[index], is_colour[index], key, chain, &mut staged));
+                    Some(self.upload_keyed_texture(ctx, &scene.textures[index], is_colour[index], key, chain, &mut staged, false));
             }
         }
 
@@ -2619,6 +2689,8 @@ impl SomniumRenderer {
                 // Phase 17D: remember double-sidedness so the visibility pass can
                 // draw those instances with back-face culling switched off.
                 self.set_material_double_sided(id, mat.double_sided);
+                // An id is given out again once its model is gone: cleared as well as set.
+                if mat.no_shadow { self.material_no_shadow.insert(id) } else { self.material_no_shadow.remove(&id) };
                 // Skin is in the scene from here on: its light is gathered.
                 self.skin_scatter_pass.enabled |= mat.subsurface > 0.0;
                 // Phase 21: remember which materials are blended so `submit` can
@@ -2696,6 +2768,7 @@ impl SomniumRenderer {
                     }
                     keep
                 });
+                self.pictures.let_go(slot);
                 if self.texture_pool.release(slot as u32) {
                     self.global_pool.clear_slot(slot as usize);
                     textures += 1;
@@ -2737,7 +2810,7 @@ impl SomniumRenderer {
         let keying = std::time::Instant::now();
         let key = imported_texture_key(tex, colour);
         self.texture_upload_stats.key_ms += keying.elapsed().as_secs_f64() * 1000.0;
-        self.upload_keyed_texture(ctx, tex, colour, key, None, staged)
+        self.upload_keyed_texture(ctx, tex, colour, key, None, staged, false)
     }
 
     /// [`Self::upload_imported_texture`] with its content key already made, and
@@ -2750,13 +2823,20 @@ impl SomniumRenderer {
         key: [u8; 32],
         chain: Option<PreparedChain>,
         staged: &mut u64,
+        near: bool,
     ) -> i32 {
         if let Some(&slot) = self.imported_texture_slots.get(&key) {
+            if !near {
+                self.pictures.whole(slot);
+            }
             return slot;
         }
         let started = std::time::Instant::now();
         let compressed = crate::imported_bc::enabled(ctx.device.features())
             && crate::imported_bc::compressible(tex.width, tex.height);
+        let size = (tex.width, tex.height);
+        let near = near && compressed;
+        let (mut top, mut with_alpha) = (if near { crate::picture_levels::first_level(size) } else { 0 }, false);
         // (width, height, bytes) per level: BC7 blocks, or RGBA8 texels.
         let levels: Vec<(u32, u32, Vec<u8>)> = if compressed {
             let (alpha, cached) = match chain {
@@ -2764,14 +2844,15 @@ impl SomniumRenderer {
                 // Left unread by its reader as held: let go since, so read here.
                 Some((alpha, None)) => {
                     self.texture_upload_stats.late_chains += 1;
-                    (alpha, crate::imported_bc::load(&key, tex.width, tex.height, alpha))
+                    (alpha, crate::imported_bc::load_from(&key, tex.width, tex.height, alpha, top as usize))
                 }
                 None => {
                     let alpha = crate::imported_bc::has_alpha(&texels(tex).0);
                     (alpha, crate::imported_bc::load(&key, tex.width, tex.height, alpha))
                 }
             };
-            let blocks = match cached {
+            with_alpha = alpha;
+            let mut blocks = match cached {
                 Some(blocks) => {
                     self.texture_upload_stats.cached += 1;
                     blocks
@@ -2794,7 +2875,14 @@ impl SomniumRenderer {
                     blocks
                 }
             };
-            let (mut w, mut h) = (tex.width, tex.height);
+            // Just encoded: all of it is here. Its finer levels are left out only where they can be read again.
+            let lacks = (crate::imported_bc::level_count(size.0, size.1) - blocks.len()) as u32;
+            if lacks < top && crate::imported_bc::is_cached(&key, alpha) {
+                blocks.drain(..(top - lacks) as usize);
+            } else {
+                top = lacks;
+            }
+            let (mut w, mut h) = (tex.width >> top, tex.height >> top);
             blocks
                 .into_iter()
                 .map(|bytes| {
@@ -2815,12 +2903,12 @@ impl SomniumRenderer {
         };
         let wgpu_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(if compressed { "Scene Texture (BC7)" } else { "Scene Texture" }),
-            size: wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: tex.width >> top, height: tex.height >> top, depth_or_array_layers: 1 },
             mip_level_count: levels.len() as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         for (level, (lw, lh, data)) in levels.iter().enumerate() {
@@ -2866,9 +2954,40 @@ impl SomniumRenderer {
         let view = wgpu_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let slot = self.add_texture(ctx, view) as i32;
         self.imported_texture_slots.insert(key, slot);
+        if near && slot != crate::texture_pool::fallback_slot() as i32 {
+            let texture = wgpu_tex;
+            let held = crate::picture_levels::Held { key, alpha: with_alpha, size, top, want: top, whole: false, coming: false, texture };
+            self.pictures.hold(slot, held);
+        }
         crate::imported_bc::hold(key);
         self.texture_upload_stats.upload_ms += started.elapsed().as_secs_f64() * 1000.0;
         slot
+    }
+
+    /// What the scan of the streamed world found (`app_picture_streaming.rs`): for each material the texture coordinate
+    /// units a radian of the view crosses on the nearest thing that wears it, turned over (0: nothing wears it near).
+    /// Its pictures come and go by it from the next frame on.
+    pub fn want_pictures(&mut self, ctx: &RenderContext, per_radian: &std::collections::HashMap<u32, f32>) {
+        // Radians a pixel of the shown picture: its height is 2 / proj[1][1] at a distance of 1.
+        let pixel = 2.0 / (self.proj_matrix.y_axis.y.abs().max(1.0e-3) * ctx.config.height.max(self.render_height).max(1) as f32);
+        let mut texels = std::collections::HashMap::new();
+        for (material, slots) in &self.material_texture_refs {
+            let Some(needed) = per_radian.get(material) else { continue };
+            for &slot in slots {
+                let most: &mut f32 = texels.entry(slot).or_default();
+                *most = most.max(needed / pixel);
+            }
+        }
+        let used = ctx.device.get_internal_counters().hal;
+        let used = [&used.buffer_memory, &used.texture_memory, &used.acceleration_structure_memory].map(|c| c.read().max(0) as u64);
+        let room = ctx.card_mib().map(|card| crate::picture_levels::room_on(card, used.iter().sum(), self.pictures.bytes()));
+        self.pictures.want(&texels, room);
+    }
+
+    /// The streamed pictures: how many, MiB on the card, MiB were they all whole, how many still to sharpen.
+    #[must_use]
+    pub fn pictures_told(&self) -> (usize, u64, u64, usize) {
+        self.pictures.told()
     }
 
     /// Give the materials of more parts of an already uploaded scene their
@@ -2968,7 +3087,7 @@ impl SomniumRenderer {
                 // A freed skinned copy's bottom level, still kept under this offset until the next render's cleanup
                 // (`rt_posed`), would make `register_mesh` keep it and that cleanup then drop it: the mesh had no
                 // traced shadow for the level (release101 REVIEW_MEMORY_2.md, A7). Drop it first.
-                if self.rt_posed.remove(&alloc.vertex_offset) { self.raytrace_pass.unregister_mesh(alloc.vertex_offset); }
+                if self.rt_posed.remove(&alloc.vertex_offset).is_some() { self.raytrace_pass.unregister_mesh(alloc.vertex_offset); }
                 // Phase 24J: a BLAS describes geometry in object space, so it
                 // is built once here and then referenced by however many
                 // instances place it in the world. Not for an ordered mesh (a tree hierarchy holds every level of
@@ -3908,6 +4027,9 @@ impl SomniumRenderer {
             // and a cached bind group would point at the old ones.
             self.census_pass.invalidate();
             self.classify_pass.invalidate();
+            if let Some(kinds) = self.surface_kind_pass.as_mut() {
+                kinds.invalidate();
+            }
             self.dof_pass.resize(&ctx.device, width, height);
             self.rt_debug_pass.invalidate();
             self.restir_pass.resize(&ctx.device, width, height);
@@ -4223,7 +4345,8 @@ impl SomniumRenderer {
         &self.last_frame_draws
     }
 
-    pub fn submit(&mut self, cmd: DrawCommand) {
+    pub fn submit(&mut self, mut cmd: DrawCommand) {
+        cmd.casts_shadow &= !self.material_no_shadow.contains(&cmd.material_id);
         if self.first_person {
             self.first_person_meshes.insert(cmd.vertex_offset);
             if cmd.casts_shadow {
@@ -4276,7 +4399,7 @@ impl SomniumRenderer {
     /// whose head is hidden from the primary camera but still casts a shadow.
     /// The command uses the same instance layout and clears with the frame.
     pub fn submit_shadow_only(&mut self, command: DrawCommand) {
-        if command.casts_shadow {
+        if command.casts_shadow && !self.material_no_shadow.contains(&command.material_id) {
             if self.first_person {
                 self.first_person_casters.insert((command.vertex_offset, command.index_offset));
             }
@@ -5028,7 +5151,7 @@ impl SomniumRenderer {
         // FSR 3 frame generation: the scene goes to a picture and the swap chain
         // images are taken after it (renderer_frame_gen.rs).
         let frame_gen_eligible =
-            !self.unpresented && ui.is_immersive() && scene_target.is_none() && self.views.len() <= 1;
+            (!self.unpresented || self.frame_gen.forced()) && ui.is_immersive() && scene_target.is_none() && self.views.len() <= 1;
         let frame_gen_view = self.frame_gen_begin(ctx, window, game_ui.as_deref_mut(), frame_gen_eligible);
         let acquire_started = std::time::Instant::now();
         let skip_acquire = self.unpresented && self.unpresented_wait > 0;
@@ -5091,6 +5214,15 @@ impl SomniumRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Main Render Encoder"),
             });
+
+        for (slot, view) in self.pictures.step(&ctx.device, &ctx.queue, &mut encoder) {
+            self.texture_pool.views[slot as usize] = view.clone();
+            self.global_pool.set_slot(slot as usize, view);
+            self.global_pool.textures_stale = true;
+        }
+        if self.global_pool.textures_stale {
+            self.global_pool.update_textures(&ctx.device);
+        }
 
         self.animated_geometry.prepare(&mut self.geometry);
         self.animated_geometry
@@ -5917,6 +6049,7 @@ impl SomniumRenderer {
             0.0
         };
         self.ibl_pass.clouds_under = self.cloud_pass.horizon_closure;
+        self.profiler.cpu_begin("Sky cube");
         self.ibl_pass.generate_if_needed(
             &ctx.device,
             &ctx.queue,
@@ -5928,6 +6061,7 @@ impl SomniumRenderer {
             self.sky_above_air.then_some(self.light_color),
             crate::pass::ibl::planet_params(&self.planet),
         );
+        self.profiler.cpu_end();
 
         // ── 1. Compute cascades and upload light buffer ───────────────────────
         // Fitted from the UNJITTERED inverse.
@@ -7023,12 +7157,16 @@ impl SomniumRenderer {
             // mirror would show two arms and no man.
             // Only characters within `POSED_RT_REACH` of the eye (and as big as anything traced): a rebuilt bottom level
             // means the whole top level is rebuilt that frame too (Town: 0.1 to 1.8 ms when every posed mesh was in it).
-            let posed: std::collections::HashMap<u32, u32> = self.animated_geometry.posed_meshes().collect();
-            for gone in self.rt_posed.iter().copied().filter(|o| !posed.contains_key(o)).collect::<Vec<_>>() {
+            let posed: crate::fast_hash::FastMap<u32, u32> = self.animated_geometry.posed_meshes().collect();
+            for gone in self.rt_posed.keys().copied().filter(|o| !posed.contains_key(o)).collect::<Vec<_>>() {
                 self.raytrace_pass.unregister_mesh(gone);
                 self.rt_posed.remove(&gone);
             }
-            let mut live_posed = std::collections::HashSet::new();
+            let mut live_posed = crate::fast_hash::FastMap::<u32, u32>::default();
+            // A body is several draws over one posed mesh, a piece each. A bottom level is kept by its mesh, so the first
+            // piece seen stood in every other's place (a foe of five pieces: his leather five times, no head; 2 Jan 2027).
+            // It holds the whole body now, and the piece whose indices lie first stands for it.
+            let bodies = posed_bodies(self.draw_queue.iter().filter(|cmd| posed.contains_key(&cmd.vertex_offset)));
             // Every second frame: a rebuild also rebuilds the whole top level (1.8 ms in the Town), and a shadow a
             // frame behind its character cannot be seen.
             self.rt_pose_tick = self.rt_pose_tick.wrapping_add(1);
@@ -7036,7 +7174,7 @@ impl SomniumRenderer {
             for cmd in self.draw_queue.iter().filter(|_| !posed.is_empty()) {
                 let Some(&count) = posed.get(&cmd.vertex_offset) else { continue };
                 // By mesh, not by caster: a body whose lighter level casts for it is seen in parts that cast nothing, and
-                // was built again every second frame (1.4 million triangles of vertices, 5 ms; Sunscar, 2 Jan 2027).
+                // was built again every second frame over its million vertices (5 ms; Sunscar, 2 Jan 2027).
                 if self.first_person_meshes.contains(&cmd.vertex_offset) {
                     continue;
                 }
@@ -7047,12 +7185,17 @@ impl SomniumRenderer {
                 if radius < tlas_min_radius() || centre.distance(self.camera_pos) - radius > POSED_RT_REACH {
                     continue;
                 }
-                if self.rt_posed.insert(cmd.vertex_offset) {
-                    self.raytrace_pass.register_posed_mesh(&ctx.device, cmd.vertex_offset, count, cmd.index_offset, cmd.index_count);
+                let body = bodies[&cmd.vertex_offset];
+                if live_posed.insert(cmd.vertex_offset, body.0).is_some() {
+                    continue;
+                }
+                if self.rt_posed.get(&cmd.vertex_offset) != Some(&body) {
+                    self.raytrace_pass.unregister_mesh(cmd.vertex_offset);
+                    self.raytrace_pass.register_posed_mesh(&ctx.device, cmd.vertex_offset, count, body.0, body.1);
+                    self.rt_posed.insert(cmd.vertex_offset, body);
                 } else if repose {
                     self.raytrace_pass.mark_geometry_dirty(cmd.vertex_offset);
                 }
-                live_posed.insert(cmd.vertex_offset);
             }
             // `SOMNIUM_RT_LOG=1`: every 240 frames, the skinned meshes traced and those posed at all.
             static RT_LOG: std::sync::LazyLock<bool> =
@@ -7094,7 +7237,7 @@ impl SomniumRenderer {
                 .filter(|(_, cmd)| {
                     posed.is_empty()
                         || !posed.contains_key(&cmd.vertex_offset)
-                        || live_posed.contains(&cmd.vertex_offset)
+                        || live_posed.get(&cmd.vertex_offset) == Some(&cmd.index_offset)
                 })
                 .filter_map(|(i, cmd)| {
                     let radius = geometry.mesh_aabb(cmd.vertex_offset).map_or(f32::MAX, |(min, max)| {
@@ -7364,8 +7507,10 @@ impl SomniumRenderer {
             && self.raytrace_pass.tlas().is_some();
         // Sized to the scene first: new targets (a render-scale change) mean shading must be pointed at the new
         // output (17 Oct: it kept reading the first, stale one, a still picture from before Play).
-        if path_on && self.path_tracer_pass.resize(&ctx.device, self.render_width, self.render_height) {
-            self.path_aux_bound = false;
+        // Off, they shrink to one texel: shading still has its surface bound then, and never touches it.
+        let (path_width, path_height) = if path_on { (self.render_width, self.render_height) } else { (1, 1) };
+        if self.path_tracer_pass.resize(&ctx.device, path_width, path_height) {
+            self.path_aux_bound = !path_on;
         }
         if path_on != self.path_aux_bound {
             tracing::info!(path_on, full = self.path_tracer_pass.enabled, reflections = self.path_tracer_pass.reflections,
@@ -7705,7 +7850,11 @@ impl SomniumRenderer {
                 })
             });
             let plan = self.shading_plan(self.shading_mode, restir_sun, !self.terrain_queue.is_empty(), terrains);
-            self.shading_pass.ensure_pipeline(&ctx.device, plan.main);
+            self.shade_kinds_active = plan.kinds.is_some();
+            match plan.kinds {
+                Some(kinds) => self.shading_pass.ensure_kind_pipelines(&ctx.device, kinds),
+                None => self.shading_pass.ensure_pipeline(&ctx.device, plan.main),
+            }
             self.aerial_split_active = plan.split.is_some();
             if let Some((near, aerial)) = plan.split {
                 self.shading_pass.ensure_split_pipelines(&ctx.device, near, aerial);
@@ -7720,6 +7869,32 @@ impl SomniumRenderer {
         self.profiler.cpu_end();
         self.profiler.cpu_begin("Shading record");
         self.frame_gen_split(ctx, encoder, crate::pass::frame_gen::SPLIT_BEFORE_SHADING);
+        let kinds_depth = match self.surface_kind_pass.as_mut() {
+            Some(pass) if self.shade_kinds_active => {
+                self.profiler.begin(&mut encoder, "Surface kinds");
+                let view = pass
+                    .record(
+                        &ctx.device,
+                        &mut encoder,
+                        &self.global_pool.lean_bind_group,
+                        &self.vis_pass.view,
+                        (self.render_width, self.render_height),
+                    )
+                    .clone();
+                self.profiler.end(&mut encoder);
+                for slice in 0..crate::pass::surface_kind::KINDS {
+                    self.shading_pass.write_split_params(
+                        &ctx.queue,
+                        slice,
+                        crate::pass::surface_kind::depth(slice as u32 + 1),
+                        self.render_width,
+                        self.render_height,
+                    );
+                }
+                Some(view)
+            }
+            _ => None,
+        };
         // ── 7. Shading Pass → HDR texture ────────────────────────────────────
         self.profiler.begin(&mut encoder, "Shading");
         // Phase DOOM-A: reserved *before* the pass, because the reservation
@@ -7750,6 +7925,7 @@ impl SomniumRenderer {
         if self.aerial_split_active {
             self.shading_pass.write_split_params(
                 &ctx.queue,
+                0,
                 split_depth,
                 self.render_width,
                 self.render_height,
@@ -7773,13 +7949,10 @@ impl SomniumRenderer {
                 // later passes read it. Attached only when the split is live,
                 // because a pipeline with no depth state cannot be used in a
                 // pass that has an attachment.
-                depth_stencil_attachment: self.aerial_split_active.then(|| {
-                    wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.vis_pass.depth_view,
-                        depth_ops: None,
-                        stencil_ops: None,
-                    }
-                }),
+                depth_stencil_attachment: kinds_depth
+                    .as_ref()
+                    .or(self.aerial_split_active.then_some(&self.vis_pass.depth_view))
+                    .map(|view| wgpu::RenderPassDepthStencilAttachment { view, depth_ops: None, stencil_ops: None }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
@@ -7797,6 +7970,14 @@ impl SomniumRenderer {
             // capture comparison between the two a real gate.
             let binned = self.classify_pass.enabled;
             match (binned, self.shading_pass.tile_bind_group()) {
+                // Once a kind of surface, each at its own depth.
+                (_, Some(tile_bg)) if kinds_depth.is_some() => {
+                    for (slice, pipeline) in self.shading_pass.kind_pipelines().enumerate() {
+                        rpass.set_pipeline(pipeline);
+                        rpass.set_bind_group(3, tile_bg, &[crate::pass::shading::ShadingPass::tile_params_offset(slice)]);
+                        rpass.draw(0..3, 0..1);
+                    }
+                }
                 (true, Some(tile_bg)) => {
                     for bin in 0..crate::pass::classify::BIN_COUNT {
                         let Some(pipeline) = self.shading_pass.bin_pipeline(bin) else {
@@ -9072,7 +9253,7 @@ impl SomniumRenderer {
             std::env::var("SOMNIUM_SHADOW_POSE_SLACK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
         });
         self.shadow_pose_frame = self.shadow_pose_frame.wrapping_add(u64::from(self.animated_geometry.moved_for_shadows(*POSE_SLACK)));
-        let posed: std::collections::HashSet<u32> = self.animated_geometry.posed_offsets().collect();
+        let posed: crate::fast_hash::FastSet<u32> = self.animated_geometry.posed_offsets().collect();
         // How far a shadow runs per metre of caster height, from the sun's elevation (a low sun throws long ones).
         let flat = glam::Vec2::new(self.light_direction.x, self.light_direction.z).length();
         let shadow_run = (flat / self.light_direction.y.abs().max(1.0e-3)).min(10.0);
@@ -9781,6 +9962,40 @@ const BATCH_RT_COPIES: usize = 2048;
 /// Metres from the eye within which a skinned character is traced, its bottom level rebuilt from each frame's pose.
 const POSED_RT_REACH: f32 = 30.0;
 
+/// Each posed mesh drawn: the first index and the count of indices of the whole body, all its pieces. Pieces with a gap
+/// between them (one is not drawn), or drawn twice, are only the first one.
+fn posed_bodies<'a>(draws: impl Iterator<Item = &'a DrawCommand>) -> std::collections::HashMap<u32, (u32, u32)> {
+    let mut pieces = std::collections::HashMap::<u32, Vec<(u32, u32)>>::new();
+    for cmd in draws {
+        pieces.entry(cmd.vertex_offset).or_default().push((cmd.index_offset, cmd.index_count));
+    }
+    let whole = |mut all: Vec<(u32, u32)>| {
+        all.sort_unstable();
+        let joined = all.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0);
+        (all[0].0, if joined { all.iter().map(|p| p.1).sum() } else { all[0].1 })
+    };
+    pieces.into_iter().map(|(mesh, all)| (mesh, whole(all))).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn a_body_of_pieces_is_traced_whole() {
+    let piece = |vertex_offset, index_offset, index_count| DrawCommand {
+        sort_key: crate::command::SortKey::new(0, 0, vertex_offset),
+        vertex_offset,
+        index_offset,
+        index_count,
+        material_id: 0,
+        transform: glam::Mat4::IDENTITY,
+        casts_shadow: true,
+        paint: 0,
+    };
+    // One in three pieces that lie one behind another, one with a piece missing between.
+    let draws = [piece(7, 130, 30), piece(7, 100, 30), piece(7, 160, 9), piece(8, 500, 3), piece(8, 600, 3)];
+    let bodies = posed_bodies(draws.iter());
+    assert_eq!((bodies[&7], bodies[&8]), ((100, 69), (500, 3)));
+}
+
 /// Instances at least this large occlude shadow rays whatever their authored
 /// `casts_shadow`.
 const RT_SHADOW_MIN_RADIUS: f32 = 1.5;
@@ -9809,6 +10024,8 @@ type PreparedChain = (bool, Option<Vec<Vec<u8>>>);
 pub struct PreparedScene {
     textures: Vec<(usize, [u8; 32], Option<PreparedChain>)>,
     meshes: Vec<crate::geometry::PreparedMesh>,
+    /// Its pictures come in small ([`SomniumRenderer::prepare_streamed_scene`]).
+    near: bool,
 }
 
 fn imported_texture_key(texture: &somnium_asset::LoadedTexture, colour: bool) -> [u8; 32] {

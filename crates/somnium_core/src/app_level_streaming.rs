@@ -219,7 +219,7 @@ impl<G: GameApp> Engine<G> {
             let _turn = gate.take();
             let read = somnium_asset::load_gltf_streamed(&path, Some(&parts)).ok().map(|mut scene| {
                 somnium_asset::weld_doubles(&mut scene);
-                let prepared = somnium_renderer::SomniumRenderer::prepare_scene_for(&scene, Some(&parts), compressing);
+                let prepared = somnium_renderer::SomniumRenderer::prepare_streamed_scene(&scene, Some(&parts), compressing);
                 // Its stamp, for this level's upload to find (as `start_cell_read`).
                 let _ = super::import_cache::SourceStamp::read(&path);
                 (scene, prepared)

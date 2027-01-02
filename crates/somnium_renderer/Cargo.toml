@@ -10,6 +10,8 @@ authors.workspace     = true
 [dependencies]
 somnium_ecs  = { workspace = true }
 wgpu         = { workspace = true }
+# The raw Vulkan types wgpu already builds on, for NVIDIA's library (`src/pass/dlss.rs`).
+ash          = { version = "0.38", default-features = false, features = ["std"] }
 winit        = { workspace = true }
 glam         = { workspace = true }
 tracing      = { workspace = true }

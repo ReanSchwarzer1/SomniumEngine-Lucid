@@ -202,6 +202,11 @@ impl<G: GameApp> Engine<G> {
             self.stream_levels(eye);
             self.zone_end();
         }
+        if let Some(eye) = focus.filter(|_| somnium_renderer::picture_levels::on()) {
+            self.zone_begin("Pictures");
+            self.scan_pictures(eye);
+            self.zone_end();
+        }
 
         // Nothing is being read: the decoded images the readers shared are let go.
         if self.cell_streamer.reading.is_empty()
@@ -462,7 +467,7 @@ impl<G: GameApp> Engine<G> {
                             };
                             somnium_asset::weld_doubles(&mut scene);
                             let prepared =
-                                somnium_renderer::SomniumRenderer::prepare_scene_for(&scene, Some(parts), compressing);
+                                somnium_renderer::SomniumRenderer::prepare_streamed_scene(&scene, Some(parts), compressing);
                             let piece = Piece::Source { path: resolved.clone(), parts: parts.clone(), scene, prepared };
                             if send.send(piece).is_err() {
                                 dropped.store(true, Relaxed); // the cell was dropped
@@ -587,6 +592,7 @@ impl<G: GameApp> Engine<G> {
             return;
         };
         let refused = renderer.geometry.refused_bytes;
+        self.cell_streamer.pictures.fresh = true;
         let nodes = renderer.upload_prepared_scene_for(ctx, scene, Some(parts), prepared);
         let refused = [0, 1].map(|i| renderer.geometry.refused_bytes[i] - refused[i]);
         if let Some(stamp) = stamp {

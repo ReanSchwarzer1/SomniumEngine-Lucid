@@ -10,6 +10,7 @@
 //!include "sampling.wgsl"
 //!include "atmosphere.wgsl"
 //!include "terrain_splat_core.wgsl"
+//!include "lamp_bounce.wgsl"
 
 enable wgpu_ray_query;
 
@@ -224,14 +225,6 @@ fn gi_empty() -> GiReservoir {
     return GiReservoir(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0);
 }
 
-/// Cheap hash-based uniform. Same generator as `restir_di.wgsl`.
-fn gi_rand(seed: ptr<function, u32>) -> f32 {
-    *seed = *seed * 747796405u + 2891336453u;
-    var x = *seed;
-    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
-    return f32((x >> 22u) ^ x) / 4294967295.0;
-}
-
 /// Cosine-weighted direction about `n`.
 ///
 /// Cosine rather than uniform (Bevy uses uniform with an explicit inverse PDF):
@@ -249,9 +242,19 @@ fn gi_sample_cosine(n: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
     return normalize(t * (r * cos(theta)) + b * (r * sin(theta)) + n * sqrt(max(1.0 - u1, 0.0)));
 }
 
+/// Whether a ray may be handed to the hardware: every component a finite number. This module is compiled without wgpu's
+/// tracking of ray queries, which made this test and several more at every step (restir_gi.rs), and a NaN from a
+/// triangle with no area must still not reach the traversal. A comparison with a NaN is false.
+fn gi_ray_sound(origin: vec3<f32>, dir: vec3<f32>) -> bool {
+    return dot(abs(origin) + abs(dir), vec3<f32>(1.0)) < 1.0e9;
+}
+
 /// Trace one ray and resolve what it hit. Hit resolution lives in `rt_hit.wgsl`
 /// so Halcyon reflections and this pass cannot drift apart (VV-D).
 fn gi_trace(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32) -> RtHit {
+    if !gi_ray_sound(origin, dir) {
+        return rt_miss(origin);
+    }
     return rt_trace(origin, dir, t_min, t_max);
 }
 
@@ -259,7 +262,8 @@ fn gi_trace(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32) -> RtHit 
 fn gi_visible(origin: vec3<f32>, to: vec3<f32>, t_min: f32) -> bool {
     let d = to - origin;
     let dist = length(d);
-    if dist <= t_min {
+    // Too short to trace (its end, 0.999 of the way, would come before its start), or no ray at all.
+    if dist * 0.999 <= t_min || !gi_ray_sound(origin, to) {
         return true;
     }
     // Through a leaf card's holes, as the bounce ray that found the sample went (`rt_trace`). Opaque, every card was
@@ -288,117 +292,6 @@ fn gi_visible(origin: vec3<f32>, to: vec3<f32>, t_min: f32) -> bool {
     );
     rayQueryProceed(&rq);
     return rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE;
-}
-
-struct GiLightSample {
-    position: vec3<f32>,
-    irradiance: vec3<f32>,
-}
-
-/// Incident irradiance divided by the uniform emitter-surface PDF. The pool
-/// stores flux/(4*pi). A one-sided Lambertian panel therefore contributes
-/// 4*color*cos(emitter)*cos(receiver)/distance^2 after cancelling its area.
-/// This is sampled area transport, not a second inverse-square applied to LTC.
-fn gi_sample_local(ll: GpuLocalLight, p: vec3<f32>, n: vec3<f32>, u: vec2<f32>) -> GiLightSample {
-    var emitter_pos = ll.position_ws;
-    let is_area = ll.light_type == 2u || ll.light_type == 3u;
-    var axis = vec3<f32>(0.0, -1.0, 0.0);
-    if ll.light_type != 0u {
-        axis = normalize(ll.direction_ws);
-    }
-    if is_area {
-        let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.95);
-        let t = normalize(cross(up, axis));
-        let b = cross(axis, t);
-        var xy = (2.0 * u - 1.0) * vec2<f32>(max(ll._pad1, 0.05), max(ll._pad2, 0.05));
-        if ll.light_type == 3u {
-            // Same inscribed octagon as the direct-light integrator. Each of
-            // eight equal triangles is sampled uniformly in surface area.
-            let sector = min(u.x * 8.0, 7.999999);
-            let angle = floor(sector) * 0.785398163;
-            let a = vec2<f32>(cos(angle), sin(angle));
-            let c = vec2<f32>(cos(angle + 0.785398163), sin(angle + 0.785398163));
-            xy = sqrt(fract(sector)) * mix(a, c, u.y) * max(ll.radius, 0.05);
-        }
-        emitter_pos += t * xy.x + b * xy.y;
-    } else if ll.light_type == 4u {
-        // Retain the renderer's closest-point tube approximation.
-        let half_length = max(ll._pad1, 0.05);
-        emitter_pos += axis * clamp(dot(p - emitter_pos, axis), -half_length, half_length);
-    }
-    let delta = emitter_pos - p;
-    let distance = length(delta);
-    let l = delta / max(distance, 1.0e-4);
-    let range_distance = select(distance, length(ll.position_ws - p), is_area);
-    let q = range_distance / max(ll.range, 1.0e-4);
-    let fade = max(1.0 - q * q * q * q, 0.0);
-    // Bounce sources stop brightening inside 25 cm of the emitter. A bounce ray
-    // that lands on a lamp's own housing or post sees ~100x the irradiance of
-    // the street it lights, so one rare hit per pixel became a gold firefly
-    // that temporal reuse could not average while the camera moved. Direct
-    // light is untouched; only that near-lamp bounce is held to its 25 cm value.
-    let near_sq = 0.0625;
-    var attenuation = fade * fade / max(distance * distance, near_sq);
-    if is_area {
-        attenuation *= 4.0 * max(dot(axis, -l), 0.0);
-    } else if ll.light_type == 1u {
-        attenuation *= spot_shape(axis, -l, ll.spot_cos_outer, ll.spot_cos_inner, ll._pad2);
-    } else if ll.light_type == 4u {
-        attenuation *= max(length(cross(l, axis)), 0.15);
-    }
-    return GiLightSample(emitter_pos, ll.color * (attenuation * max(dot(n, l), 0.0)));
-}
-
-/// Lights walked per bounce hit before the walk starts striding (see below).
-const GI_LIGHT_WALK: u32 = 128u;
-
-/// Every light that reaches the hit is a candidate, resampled using unoccluded
-/// irradiance. Only the survivor needs a visibility ray.
-///
-/// It used to draw four of the scene's lights at random and scale by count/4.
-/// A lamp reaches a few metres, so in an interior of 46 nearly every draw was a
-/// lamp that does not reach the hit at all, and the rare draw that did came
-/// back twelve times too bright: one bounce in a dozen carried all the light,
-/// and the ones that landed beside a lamp were white specks that reuse carried
-/// across the screen while the camera moved. Five lights outdoors never showed it.
-/// Walking the list costs a range test per light and leaves nothing to chance
-/// but which reaching lamp is kept. Past GI_LIGHT_WALK lights it strides from a
-/// random start, each light equally likely, and scales by the stride.
-fn gi_local_irradiance(p: vec3<f32>, n: vec3<f32>, seed: ptr<function, u32>) -> vec3<f32> {
-    let count = cluster_params.num_local_lights;
-    if count == 0u { return vec3<f32>(0.0); }
-    let walked = min(count, GI_LIGHT_WALK);
-    let stride = f32(count) / f32(walked);
-    let start = gi_rand(seed) * stride;
-    var selected = GiLightSample(p, vec3<f32>(0.0));
-    var weight_sum = 0.0;
-    for (var i = 0u; i < walked; i++) {
-        let index = min(u32(start + f32(i) * stride), count - 1u);
-        // Most lights are turned away here on their position, range and type
-        // alone, so only those are read until one passes.
-        let kind = local_lights[index].light_type;
-        let to_light = local_lights[index].position_ws - p;
-        var reach = local_lights[index].range;
-        if kind == 4u {
-            // A tube is lit from the nearest point of its axis, up to half its
-            // length nearer than its centre.
-            reach += max(local_lights[index]._pad1, 0.05);
-        }
-        // A point or a spot behind the surface lights nothing. The others have
-        // extent and may still show an edge over it.
-        if dot(to_light, to_light) >= reach * reach || (kind < 2u && dot(to_light, n) <= 0.0) { continue; }
-        let uv = vec2<f32>(gi_rand(seed), gi_rand(seed));
-        let candidate = gi_sample_local(local_lights[index], p, n, uv);
-        let weight = gi_luma(candidate.irradiance);
-        weight_sum += weight;
-        if weight > 0.0 && gi_rand(seed) * weight_sum < weight {
-            selected = candidate;
-        }
-    }
-    if weight_sum <= 0.0 || !gi_visible(p + n * 0.02, selected.position, 0.02) {
-        return vec3<f32>(0.0);
-    }
-    return selected.irradiance * (weight_sum * stride / gi_luma(selected.irradiance));
 }
 
 /// Direct radiance leaving a secondary hit: sun plus shadowed local fixtures.
@@ -515,10 +408,6 @@ fn gi_place_at(p: vec3<f32>) -> vec4<f32> {
 }
 
 /// Luminance, the target function ReSTIR resamples against.
-fn gi_luma(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
 /// Reconnection-shift Jacobian.
 ///
 /// A neighbour's sample point is a *point*, so reusing it here means looking at
@@ -636,25 +525,44 @@ struct GiSurface {
     ground: bool,
 }
 
-// This cache stores exactly the geometry reconstructed by pass 1, at float32
-// precision. Pass 2 can reuse it instead of loading and transforming the same
-// triangle for every spatial neighbour. It is current-frame data, never history.
-override gi_cache_surfaces: bool = false;
+// What pass 1 rebuilt of each texel's surface, for pass 2: it asks for five of them a texel, and each would be a
+// triangle loaded and transformed again (a grass blade's bent by the wind again, three corners at a time). Two packed
+// directions (`gi_pack_unit`); the position comes from the depth. It is current-frame data, never history.
 struct GiCachedSurface {
-    position_valid: vec4<f32>,
-    normal: vec4<f32>,
+    normal: u32,
+    /// The lowest bit of each half is a flag: 0x10000 a surface, 0x1 the ground.
+    face: u32,
 }
 @group(1) @binding(9) var<storage, read_write> gi_surfaces: array<GiCachedSurface>;
 
-fn gi_spatial_surface(index: u32, coord: vec2<i32>, dims: vec2<u32>) -> GiSurface {
-    if gi_cache_surfaces {
-        let cached = gi_surfaces[index];
-        // `w` of the position: 0 no surface, 1 a surface, 2 the ground.
-        // The cache keeps one normal; the face is the one it keeps the least of a step away from.
-        return GiSurface(cached.position_valid.w > 0.0, cached.position_valid.xyz, cached.normal.xyz,
-            cached.normal.xyz, cached.normal.w, cached.position_valid.w > 1.5);
-    }
-    return gi_primary_surface(coord, dims);
+/// A unit vector in 32 bits (octahedral, 16 a side), and back.
+fn gi_pack_unit(n: vec3<f32>) -> u32 {
+    let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    let folded = (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    return pack2x16snorm(select(folded, p, n.z >= 0.0));
+}
+
+fn gi_unpack_unit(packed: u32) -> vec3<f32> {
+    let p = unpack2x16snorm(packed);
+    let z = 1.0 - abs(p.x) - abs(p.y);
+    let folded = (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    return normalize(vec3<f32>(select(folded, p, z >= 0.0), z));
+}
+
+/// A texel's surface as pass 1 found it. `leaf` is pass 1's alone and is not kept.
+fn gi_spatial_surface(index: u32, coord: vec2<i32>, depth: f32) -> GiSurface {
+    let cached = gi_surfaces[index];
+    return GiSurface((cached.face & 0x10000u) != 0u, gi_position(coord, depth), gi_unpack_unit(cached.normal),
+        gi_unpack_unit(cached.face), 0.0, (cached.face & 1u) != 0u);
+}
+
+/// The world position of what stands at a pixel's depth.
+fn gi_position(coord: vec2<i32>, depth: f32) -> vec3<f32> {
+    let uv = (vec2<f32>(coord) + 0.5) * gi.inv_resolution;
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    // Camera-relative (`inv_view_proj` is), then moved out.
+    let world = gi.inv_view_proj * ndc;
+    return world.xyz / world.w + gi.camera_pos;
 }
 
 /// The triangle's vertex normal at `pos` (on its plane), in world space, on the side of `face`. The face's own where the
@@ -712,11 +620,7 @@ fn gi_primary_surface(coord: vec2<i32>, dims: vec2<u32>) -> GiSurface {
     if depth <= 0.0 {
         return s;
     }
-    let uv = (vec2<f32>(coord) + 0.5) * gi.inv_resolution;
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    // Camera-relative (`inv_view_proj` is), then moved out.
-    let world = gi.inv_view_proj * ndc;
-    s.pos = world.xyz / world.w + gi.camera_pos;
+    s.pos = gi_position(coord, depth);
 
     // The normal comes from the visibility buffer's triangle rather than from
     // depth derivatives: a compute shader has no quad to take derivatives
@@ -810,11 +714,8 @@ fn initial_and_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let surface = gi_primary_surface(coord, full);
-    if gi_cache_surfaces {
-        gi_surfaces[index] = GiCachedSurface(
-            vec4<f32>(surface.pos, select(0.0, select(1.0, 2.0, surface.ground), surface.valid)),
-            vec4<f32>(surface.normal, surface.leaf));
-    }
+    gi_surfaces[index] = GiCachedSurface(gi_pack_unit(surface.normal), (gi_pack_unit(surface.face) & 0xfffefffeu)
+        | select(0u, 0x10000u, surface.valid) | select(0u, 1u, surface.ground));
     if !surface.valid {
         gi_b[index] = gi_empty();
         textureStore(sky_out, vec2<i32>(gid.xy), vec4<f32>(0.0));
@@ -933,7 +834,8 @@ fn spatial_and_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         seed = seed ^ u32(grain.r * 4294967295.0);
     }
 
-    let surface = gi_spatial_surface(index, coord, full);
+    let depth_here = textureLoad(depth_tex, coord, 0);
+    let surface = gi_spatial_surface(index, coord, depth_here);
     if !surface.valid {
         gi_a[index] = gi_empty();
         textureStore(out_tex, g, vec4<f32>(0.0, 0.0, 0.0, 0.0));
@@ -947,7 +849,6 @@ fn spatial_and_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     // reservoir converges in a few frames because the sun is one small target,
     // while an indirect one is sampling the whole hemisphere and needs every
     // neighbour it can borrow.
-    let depth_here = textureLoad(depth_tex, coord, 0);
     for (var i = 0u; i < GI_SPATIAL_TAPS; i = i + 1u) {
         let a = gi_rand(&seed) * 6.28318530718;
         let rad = sqrt(gi_rand(&seed)) * GI_SPATIAL_RADIUS;
@@ -969,7 +870,7 @@ fn spatial_and_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         if nd <= 0.0 || (!GI_PLANE_TEST && abs(nd - depth_here) > (1.0 - depth_here) * 0.02) {
             continue;
         }
-        let ns = gi_spatial_surface(u32(ng.y) * dims.x + u32(ng.x), nc, full);
+        let ns = gi_spatial_surface(u32(ng.y) * dims.x + u32(ng.x), nc, nd);
         if !ns.valid || dot(ns.normal, surface.normal) < 0.9 {
             continue;
         }

@@ -9,6 +9,16 @@ use crate::pass::frame_gen::{FrameGenCadence, SPLIT_START};
 use winit::window::Window;
 
 impl Renderer {
+    /// DLSS instead of FSR where the picture is rebuilt, if [`Self::dlss_offered`].
+    pub fn set_dlss(&mut self, on: bool) {
+        self.fsr_pass.set_dlss(on);
+    }
+
+    /// Whether this computer can do DLSS: for a settings page that shows only what works.
+    pub fn dlss_offered(&self) -> bool {
+        self.fsr_pass.dlss_offered()
+    }
+
     /// Turn AMD FSR 3 frame generation on or off. Takes effect from the next frame;
     /// it runs only in the game's own view (immersive, one view, not floated).
     pub fn set_frame_generation(&mut self, on: bool) {

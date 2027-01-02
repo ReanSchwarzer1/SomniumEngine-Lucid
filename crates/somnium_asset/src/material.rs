@@ -840,6 +840,7 @@ mod tests {
                 eye: false,
                 hair: false,
                 hashed_alpha: false,
+                no_shadow: false,
                 far_ground: false,
                 ground_blend: 0.0,
                 foliage_card: false,

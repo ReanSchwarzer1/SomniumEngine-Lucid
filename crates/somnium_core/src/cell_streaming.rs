@@ -665,6 +665,8 @@ pub struct CellStreamer {
     pub(crate) levels_again: bool,
     pub(crate) levels_checked: Option<std::time::Instant>,
     pub(crate) levels_released: Option<std::time::Instant>,
+    /// The round over what wears the streamed pictures (`SOMNIUM_PICTURES_NEAR`).
+    pub(crate) pictures: crate::app::picture_streaming_host::PictureScan,
     /// Models some of whose meshes did not fit the geometry pool ([`Short`]), uploaded again once they do.
     pub(crate) short: HashMap<PathBuf, Short>,
     /// Cell index -> the renderer terrains its tiles hold.

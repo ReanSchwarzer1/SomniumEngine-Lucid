@@ -56,7 +56,7 @@ pub mod define {
 
     /// Bit index and name pairs, registered at startup.
     pub const ALL: &[(u32, &str)] = &[(SKINNED_BIT, "SKINNED"), (DREAMS_STF_BIT, "DREAMS_STF"), (2, "LOCAL_SHADOWS"), (3, "GROUND_BLEND"),
-        (4, "TERRAIN_FAR_DETAIL"), (5, "CASCADE_SUN"), (6, "VERTEX_TANGENTS"), (7, "DEEP_SNOW")];
+        (4, "TERRAIN_FAR_DETAIL"), (5, "CASCADE_SUN"), (6, "VERTEX_TANGENTS"), (7, "DEEP_SNOW"), (8, "EARLY_DEPTH")];
     /// The 17 Dec 2026 surface work, all of it, for the tests; [`surface`] is what a run composes with.
     pub const ALL_SURFACE: Defines =
         Defines::bit(3).with(Defines::bit(4)).with(Defines::bit(5)).with(Defines::bit(6)).with(Defines::bit(7));
@@ -75,6 +75,8 @@ pub mod define {
         .filter(|(_, on)| *on)
         .fold(Defines::NONE, |set, (bit, _)| set.with(Defines::bit(bit)))
     }
+    /// The card can be told to test depth before a fragment that writes memory (surface_kind.rs).
+    pub const EARLY_DEPTH: Defines = Defines::bit(8);
     /// Optional hardware ray queries for practical-light occlusion.
     pub const LOCAL_SHADOWS: Defines = Defines::bit(2);
 
@@ -148,6 +150,7 @@ impl Shaders {
             "brdf.wgsl",
             "cas.wgsl",
             "census.wgsl",
+            "surface_kind.wgsl",
             "classify.wgsl",
             "clipmap_gen.wgsl",
             "clipmap_shade.wgsl",
@@ -188,6 +191,7 @@ impl Shaders {
             "motion_blur.wgsl",
             "path_denoise.wgsl",
             "path_tracer.wgsl",
+            "lamp_bounce.wgsl",
             "spot_cookie.wgsl",
             "oit_composite.wgsl",
             "outline.wgsl",
@@ -708,6 +712,7 @@ mod tests {
             "sampling.wgsl",
             "atmosphere.wgsl",
             "terrain_splat_core.wgsl",
+            "lamp_bounce.wgsl",
             // The bounce light shapes spot cones like the raster does (17 Oct 2026); a few lines, no heavy modules.
             "spot_cookie.wgsl",
             // A grass blade's normal (19 Nov 2026): the blade and its wind, pure functions.
@@ -743,6 +748,8 @@ mod tests {
         let mut water = vec![
             "water_reflection.wgsl",
             "cloud_sun.wgsl",
+            "lamp_bounce.wgsl",
+            "spot_cookie.wgsl",
             "rt_hit.wgsl",
             "rt_alpha.wgsl",
             "global_pool.wgsl",

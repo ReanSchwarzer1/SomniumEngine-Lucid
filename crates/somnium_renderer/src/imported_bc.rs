@@ -240,6 +240,26 @@ pub fn load(key: &[u8; 32], width: u32, height: u32, alpha: bool) -> Option<Vec<
     parse(&bytes, width, height)
 }
 
+/// [`load`] without the first `skip` levels, which are not read from the disk either: three quarters of a file a level.
+pub(crate) fn load_from(key: &[u8; 32], width: u32, height: u32, alpha: bool, skip: usize) -> Option<Vec<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if skip == 0 {
+        return load(key, width, height, alpha);
+    }
+    let mut file = std::fs::File::open(cache_path(key, alpha)).ok()?;
+    let count = level_count(width, height);
+    let sizes: Vec<usize> = (0..count).map(|k| level_bytes((width >> k).max(1), (height >> k).max(1))).collect();
+    let mut head = [0_u8; 20];
+    file.read_exact(&mut head).ok()?;
+    let told = serialize(width, height, &[]);
+    let whole = 20 + sizes.iter().sum::<usize>() as u64;
+    if head[..16] != told[..16] || head[16..] != (count as u32).to_le_bytes() || file.metadata().ok()?.len() != whole {
+        return None;
+    }
+    file.seek(SeekFrom::Start(20 + sizes.iter().take(skip).sum::<usize>() as u64)).ok()?;
+    sizes.iter().skip(skip).map(|&len| { let mut level = vec![0; len]; file.read_exact(&mut level).ok().map(|()| level) }).collect()
+}
+
 fn parse(bytes: &[u8], width: u32, height: u32) -> Option<Vec<Vec<u8>>> {
     let word = |at: usize| -> Option<u32> { Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)) };
     if bytes.get(0..4)? != MAGIC || word(4)? != VERSION || word(8)? != width || word(12)? != height {

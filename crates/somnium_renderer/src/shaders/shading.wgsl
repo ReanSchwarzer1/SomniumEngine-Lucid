@@ -640,7 +640,10 @@ fn paint_layer_plane(
     detiled: bool,
 ) -> PaintLayer {
     var out: PaintLayer;
-    var dt = detile_uv(uv);
+    var dt: Detile;
+    if detiled {
+        dt = detile_uv(uv);
+    }
     out.albedo = m.base_color.rgb;
     if m.albedo_map >= 0 {
         if detiled {
@@ -1168,6 +1171,11 @@ override enable_debug: bool = true;
 // top of the execution savings.
 override shade_ablate: u32 = 0u;
 
+/// The one kind of surface this pipeline shades, by the codes below, or 0 for all (pass/surface_kind.rs): the depth test
+/// gives it no other pixel. What stands beside one, in the four the card works on together, may be of another kind: it
+/// runs this kind's code for its derivatives and is never written.
+override shade_kind: u32 = 0u;
+
 // Whether this pipeline writes the surface for the path tracer (29 Oct 2026). False in the depth split's near and
 // aerial pipelines (shading.rs `make_pipeline`): they rely on early-Z to skip the half of the screen the other owns,
 // and a storage write anywhere in the shader makes the driver test depth late, so both would shade every pixel. The
@@ -1560,20 +1568,22 @@ fn specular_occlusion(n_dot_v: f32, ao: f32, roughness: f32) -> f32 {
 // `somnium_weathering`) adds those in *world* space, so the variation runs
 // across neighbouring meshes and never repeats with the texture. 0 leaves the
 // scan untouched, which is every material that does not ask for it.
-fn weather_hash(p: vec3<f32>) -> f32 {
-    let q = fract(p * 0.3183099 + vec3<f32>(0.71, 0.113, 0.419)) * 17.0;
-    return fract(q.x * q.y * q.z * (q.x + q.y + q.z));
-}
-
+/// Value noise over the lattice hash `fract(q.x * q.y * q.z * (q.x + q.y + q.z))`, where each part of `q` depends on
+/// its own axis alone: two values an axis serve all eight corners.
 fn weather_noise(p: vec3<f32>) -> f32 {
     let i = floor(p);
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
-    let x00 = mix(weather_hash(i), weather_hash(i + vec3<f32>(1.0, 0.0, 0.0)), u.x);
-    let x10 = mix(weather_hash(i + vec3<f32>(0.0, 1.0, 0.0)), weather_hash(i + vec3<f32>(1.0, 1.0, 0.0)), u.x);
-    let x01 = mix(weather_hash(i + vec3<f32>(0.0, 0.0, 1.0)), weather_hash(i + vec3<f32>(1.0, 0.0, 1.0)), u.x);
-    let x11 = mix(weather_hash(i + vec3<f32>(0.0, 1.0, 1.0)), weather_hash(i + vec3<f32>(1.0, 1.0, 1.0)), u.x);
-    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+    let a = fract(i * 0.3183099 + vec3<f32>(0.71, 0.113, 0.419)) * 17.0;
+    let b = fract((i + 1.0) * 0.3183099 + vec3<f32>(0.71, 0.113, 0.419)) * 17.0;
+    // The four corners of a z face: (0,0), (1,0), (0,1), (1,1).
+    let x = vec4<f32>(a.x, b.x, a.x, b.x);
+    let y = vec4<f32>(a.y, a.y, b.y, b.y);
+    let near = fract(x * y * a.z * (x + y + a.z));
+    let far = fract(x * y * b.z * (x + y + b.z));
+    let face = mix(near, far, u.z);
+    let edge = mix(face.xy, face.zw, u.y);
+    return mix(edge.x, edge.y, u.x);
 }
 
 fn weather_fbm(p: vec3<f32>) -> f32 {
@@ -1858,24 +1868,34 @@ fn apply_weathering(
     // Uneven colour across the whole surface, a few metres a blotch.
     let macro_v = weather_fbm(world_pos * 0.22);
     // Rain streaks: narrow across the wall, long down it, in runs.
-    var narrow_at = vec3<f32>(along * 7.0, world_pos.y * 0.5, 3.7);
-    var run_at = vec3<f32>(along * 1.9, world_pos.y * 0.12, 9.1);
-    var damp_at = vec3<f32>(along * 1.3, 0.0, 5.3);
-    if STEADY_STREAKS {
-        // Upright threads standing in the world: a wall of any heading cuts them into the same streaks.
-        narrow_at = vec3<f32>(world_pos.x * 7.0, world_pos.y * 0.5, world_pos.z * 7.0);
-        run_at = vec3<f32>(world_pos.x * 1.9 + 9.1, world_pos.y * 0.12, world_pos.z * 1.9);
-        damp_at = vec3<f32>(world_pos.x * 1.3 + 5.3, 0.0, world_pos.z * 1.3);
+    // Each term's noise is worked out only where its mask is over a five-hundredth, under one 8-bit step of the result.
+    var streak = 0.0;
+    var damp = 0.0;
+    if vertical > 0.002 {
+        var narrow_at = vec3<f32>(along * 7.0, world_pos.y * 0.5, 3.7);
+        var run_at = vec3<f32>(along * 1.9, world_pos.y * 0.12, 9.1);
+        var damp_at = vec3<f32>(along * 1.3, 0.0, 5.3);
+        if STEADY_STREAKS {
+            // Upright threads standing in the world: a wall of any heading cuts them into the same streaks.
+            narrow_at = vec3<f32>(world_pos.x * 7.0, world_pos.y * 0.5, world_pos.z * 7.0);
+            run_at = vec3<f32>(world_pos.x * 1.9 + 9.1, world_pos.y * 0.12, world_pos.z * 1.9);
+            damp_at = vec3<f32>(world_pos.x * 1.3 + 5.3, 0.0, world_pos.z * 1.3);
+        }
+        streak = smoothstep(0.3, 0.62, weather_noise(narrow_at) * weather_noise(run_at) * 1.6) * vertical;
+        // Rising damp: dark to a ragged line 0.3-0.9 m above the foot.
+        if local_height > -0.7 && local_height < 0.9 {
+            let line = 0.3 + 0.6 * weather_noise(damp_at);
+            damp = (1.0 - smoothstep(line * 0.45, line, local_height)) * vertical
+                // Below the foot the damp ends too; hard, that was a line along every wall whose origin stands over its base.
+                * select(step(-0.25, local_height), smoothstep(-0.7, -0.1, local_height), STEADY_STREAKS);
+        }
     }
-    let streak = smoothstep(0.3, 0.62, weather_noise(narrow_at) * weather_noise(run_at) * 1.6) * vertical;
-    // Rising damp: dark to a ragged line 0.3-0.9 m above the foot.
-    let line = 0.3 + 0.6 * weather_noise(damp_at);
-    let damp = (1.0 - smoothstep(line * 0.45, line, local_height)) * vertical
-        // Below the foot the damp ends too; hard, that was a line along every wall whose origin stands over its base.
-        * select(step(-0.25, local_height), smoothstep(-0.7, -0.1, local_height), STEADY_STREAKS);
     // Grime and moss where dirt settles: ledges, sills, copings, treads.
     let up = saturate(normal.y);
-    let moss = up * smoothstep(0.42, 0.72, weather_fbm(world_pos * 2.3 + 17.0));
+    var moss = 0.0;
+    if up > 0.002 {
+        moss = up * smoothstep(0.42, 0.72, weather_fbm(world_pos * 2.3 + 17.0));
+    }
 
     var albedo = (*surface).albedo * mix(1.0, 0.8 + 0.4 * macro_v, amount);
     albedo *= 1.0 - amount * (0.26 * streak + 0.34 * damp);
@@ -3069,6 +3089,9 @@ fn compute_depth_slice(view_depth: f32) -> u32 {
 // ─── Fragment shader ─────────────────────────────────────────────────────────
 
 @fragment
+//!if EARLY_DEPTH
+@early_depth_test(force)
+//!endif
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     atmosphere_aerosol = volumetric_range.b.z;
     let pixel_coords = vec2<i32>(in.clip_pos.xy);
@@ -3099,8 +3122,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let vis_data     = vis_texel.x;
 
     // ── Sky / background ────────────────────────────────────────────────────
-    if vis_data == 0u {
-        if shade_ablate != ABLATE_OFF && shade_ablate != ABLATE_SKY {
+    if shade_kind == ABLATE_SKY || vis_data == 0u {
+        if (shade_ablate != ABLATE_OFF && shade_ablate != ABLATE_SKY) || (shade_kind != ABLATE_OFF && shade_kind != ABLATE_SKY) {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
         let ndc = (screen_uv * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
@@ -3219,7 +3242,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let prim_id     = vis_texel.y;
 
     let instance = instances[instance_id];
-    let material = materials[instance.material_id];
+    var material = materials[instance.material_id];
+    // In a program for one kind, what no surface of that kind has is set to nothing, and the compiler leaves its code out.
+    let is_ground = shade_kind == ABLATE_TERRAIN || (shade_kind == ABLATE_OFF && material.terrain_index >= 0);
+    if shade_kind == ABLATE_TERRAIN {
+        // As renderer.rs registers a terrain's material.
+        material.terrain_index = max(material.terrain_index, 0);
+        material.flags = 0u;
+        material.alpha_cutoff = 0.0;
+        material.transmission = 0.0;
+        material.subsurface = 0.0;
+        material.emissive_map = -1;
+        material.height_map = -1;
+        material.weathering = 0.0;
+        material.wind_bend = 0.0;
+    } else if shade_kind == ABLATE_MESH {
+        material.terrain_index = -1;
+        material.flags &= ~MATERIAL_GRASS;
+        material.alpha_cutoff = 0.0;
+    } else if shade_kind == ABLATE_FOLIAGE {
+        material.terrain_index = -1;
+    }
 
     // Phase DOOM-B ablation. Placed after the material fetch — which is the
     // earliest point the class is known — and before the triangle setup, so an
@@ -3229,7 +3272,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // could use.
     if shade_ablate != ABLATE_OFF {
         var pixel_class = ABLATE_MESH;
-        if material.terrain_index >= 0 {
+        if is_ground {
             pixel_class = ABLATE_TERRAIN;
         } else if material.alpha_cutoff > 0.0 {
             pixel_class = ABLATE_FOLIAGE;
@@ -3312,7 +3355,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         p2 = (instance.model * vec4<f32>(m2, 1.0)).xyz;
         // The triangle the visibility pass rasterised, wind included (visibility.wgsl):
         // reconstructing the rest pose would shade a leaf where it is not drawn.
-        if material.terrain_index < 0 {
+        if !is_ground {
             let pivot = instance.model[3].xyz;
             let s0 = wind_offset(p0, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
             let s1 = wind_offset(p1, pivot, material.wind_bend, material.wind_flutter, view.wind_time.x, view.wind, view.camera_pos);
@@ -3373,7 +3416,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var baked = false;
     var baked_light = vec3<f32>(0.0);
     // Grass has no paint, and its instance lies past the paint table.
-    if material.terrain_index < 0 && !is_grass {
+    if !is_ground && !is_grass {
         paint_slot = vertex_paint_slot(instance_id);
         if paint_slot != 0u {
             baked = ((vertex_paint[paint_slot + 16u] >> 16u) & 1u) != 0u;
@@ -3459,7 +3502,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // therefore uses the smooth geometric normal; normal maps remain excluded.
     let face_cross = cross(r1 - r0, r2 - r0);
     var shadow_normal = geo_normal;
-    if material.terrain_index < 0 && dot(face_cross, face_cross) > 1.0e-16 {
+    if !is_ground && dot(face_cross, face_cross) > 1.0e-16 {
         shadow_normal = normalize(face_cross);
         if dot(shadow_normal, geo_normal) < 0.0 {
             shadow_normal = -shadow_normal;
@@ -3477,7 +3520,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // resolution and mip selection. Evaluate before lighting/normal maps.
     if dbg > 34.5 && dbg < 35.5 {
         var density = 0.0;
-        if material.terrain_index >= 0 {
+        if is_ground {
             // Terrain UVs address splats, not layer textures. Report nominal
             // authored density of the dominant painted layer, including when
             // the visible colour comes from a clipmap. This is deliberately
@@ -3681,7 +3724,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // De-tiling needs the analytic gradients: implicit ones jump at every
     // region's offset and would pick the finest mip along the seams.
     let detiled = material.detile > 0.5 && analytic_grad;
-    var dt = detile_uv(uv);
+    var dt: Detile;
+    if detiled {
+        dt = detile_uv(uv);
+    }
     // Skin's scatter, 0 for everything else. The albedo texture's alpha
     // scales it per texel (an ear more than a brow).
     var skin = material.subsurface;
@@ -3977,7 +4023,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // shared too, which is what finally gives terrain GTAO, contact shadows,
     // traced sun visibility, IBL and correct cascade blending, and what stops
     // the next lighting change having to be written twice.
-    if material.terrain_index >= 0 {
+    if is_ground {
         // Derivatives of world position, which the hex-tiled layer sampling
         // needs explicitly. Taken here rather than inside the material because
         // that is where the terrain UVs are derived from.
@@ -4202,7 +4248,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     surface.view_dir = normalize(view.camera_pos - hit_point);
     // Vertex paint goes under the decals: a decal is placed over a surface,
     // and the surface is what got dirty.
-    if material.terrain_index < 0 {
+    if !is_ground {
         // The paint brush cursor: where the brush sphere cuts a surface.
         let ring_radius = bitcast<f32>(vertex_paint[5]);
         if ring_radius > 0.0 {
@@ -4264,7 +4310,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // own height still applies. ponytail: instances carry no moving/static flag, so the scene's default suits a world
     // of static meshes; anything that moves near the ground (first-person arms, a carried lamp) sets
     // somnium_ground_blend -1.
-    if material.terrain_index < 0 && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
+    if !is_ground && ground_blend.params.x > 0.0 && material.alpha_cutoff <= 0.0
         && (material.flags & 118u) == 0u && material.subsurface <= 0.0 {
         let scene_m = select(ground_blend.params.y, 0.0, material.wind_bend > 0.0);
         let blend_m = select(scene_m, material.ground_blend, material.ground_blend != 0.0)
@@ -4283,7 +4329,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         surface.f0 *= hair_hue(surface.albedo);
         surface.roughness = max(surface.roughness, 0.7);
     }
-    if material.terrain_index >= 0 {
+    if is_ground {
         surface.f0 = surface.f0 + vec3<f32>(terrain_wet_f0);
     } else {
         // CONTROL-N. Meshes only: terrain already has XV-H's own wetness
@@ -4301,7 +4347,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // Water standing on level ground, and rain's rings on it (standing_water.wgsl; Sunscar weather, 11 Nov 2026):
     // terrain only, after its wetness. Off unless a game sets it.
-    if weather.w > 0.0 && material.terrain_index >= 0 {
+    if weather.w > 0.0 && is_ground {
         surface = apply_standing_water(surface, hit_point, geo_normal, terrain_wetness_factor,
                                        floor(weather.w) / 100.0, fract(weather.w), view.time);
         if sw_pool > 0.5 {
@@ -4313,7 +4359,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             surface.occlusion = min(surface.occlusion, mix(0.28, 1.0, open));
         }
     }
-    if material.terrain_index < 0 && material.emissive_map < 0 && material.emissive_r > 0.0 && material.emissive_r < 0.0003 {
+    if !is_ground && material.emissive_map < 0 && material.emissive_r > 0.0 && material.emissive_r < 0.0003 {
         rock_grain(&surface, hit_point, geo_normal, distance(hit_point, view.camera_pos));
     }
     // Snow lying on the finished surface (snow.wgsl; sunscar-photoreal, 6 Nov 2026): before specular antialiasing
@@ -4350,9 +4396,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             surface.roughness = mix(surface.roughness, 0.75, card_snow);
         } else {
             snow_water = (material.flags & 256u) != 0u;
-            surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, material.terrain_index >= 0,
+            surface = apply_snow_deep(surface, hit_point, geo_normal, shadow_normal, is_ground,
                                       (material.flags & 64u) != 0u,
-                                      select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), material.terrain_index >= 0));
+                                      select(0.0, snow_way(terrain_selected_rgb, terrain_weight_rgb), is_ground));
             // Soot is black felt: at a low sun it has no gloss. (With it the charcoal by the fire mountain was half as bright as
             // the sand: b12soot.) Nor has any other ground as rough as it.
             if snow_dye > 0.0 && snow_params.p7.z <= 0.0 && snow_params.p7.w < 0.3 && surface.roughness > 0.85 {
@@ -4531,7 +4577,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(surface.normal * 0.5 + 0.5, 1.0);
     }
     if dbg > 10.5 && dbg < 11.5 {
-        if material.terrain_index >= 0 {
+        if is_ground {
             return vec4<f32>(0.0, 1.0, 0.0, 1.0);
         }
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
@@ -5137,7 +5183,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // The terrain brush ring, after lighting because it is an editor overlay
     // rather than a material property (Phase 25A-2).
-    if material.terrain_index >= 0 {
+    if is_ground {
         result = terrain_brush_overlay(u32(material.terrain_index), hit_point, result);
     }
 

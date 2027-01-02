@@ -51,6 +51,23 @@ fn gpu_error_line(gpu: &str, text: &str, times: u32) -> Option<String> {
     (times == 1 || times % 1000 == 0).then(|| format!("GPU error on {gpu} (seen {times} times; the editor goes on): {text}"))
 }
 
+/// End with the reason in a window: whoever double-clicked the game sees no log. Only for what this computer lacks for
+/// good, never for a fault that an unwatched run could meet: the window waits for its button.
+fn cannot_start(words: &str) -> ! {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(owner: *const std::ffi::c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
+        }
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, title) = (wide(words), wide("The game cannot start"));
+        // SAFETY: both strings end in a zero and outlive the call. 0x10: the error sign and one button.
+        unsafe { MessageBoxW(std::ptr::null(), text.as_ptr(), title.as_ptr(), 0x10) };
+    }
+    panic!("{words}")
+}
+
 /// Report uncaptured GPU errors and a lost device with the GPU named.
 fn watch_gpu_errors(device: &wgpu::Device, info: &wgpu::AdapterInfo) {
     let gpu = gpu_label(info);
@@ -472,7 +489,9 @@ impl RenderContext {
                 apply_limit_buckets: false,
             })
             .await
-            .expect("No suitable GPU adapter found");
+            .unwrap_or_else(|error| {
+                cannot_start(&format!("No graphics card with Vulkan was found. Installing the newest graphics driver usually helps.\n\n({error})"))
+            });
 
         let info = adapter.get_info();
         info!(
@@ -498,9 +517,10 @@ impl RenderContext {
 
         let available_features = adapter.features();
         if !available_features.contains(required_features) {
-            warn!(
-                "GPU does not support full bindless rendering. Attempting to request anyway, which may fail."
-            );
+            cannot_start(&format!(
+                "{} lacks what this game draws with. The newest graphics driver may bring it; cards from before about 2015 cannot.\n\n(missing: {:?})",
+                gpu_label(&adapter.get_info()), required_features - available_features,
+            ));
         }
 
         // Phase 15: ask for the GPU-driven draw features only if the adapter has
@@ -626,6 +646,10 @@ impl RenderContext {
             required_features
         };
 
+        // Shading by kind of surface wants the depth test before a fragment that writes memory (surface_kind.rs).
+        let required_features =
+            required_features | (available_features & wgpu::Features::SHADER_EARLY_DEPTH_TEST);
+
         let subgroups = available_features.contains(SUBGROUP_FEATURES);
         if subgroups {
             info!("Subgroup operations available");
@@ -653,8 +677,7 @@ impl RenderContext {
         let limits = asked_limits(&adapter, ray_tracing);
 
         // Request the device and queue.
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
+        let wanted = wgpu::DeviceDescriptor {
                 label: Some("somnium_device"),
                 required_features,
                 required_limits: limits,
@@ -678,9 +701,12 @@ impl RenderContext {
                 },
                 memory_hints: memory_blocks(std::env::var("SOMNIUM_GPU_BLOCK_MIB").ok().as_deref()),
                 ..Default::default()
-            })
-            .await
-            .expect("Failed to request wgpu device with required features");
+            };
+        // DLSS needs the card opened with NVIDIA's extensions; where it cannot be had, as ever.
+        let (device, queue) = match crate::pass::dlss::open(&adapter, &wanted) {
+            Some(opened) => opened,
+            None => adapter.request_device(&wanted).await.expect("Failed to request wgpu device with required features"),
+        };
         watch_gpu_errors(&device, &adapter.get_info());
 
         let surface_caps = surface.get_capabilities(&adapter);
@@ -743,6 +769,23 @@ impl RenderContext {
     /// Whether BC7 terrain packs may be uploaded (Phase XV-E).
     pub fn supports_bc_compression(&self) -> bool {
         self.features.contains(BC_COMPRESSION_FEATURES)
+    }
+
+    /// The card's own memory in MiB: the largest heap Vulkan calls the device's. `SOMNIUM_CARD_MIB=8192` says another
+    /// number, to see on a large card what a small one gets. `None` where nobody tells (another backend).
+    #[must_use]
+    pub fn card_mib(&self) -> Option<u64> {
+        if let Some(asked) = std::env::var("SOMNIUM_CARD_MIB").ok().and_then(|v| v.trim().parse().ok()) {
+            return Some(asked);
+        }
+        // SAFETY: the adapter is only read, and nothing of it outlives this call.
+        unsafe {
+            let adapter = self.adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+            let instance = adapter.shared_instance().raw_instance();
+            let memory = instance.get_physical_device_memory_properties(adapter.raw_physical_device());
+            // Bit 0: VK_MEMORY_HEAP_DEVICE_LOCAL_BIT.
+            memory.memory_heaps_as_slice().iter().filter(|heap| heap.flags.as_raw() & 1 != 0).map(|heap| heap.size >> 20).max()
+        }
     }
 
     /// Whether FSR 3 may create `Rg16Float` storage images and load AMD SPIR-V.
