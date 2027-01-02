@@ -269,6 +269,8 @@ pub struct SomniumRenderer {
     /// cascade only, so the player's own hands, tools and body never dirty the cached distant ones.
     first_person: bool,
     first_person_casters: crate::fast_hash::FastSet<(u32, u32)>,
+    /// Its meshes (vertex offsets), drawn from the eye itself: instance.rs `FIRST_PERSON`.
+    first_person_meshes: std::collections::HashSet<u32>,
     /// Meshes (by vertex offset) left out of this frame's traced scene (`exclude_from_tracing`).
     untraced_meshes: std::collections::HashSet<u32>,
     /// Meshes (by vertex offset) traced only within a distance of the camera this frame (`limit_tracing`).
@@ -1788,6 +1790,7 @@ impl SomniumRenderer {
             shadow_caster_content_revision: 0,
             first_person: false,
             first_person_casters: Default::default(),
+            first_person_meshes: std::collections::HashSet::new(),
             untraced_meshes: std::collections::HashSet::new(),
             trace_reach: std::collections::HashMap::new(),
             no_contact_meshes: std::collections::HashSet::new(),
@@ -3095,7 +3098,10 @@ impl SomniumRenderer {
         }
         wind.fade_distance *= budget.draw_distance;
         view_data.extend_from_slice(bytemuck::bytes_of(&wind.uniform()));
-        view_data.extend_from_slice(bytemuck::bytes_of(&[self.wind_clock.0, self.wind_clock.1, 0.0, 0.0]));
+        // The eye itself in clip space, z and w: the projection's last column, (0, 0, near, 0), which the shaders used to
+        // work out as `view_proj * camera_pos` (depth_tie.wgsl `depth_tie_clip`).
+        let eye = self.view_proj_rel.w_axis;
+        view_data.extend_from_slice(bytemuck::bytes_of(&[self.wind_clock.0, self.wind_clock.1, eye.z, eye.w]));
         // ponytail: the primary camera's, as camera_pos above already is for every view slot; a second
         // viewport's near-eye rays use it too. Per-slot cameras when a multi-view editor needs them.
         view_data.extend_from_slice(bytemuck::bytes_of(&self.view_proj_rel.inverse().to_cols_array()));
@@ -4218,8 +4224,11 @@ impl SomniumRenderer {
     }
 
     pub fn submit(&mut self, cmd: DrawCommand) {
-        if self.first_person && cmd.casts_shadow {
-            self.first_person_casters.insert((cmd.vertex_offset, cmd.index_offset));
+        if self.first_person {
+            self.first_person_meshes.insert(cmd.vertex_offset);
+            if cmd.casts_shadow {
+                self.first_person_casters.insert((cmd.vertex_offset, cmd.index_offset));
+            }
         }
         let blended = self
             .material_blend
@@ -6378,6 +6387,9 @@ impl SomniumRenderer {
             if instance._padding == 0 && self.no_contact_meshes.contains(&cmd.vertex_offset) {
                 instance._padding = crate::instance::NO_CONTACT_SHADOW;
             }
+            if self.first_person_meshes.contains(&cmd.vertex_offset) {
+                instance._padding = crate::instance::FIRST_PERSON;
+            }
             self.instances.add_instance(instance);
         }
         // Which of two faces in one plane the visibility pass keeps, the same every frame (`depth_tie`).
@@ -6420,7 +6432,7 @@ impl SomniumRenderer {
                     material_id: cmd.material_id,
                     mesh_vertex_offset: cmd.vertex_offset,
                     mesh_index_offset: cmd.index_offset,
-                    _padding: 0,
+                    _padding: if self.first_person_meshes.contains(&cmd.vertex_offset) { crate::instance::FIRST_PERSON } else { 0 },
                 });
             let origin = cmd.transform.w_axis.truncate();
             transparent_draws.push(crate::pass::transparent::TransparentDraw {
@@ -8781,6 +8793,7 @@ impl SomniumRenderer {
         self.draw_queue.clear();
         self.reactive_draws.clear();
         self.first_person_casters.clear();
+        self.first_person_meshes.clear();
         self.untraced_meshes.clear();
         self.trace_reach.clear();
         self.no_contact_meshes.clear();
@@ -10461,6 +10474,35 @@ mod frame_instance_layout_tests {
         assert!(!camera_cut_now(false, Some(at(0.0, 0.0)), at(3.6, 0.0), 0.6), "3.6 m in a 600 ms stall while running");
         assert!(camera_cut_now(false, Some(at(0.0, 0.0)), at(40.0, 0.0), 0.6), "a 40 m teleport in one");
         assert!(camera_cut_now(false, Some(at(0.0, 0.0)), at(0.0, 1.2), F), "a 69 degree turn");
+    }
+
+    #[test]
+    fn the_eye_is_the_projections_last_column_and_his_body_has_its_word() {
+        // 15.5 km out, turned: the sum the shaders used to do is off by far more than the near plane itself.
+        let (eye, yaw) = (glam::Vec3::new(-15515.9, 30.3, 261.7), 0.6f32);
+        let (view, proj) = (
+            glam::Mat4::look_to_rh(eye, glam::Vec3::new(yaw.sin(), -0.06, yaw.cos()).normalize(), glam::Vec3::Y),
+            crate::view::reversed_z(glam::Mat4::perspective_rh(55f32.to_radians(), 16.0 / 9.0, 0.1, 40_000.0)),
+        );
+        let rotation = glam::Mat4::from_mat3(glam::Mat3::from_mat4(view));
+        let exact = (proj * rotation).w_axis;
+        assert_eq!((exact.x, exact.y, exact.w), (0.0, 0.0, 0.0));
+        assert!((exact.z - 0.1).abs() < 1e-6, "{exact}");
+        assert!(((proj * view) * eye.extend(1.0) - exact).length() < 0.02, "the same point, coarsely");
+        let word = format!("const FIRST_PERSON: u32 = {:#x}u;", crate::instance::FIRST_PERSON);
+        for (name, text) in [
+            ("visibility", include_str!("shaders/visibility.wgsl")),
+            ("shading", include_str!("shaders/shading.wgsl")),
+            ("velocity", include_str!("shaders/velocity.wgsl")),
+            ("transparent", include_str!("shaders/transparent.wgsl")),
+            ("grass_vis", include_str!("shaders/grass_vis.wgsl")),
+            ("ground_blend", include_str!("shaders/ground_blend.wgsl")),
+            ("depth_tie", include_str!("shaders/depth_tie.wgsl")),
+        ] {
+            assert!(!text.contains("vec4<f32>(view.camera_pos, 1.0)") && !text.contains("vec4<f32>(camera_pos, 1.0)"), "{name}: the coarse sum is back");
+            assert!(["grass_vis", "ground_blend", "depth_tie"].contains(&name) || text.matches(&word).count() == 1, "{name}");
+        }
+        assert_eq!(crate::instance::FIRST_PERSON >> 13, 0, "no morph, no hand-over, no contact flag");
     }
 
     #[test]

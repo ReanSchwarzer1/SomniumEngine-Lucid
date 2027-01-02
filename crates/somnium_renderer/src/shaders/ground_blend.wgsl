@@ -188,7 +188,7 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
     // on it); a heap or a post in front of it does not.
     let probe_xz = world.xz + k * max(above, 0.08 + 2.0 * length(dwx));
     let probe = vec3<f32>(probe_xz.x, ground_y + dot(slope, probe_xz - world.xz), probe_xz.y) - view.camera_pos;
-    let clip = view.view_proj * vec4<f32>(probe, 0.0) + view.view_proj * vec4<f32>(view.camera_pos, 1.0);
+    let clip = view.view_proj * vec4<f32>(probe, 0.0) + vec4<f32>(0.0, 0.0, view.wind_time.zw);
     if clip.w > 0.0 {
         let ndc = clip.xyz / clip.w;
         let probe_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -267,7 +267,7 @@ fn apply_ground_blend(surface_in: Surface, world: vec3<f32>, geo_n: vec3<f32>, b
     var ground_dy = fold_dy;
     if ground_blend.foot.x > 0.5 {
         let g = ground_pos - view.camera_pos;
-        let gc = view.view_proj * vec4<f32>(g, 0.0) + view.view_proj * vec4<f32>(view.camera_pos, 1.0);
+        let gc = view.view_proj * vec4<f32>(g, 0.0) + vec4<f32>(0.0, 0.0, view.wind_time.zw);
         if gc.w > 1.0e-4 {
             let ndc = gc.xy / gc.w;
             let px = 2.0 / vec2<f32>(textureDimensions(scene_depth));

@@ -36,12 +36,15 @@ const DEPTH_TIE_GLASS: f32 = 16.0;
 const DEPTH_TIE_REACH: f32 = 3.2e-5;
 
 /// A world position's clip position, taken from the eye: the view-projection of the offset from the eye plus that of
-/// the eye, which is the same for every vertex. `view_proj * world` sums products of the world's coordinates and takes
+/// the eye itself, which is the projection's last column: (0, 0, near, 0). `eye` is its z and w (`view.wind_time.zw`;
+/// renderer.rs `view_buffer_bytes`). Worked out here as `view_proj * eye` it was a sum of products of 15,000 that had to
+/// cancel: what was left of them changed with every turn of the view and shifted all that is near, a sword in the hand by
+/// pixels (rule A96, 2 Jan 2027; the game's tools/shake_f32.py). `view_proj * world` sums products of the world's coordinates and takes
 /// back almost all of them, so its rounding grows with the distance from the world's origin: at the Town's 50 m it put
 /// two copies of one plane 16 float steps of depth apart, more than any tie (F's check, 29 Oct). From the eye, the
 /// products are only as large as the distance from the eye.
-fn depth_tie_clip(view_proj: mat4x4<f32>, world: vec3<f32>, camera_pos: vec3<f32>) -> vec4<f32> {
-    return view_proj * vec4<f32>(world - camera_pos, 0.0) + view_proj * vec4<f32>(camera_pos, 1.0);
+fn depth_tie_clip(view_proj: mat4x4<f32>, world: vec3<f32>, camera_pos: vec3<f32>, eye: vec2<f32>) -> vec4<f32> {
+    return view_proj * vec4<f32>(world - camera_pos, 0.0) + vec4<f32>(0.0, 0.0, eye);
 }
 
 /// How much of a tie is left at view depth `w`: all of it to 12 m, none past 24 m.

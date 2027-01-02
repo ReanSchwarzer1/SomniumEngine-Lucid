@@ -38,7 +38,7 @@ fn vs_grass(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let tri = vi / 3u;
     let q = grass_corner(g, tri, vi % 3u, view.wind_time.x, view.wind, view.camera_pos, m.wind_bend, m.wind_flutter);
     // Camera-relative, as the visibility pass projects (depth_tie.wgsl `depth_tie_clip`).
-    let eye_clip = view.view_proj * vec4<f32>(view.camera_pos, 1.0);
+    let eye_clip = vec4<f32>(0.0, 0.0, view.wind_time.zw);
     out.clip = view.view_proj * vec4<f32>(q.pos - view.camera_pos, 0.0) + eye_clip;
     out.prim = (slot << GRASS_TRI_BITS) | tri;
     return out;

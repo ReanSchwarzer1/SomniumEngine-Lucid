@@ -172,6 +172,8 @@ struct VOut {
 /// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
 /// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
 const FROM_EYE: bool = false;
+/// Of `SOMNIUM_FROM_EYE`'s sums, always on for one thing alone: the player's own body (instance.rs `FIRST_PERSON`, 2 Jan 2027).
+const FIRST_PERSON: u32 = 0x800u;
 
 @vertex
 fn vs_main(
@@ -189,10 +191,10 @@ fn vs_main(
     let normal = normalize((instance.model * vec4<f32>(vertex.norm_x, vertex.norm_y, vertex.norm_z, 0.0)).xyz);
 
     var out: VOut;
-    out.clip        = depth_tie_clip(view.view_proj, world.xyz, view.camera_pos);
-    if FROM_EYE {
+    out.clip        = depth_tie_clip(view.view_proj, world.xyz, view.camera_pos, view.wind_time.zw);
+    if FROM_EYE || instance._padding == FIRST_PERSON {
         let rel = (instance.model * vec4<f32>(local, 0.0)).xyz + (instance.model[3].xyz - view.camera_pos);
-        out.clip = view.view_proj * vec4<f32>(rel, 0.0) + view.view_proj * vec4<f32>(view.camera_pos, 1.0);
+        out.clip = view.view_proj * vec4<f32>(rel, 0.0) + vec4<f32>(0.0, 0.0, view.wind_time.zw);
     }
     // One tie above every opaque draw (depth_tie.wgsl): the opaque depth it is tested against has been drawn nearer
     // by its ties, which hid a picture's glass a millimetre over its print from 5 m off (F's check, 29 Oct).

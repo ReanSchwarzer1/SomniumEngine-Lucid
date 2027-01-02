@@ -1044,6 +1044,8 @@ const NIGHT_TRACED: bool = false;
 /// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
 /// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
 const FROM_EYE: bool = false;
+/// Of `SOMNIUM_FROM_EYE`'s sums, always on for one thing alone: the player's own body (instance.rs `FIRST_PERSON`, 2 Jan 2027).
+const FIRST_PERSON: u32 = 0x800u;
 
 /// `SOMNIUM_CALM_GLINTS` (light_switches.rs; lane program, 31 Dec 2026): polished metal's glint is widened by how far its
 /// normal turns from this pixel to the next (Tokuyoshi and Kaplanyan 2019, "Improved Geometric Specular Antialiasing").
@@ -3229,7 +3231,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var exact = false;
     // An eye always takes its corners from the camera: its triangles are .6 mm wide, the world's grid out here .5 mm, and
     // looked at closely the ball stood in steps, whose edges drew upright pale dashes across it (Caelan, 29 Dec 2026).
-    let from_eye = FROM_EYE || (LIVING_FACES && (material.flags & 8u) != 0u);
+    let from_eye = FROM_EYE || instance._padding == FIRST_PERSON || (LIVING_FACES && (material.flags & 8u) != 0u);
     // GPU grass (grass_pool.wgsl): the grass instance's triangle is a blade's, rebuilt as the grass draw built it,
     // in world space with its wind; its colour and root shade are the blade's own.
     let is_grass = grass_material(material);
@@ -3316,7 +3318,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Camera-relative, as the visibility pass rasterised them (depth_tie.wgsl `depth_tie_clip`): a world position
     // kilometres from the origin keeps only millimetres in f32, and projecting it whole stepped the barycentrics,
     // and with them everything they interpolate (Sunscar, 31 Oct 2026: blocky ground at the feet 15 km out).
-    let eye_clip = view.view_proj * vec4<f32>(view.camera_pos, 1.0);
+    let eye_clip = vec4<f32>(0.0, 0.0, view.wind_time.zw);
     let c0 = view.view_proj * vec4<f32>(r0 - seen_from, 0.0) + eye_clip;
     let c1 = view.view_proj * vec4<f32>(r1 - seen_from, 0.0) + eye_clip;
     let c2 = view.view_proj * vec4<f32>(r2 - seen_from, 0.0) + eye_clip;

@@ -76,26 +76,28 @@ fn vertex_position(v: Vertex) -> vec3<f32> {
 /// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
 /// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
 const FROM_EYE: bool = false;
+/// Of `SOMNIUM_FROM_EYE`'s sums, always on for one thing alone: the player's own body (instance.rs `FIRST_PERSON`, 2 Jan 2027).
+const FIRST_PERSON: u32 = 0x800u;
 
-/// A point of a mesh where `model` puts it: in world metres, or from this frame's eye with FROM_EYE.
-fn placed(model: mat4x4<f32>, p: vec3<f32>) -> vec3<f32> {
-    if FROM_EYE {
+/// A point of a mesh where `model` puts it: in world metres, or from this frame's eye with `from_eye`.
+fn placed(model: mat4x4<f32>, p: vec3<f32>, from_eye: bool) -> vec3<f32> {
+    if from_eye {
         return (model * vec4<f32>(p, 0.0)).xyz + (model[3].xyz - view.camera_pos);
     }
     return (model * vec4<f32>(p, 1.0)).xyz;
 }
 
 /// Where `world` (as `placed` counts) was last frame, for a pixel of instance `id`'s triangle `prim` that moved on its own.
-fn previous_world(id: u32, prim: u32, world: vec3<f32>) -> vec3<f32> {
+fn previous_world(id: u32, prim: u32, world: vec3<f32>, from_eye: bool) -> vec3<f32> {
     let inst = instances[id];
     let mo = motion[id];
     let base = inst.index_offset + prim * 3u;
     let i0 = indices[base];
     let i1 = indices[base + 1u];
     let i2 = indices[base + 2u];
-    let a = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i0]));
-    let b = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i1]));
-    let c = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i2]));
+    let a = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i0]), from_eye);
+    let b = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i1]), from_eye);
+    let c = placed(inst.model, vertex_position(vertices[inst.vertex_offset + i2]), from_eye);
     // The point's place on its triangle (barycentric), then the same place on last frame's triangle.
     let e0 = b - a;
     let e1 = c - a;
@@ -103,7 +105,7 @@ fn previous_world(id: u32, prim: u32, world: vec3<f32>) -> vec3<f32> {
     // square it came to stand beside the ray, and a still hand was said to move by up to half a pixel, another way each
     // frame: the scaler's history of all that moves on its own jumped by a pixel at two of the jitter's eight steps, with
     // black torn rims (player's count, 29 Dec 2026). So the point is taken where the pixel's own ray meets the triangle.
-    let eye = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
+    let eye = select(view.camera_pos, vec3<f32>(0.0), from_eye);
     let ray = world - eye;
     let normal = cross(e0, e1);
     let along = dot(normal, a - eye) / dot(normal, ray);
@@ -129,7 +131,7 @@ fn previous_world(id: u32, prim: u32, world: vec3<f32>) -> vec3<f32> {
         pc = vertex_position(previous_pose[mo.prev_vertex_base + i2]);
     }
     let local = pa * w.x + pb * w.y + pc * w.z;
-    return placed(mo.prev_model, local);
+    return placed(mo.prev_model, local, from_eye);
 }
 
 struct VertexOutput {
@@ -180,9 +182,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec2<f32> {
         let vis = textureLoad(vis_tex, coord, 0).xy;
         if vis.x != 0u && vis.x - 1u < arrayLength(&motion) && motion[vis.x - 1u].moving != 0u {
             // ponytail: world space for the instance's matrices, ~1 mm steps 15 km out; fine for motion.
-            // With FROM_EYE they are taken from the eye instead.
-            let seen_from = select(view.camera_pos, vec3<f32>(0.0), FROM_EYE);
-            world = previous_world(vis.x - 1u, vis.y, world + seen_from) - seen_from;
+            // With FROM_EYE, and for his own body, they are taken from the eye instead.
+            let from_eye = FROM_EYE || instances[vis.x - 1u]._padding == FIRST_PERSON;
+            let seen_from = select(view.camera_pos, vec3<f32>(0.0), from_eye);
+            world = previous_world(vis.x - 1u, vis.y, world + seen_from, from_eye) - seen_from;
             moved = true;
         }
     }

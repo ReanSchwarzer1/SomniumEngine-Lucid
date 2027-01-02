@@ -7,6 +7,13 @@ use bytemuck::{Pod, Zeroable};
 /// equal it; the CDLOD morph reads its own bits, all zero here, and does nothing.
 pub const NO_CONTACT_SHADOW: u32 = 0x8000_0000;
 
+/// `GpuInstanceData::_padding` of the player's own body (`SomniumRenderer::set_first_person`; rule A96, 2 Jan 2027): its
+/// corners are taken from the eye with the origins subtracted first, as `SOMNIUM_FROM_EYE` does for everything. In world
+/// metres 15 km out a number has steps of 1 mm, two pixels on a sword half a metre from the eye. The body stays out of
+/// the traced scene, so no ray starts on the wrong side of it. Bit 11: no hand-over (none of bits 14..29), no morph
+/// (bit 13 clear).
+pub const FIRST_PERSON: u32 = 0x800;
+
 /// `GpuInstanceData::_padding` of an instance-batch copy that hands over to another LOD at a band edge (Sunscar,
 /// 6 Nov 2026), from [`crate::instance_batch::InstanceBatch::fade`]: `edge` > 0 fades the copy out past that
 /// horizontal distance (the near band), `edge` < 0 fades it in past `-edge` (the far band), 0 is no fade (0).

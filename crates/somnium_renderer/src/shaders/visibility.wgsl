@@ -159,6 +159,8 @@ fn foliage_fade_weight(packed: u32, d: f32) -> f32 {
 /// and a face looked at from half a metre snapped to that grid. Visibility, shading, velocity and transparent draw the
 /// same point by the same sum. Terrain keeps the old one: its tiles meet on one rounding. Off, nothing changes.
 const FROM_EYE: bool = false;
+/// Of `SOMNIUM_FROM_EYE`'s sums, always on for one thing alone: the player's own body (instance.rs `FIRST_PERSON`, 2 Jan 2027).
+const FIRST_PERSON: u32 = 0x800u;
 
 @vertex
 fn vs_main(
@@ -192,9 +194,12 @@ fn vs_main(
     } else {
         rel = world - view.camera_pos;
     }
-    out.clip_pos = depth_tie_clip(view.view_proj, world, view.camera_pos);
-    if FROM_EYE {
-        out.clip_pos = view.view_proj * vec4<f32>(rel, 0.0) + view.view_proj * vec4<f32>(view.camera_pos, 1.0);
+    if packed == FIRST_PERSON {
+        rel = (instance.model * vec4<f32>(pos, 0.0)).xyz + (instance.model[3].xyz - view.camera_pos);
+    }
+    out.clip_pos = depth_tie_clip(view.view_proj, world, view.camera_pos, view.wind_time.zw);
+    if FROM_EYE || packed == FIRST_PERSON {
+        out.clip_pos = view.view_proj * vec4<f32>(rel, 0.0) + vec4<f32>(0.0, 0.0, view.wind_time.zw);
     }
     // Ties between faces in one plane go the same way every frame (`depth_ties`), in steps sized for this plane.
     // Word 0 counts the instances with a tie (`set_depth_ties`); an instance batch's copies lie past them and take 0.
