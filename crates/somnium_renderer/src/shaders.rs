@@ -592,6 +592,7 @@ mod tests {
             dry_ground: true,
             impostor_crown_sky: true,
             room_mirror: true,
+            mirror_bounce: true,
             cloud_haze: true,
             heap_underside: true,
             wet_shore: 0.8,

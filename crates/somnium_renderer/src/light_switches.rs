@@ -30,6 +30,7 @@
 //! | `SOMNIUM_BODY_MARCH` | 0 | 1: skin, hair and eyes within 4 m throw their own small shadows by a march through the depth (`shading.wgsl` `body_march`). |
 //! | `SOMNIUM_DRY_GROUND` | 0 | 1: a light's gloss on rough things is bounded at a grazing angle (`brdf.wgsl` `DRY_GROUND`). |
 //! | `SOMNIUM_ROOM_MIRROR` | 0 | 1: still water, ice and polished metal under a roof mirror the room, one ray a pixel (`shading.wgsl` `room_mirror`). |
+//! | `SOMNIUM_MIRROR_BOUNCE` | 0 | 1: where the scene hides the sky, a surface mirrors the light the scene gives back (`shading.wgsl` `gi_bounce_seen`). |
 //! | `SOMNIUM_IMPOSTOR_CROWN_SKY` | 0 | 1: a far tree's crown lets the sun through at its edge and is darker beneath (`shading.wgsl`). |
 //! | `SOMNIUM_SUN_CLOSE` | off | The first 5 cm of the sun's ray, near the eye, meet other drawn things too (`restir_di.wgsl`). |
 //! | `SOMNIUM_GI_SECOND_BOUNCE` | 0 | 0 to 1: a ReSTIR GI hit on a mesh is also lit by that share of the light gathered last frame (`restir_gi.wgsl`). |
@@ -108,6 +109,8 @@ pub struct LightSwitches {
     pub impostor_crown_sky: bool,
     /// `SOMNIUM_ROOM_MIRROR=1` (lane engine, 29 Dec 2026): still water under a roof mirrors the room; see shading.wgsl.
     pub room_mirror: bool,
+    /// `SOMNIUM_MIRROR_BOUNCE=1` (lane engine, 2 Jan 2027): what hides the sky from a surface stands in its mirror; see shading.wgsl.
+    pub mirror_bounce: bool,
     /// `SOMNIUM_CLOUD_HAZE=1` (sunscar-weather, 17 Dec 2026): a far cloud kept only the froxel volume's haze, so it
     /// read in front of the nearer, hazier cliff at C16; see clouds.wgsl `CLOUD_HAZE`.
     pub cloud_haze: bool,
@@ -168,7 +171,7 @@ impl Default for LightSwitches {
             fog_sky_traced: false, gi_bounce_frames: None,
             gi_speck_step: 1, gi_firefly_ratio: 2.5, gi_plane_test: false,
             terrain_morph_fix: false, fog_traced_far: false, sun_clip: false,
-            impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false, living_faces: false, body_march: false, dry_ground: false, impostor_crown_sky: false, room_mirror: false,
+            impostor_leaf_fresnel: false, impostor_crown_shade: 0.0, steady_streaks: false, living_faces: false, body_march: false, dry_ground: false, impostor_crown_sky: false, room_mirror: false, mirror_bounce: false,
             cloud_haze: false, heap_underside: false, wet_shore: 0.0, water_nets: 0.0, day_flames: 0.0,
             smoke_by_night: false, smoke_roofed: false, smoke_plume: false, soft_puffs: false, hiz_whole: false, gi_ground_roof: false, night_fill: 0.0, cliff_true: false, from_eye: false, calm_glints: false, grass_far: false, sun_close: false, lamp_memory: 0, gi_every: 1,
             gi_second_bounce: 0.0, lamp_soft: 0.0, local_exposure: 0.0 }
@@ -201,6 +204,7 @@ const BODY_MARCH: &str = "const BODY_MARCH: bool = false;";
 const DRY_GROUND: &str = "const DRY_GROUND: bool = false;";
 const IMPOSTOR_CROWN_SKY: &str = "const IMPOSTOR_CROWN_SKY: bool = false;";
 const ROOM_MIRROR: &str = "const ROOM_MIRROR: bool = false;";
+const MIRROR_BOUNCE: &str = "const MIRROR_BOUNCE: bool = false;";
 const CLOUD_HAZE: &str = "const CLOUD_HAZE: bool = false;";
 const HEAP_UNDERSIDE: &str = "const HEAP_UNDERSIDE: bool = false;";
 const WET_SHORE: &str = "const WET_SHORE: f32 = 0.0;";
@@ -282,6 +286,7 @@ impl LightSwitches {
             dry_ground: on("SOMNIUM_DRY_GROUND"),
             impostor_crown_sky: on("SOMNIUM_IMPOSTOR_CROWN_SKY"),
             room_mirror: on("SOMNIUM_ROOM_MIRROR"),
+            mirror_bounce: on("SOMNIUM_MIRROR_BOUNCE"),
             cloud_haze: on("SOMNIUM_CLOUD_HAZE"),
             heap_underside: on("SOMNIUM_HEAP_UNDERSIDE"),
             wet_shore: float("SOMNIUM_WET_SHORE", d.wet_shore, |v| (0.0..=1.0).contains(&v)),
@@ -319,7 +324,7 @@ impl LightSwitches {
             || self.gi_sky_traced || self.gi_contact || self.night_traced
             || self.fog_traced || self.fog_sky_traced
             || self.gi_speck_step != d.gi_speck_step || self.gi_firefly_ratio != d.gi_firefly_ratio || self.gi_plane_test
-            || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.living_faces || self.body_march || self.dry_ground || self.impostor_crown_sky || self.room_mirror || self.cloud_haze || self.heap_underside
+            || self.mirror_bounce || self.terrain_morph_fix || self.fog_traced_far || self.sun_clip || self.impostor_leaf_fresnel || self.impostor_crown_shade != d.impostor_crown_shade || self.steady_streaks || self.living_faces || self.body_march || self.dry_ground || self.impostor_crown_sky || self.room_mirror || self.cloud_haze || self.heap_underside
             || self.shore() || self.from_eye || self.calm_glints || self.grass_far || self.sun_close || self.lamp_memory > 0 || self.gi_every > 1 || self.gi_second_bounce > 0.0 || self.lamp_soft > 0.0 || self.local_exposure > 0.0 || self.day_flames > 0.0 || self.smoke_by_night || self.soft_puffs || self.smoke_roofed || self.hiz_whole || self.gi_ground_roof || self.night_fill > 0.0 || self.cliff_true
     }
 
@@ -327,7 +332,7 @@ impl LightSwitches {
     pub fn summary(&self) -> String {
         let gi_scale = std::env::var("SOMNIUM_GI_SCALE").unwrap_or_else(|_| "2 (default)".into());
         format!(
-            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} living_faces {} body_march {} dry_ground {} impostor_crown_sky {} room_mirror {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} from_eye {} calm_glints {} grass_far {} sun_close {} lamp_memory {} gi_second_bounce {} lamp_soft {} local_exposure {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {} soft_puffs {}",
+            "mie_scale {} mie_g {} gi_hit_sky {} gtao {} env_cube {} gi_scale {} planet_air {} gi_sky_traced {} gi_contact {} night_traced {} fog_traced {} fog_sky_traced {} gi_bounce_frames {:?} gi_speck_step {} gi_firefly_ratio {} gi_plane_test {} terrain_morph_fix {} fog_traced_far {} sun_clip {} impostor_leaf_fresnel {} impostor_crown_shade {} steady_streaks {} living_faces {} body_march {} dry_ground {} impostor_crown_sky {} room_mirror {} mirror_bounce {} cloud_haze {} heap_underside {} wet_shore {} water_nets {} day_flames {} cliff_true {} from_eye {} calm_glints {} grass_far {} sun_close {} lamp_memory {} gi_second_bounce {} lamp_soft {} local_exposure {} smoke_by_night {} night_fill {} smoke_roofed {} hiz_whole {} gi_ground_roof {} smoke_plume {} soft_puffs {}",
             self.mie_scale,
             self.mie_g,
             self.gi_hit_sky,
@@ -355,6 +360,7 @@ impl LightSwitches {
             self.dry_ground,
             self.impostor_crown_sky,
             self.room_mirror,
+            self.mirror_bounce,
             self.cloud_haze,
             self.heap_underside,
             self.wet_shore,
@@ -419,6 +425,7 @@ impl LightSwitches {
             (self.dry_ground, DRY_GROUND),
             (self.impostor_crown_sky, IMPOSTOR_CROWN_SKY),
             (self.room_mirror, ROOM_MIRROR),
+            (self.mirror_bounce, MIRROR_BOUNCE),
             (self.cloud_haze, CLOUD_HAZE),
             (self.heap_underside, HEAP_UNDERSIDE),
             (self.cliff_true, CLIFF_TRUE),
@@ -513,6 +520,7 @@ mod tests {
         assert_eq!(SHADING.matches(BODY_MARCH).count(), 1);
         assert_eq!(include_str!("shaders/brdf.wgsl").matches(DRY_GROUND).count(), 1);
         assert_eq!(SHADING.matches(ROOM_MIRROR).count(), 1);
+        assert_eq!(SHADING.matches(MIRROR_BOUNCE).count(), 1);
         assert_eq!(SHADING.matches(IMPOSTOR_CROWN_SKY).count(), 1);
         assert_eq!(CLOUDS.matches(CLOUD_HAZE).count(), 1);
         assert_eq!(CLOUDS.matches(HEAP_UNDERSIDE).count(), 1);
@@ -574,6 +582,7 @@ mod tests {
             dry_ground: true,
             impostor_crown_sky: true,
             room_mirror: true,
+            mirror_bounce: true,
             cloud_haze: true,
             heap_underside: true,
             wet_shore: 0.8,

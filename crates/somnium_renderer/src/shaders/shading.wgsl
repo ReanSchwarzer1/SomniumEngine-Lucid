@@ -249,6 +249,9 @@ fn lamp_light(ll: GpuLocalLight, surface: Surface, p: vec3<f32>, strand: vec3<f3
 /// this pixel, each behind its own shadow ray, and by the light gathered here.
 /// ponytail: the lamps of the pool's cell, not of the place hit: a lamp that lights only the far wall is missing there.
 const ROOM_MIRROR: bool = false;
+/// `SOMNIUM_MIRROR_BOUNCE=1` (light_switches.rs; lane engine, 2 Jan 2027): where the scene hides the sky a surface mirrors
+/// the scene's own light (`gi_bounce_seen`).
+const MIRROR_BOUNCE: bool = false;
 
 fn room_mirror(surface: Surface, p: vec3<f32>, face: vec3<f32>, gathered: vec3<f32>, first: u32, count: u32) -> vec3<f32> {
     //!if LOCAL_SHADOWS
@@ -2175,6 +2178,11 @@ var<private> baked_sky_vis: f32 = 1.0;
 /// nothing was traced, or in the open). The sky's reflection takes it as the diffuse sky does: under a canopy the
 /// leaves and the litter stop mirroring a sky they cannot see (Sunscar, 6 Nov 2026).
 var<private> gi_sky_seen: f32 = 1.0;
+/// The scene's light in what the surface mirrors, for the sky it hides (`MIRROR_BOUNCE`; 0 untraced). The bounce went
+/// into the matte part only, of which a metal has none: under trees steel mirrored the gaps and nothing else, and was
+/// blue as enamel (the lead, 2 Jan 2027).
+/// ponytail: the light from all sides, not from the mirrored one; a ray a pixel (`room_mirror`) would know the side.
+var<private> gi_bounce_seen: vec3<f32> = vec3<f32>(0.0);
 /// GTAO's visibility at this pixel, as it was folded into `surface.occlusion` (1 until it is). The traced sky light
 /// takes it out again and holds the sky to the lesser of its own share and this, not to their product: the rays
 /// that measured the share met the occluders GTAO sees, and counting them twice blackened creases and crowns.
@@ -2203,6 +2211,7 @@ fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) ->
     let sky = open_sky * night_fill;
 //!endif
     let untraced = sky * surface.occlusion;
+    gi_bounce_seen = vec3<f32>(0.0);
     if traced.trust <= 0.0 {
         return untraced;
     }
@@ -2221,6 +2230,11 @@ fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) ->
     if GI_CONTACT_BOUNCE {
         bounce *= mix(1.0, traced.contact, 0.5);
         share *= mix(traced.contact, 1.0, smoothstep(0.1, 0.3, traced.sky));
+    }
+    if MIRROR_BOUNCE {
+        // A smooth thing in a dark room has it from its own ray (`room_mirror`).
+        let by_ray = select(0.0, saturate(1.0 - gi_sky_seen * 2.0) * (1.0 - smoothstep(0.15, 0.3, surface.roughness)), ROOM_MIRROR);
+        gi_bounce_seen = bounce * (traced.trust * (1.0 - by_ray));
     }
 //!if GROUND_BLEND
     var gathered = sky * mix(share, 1.0, ground_blend_open) + bounce;
@@ -2299,6 +2313,11 @@ fn evaluate_ibl_specular(surface: Surface) -> vec3<f32> {
     let specular = prefiltered * env_brdf_approx(surface.f0, surface.roughness, n_dot_v);
     let spec_ao  = specular_occlusion(n_dot_v, surface.occlusion, surface.roughness);
 
+    if MIRROR_BOUNCE {
+        // The caller puts in the sky's intensity, which the scene's own light does not take.
+        return specular * spec_ao * gi_sky_seen + gi_bounce_seen / max(light.ibl_intensity, 1.0e-6)
+            * env_brdf_approx(surface.f0, surface.roughness, n_dot_v) * spec_ao;
+    }
     return specular * spec_ao * gi_sky_seen;
 }
 
@@ -2351,7 +2370,7 @@ fn evaluate_ibl_ms(surface: Surface, traced_diffuse: TracedLight) -> vec3<f32> {
         * (1.0 - surface.metallic);
 
     let spec_ao = specular_occlusion(n_dot_v, surface.occlusion, surface.roughness);
-    return fss_ess * radiance * light.ibl_intensity * spec_ao * gi_sky_seen
+    return fss_ess * (radiance * light.ibl_intensity * gi_sky_seen + gi_bounce_seen) * spec_ao
         + (fms_ems + k_d) * irradiance;
 }
 
