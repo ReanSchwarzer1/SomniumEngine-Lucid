@@ -877,6 +877,37 @@ fn fall_density(across: f32, seconds: f32, fallen: f32, now: f32, sheet: f32, pi
         + 0.15 * coarse + 0.16 * fine + 0.13 * drops;
 }
 
+/// Bubbles lying side by side: 1 on a bubble, 0 between them; each has its own size. Mean about 0.7.
+fn fall_bubbles(p: vec2<f32>) -> f32 {
+    let cell = vec2<i32>(floor(p));
+    var nearest = 9.0;
+    for (var k = 0; k < 9; k = k + 1) {
+        let at = cell + vec2<i32>(k % 3, k / 3) - vec2<i32>(1);
+        let h = shore_hash(at);
+        nearest = min(nearest, distance(vec2<f32>(at) + h, p) / (0.55 + 0.9 * fract(h.x * 7.13 + h.y * 3.71)));
+    }
+    return 1.0 - smoothstep(0.25, 0.85, nearest);
+}
+
+/// The fine foam of running water, bubbles of 2 to 10 cm that go with it (`parcel`), drawn long by its speed; 0..1. An
+/// octave finer than a pixel is its mean. It goes 4 cm between two frames at 60: the finest is longer than that, or it
+/// would flicker in place instead of running.
+fn fall_foam(across: f32, parcel: f32, pixel: f32) -> f32 {
+    let octave = vec3<f32>(14.0, 31.0, 64.0);               // bubbles a metre
+    let seen = vec3<f32>(1.0) - smoothstep(vec3<f32>(0.35), vec3<f32>(1.0), pixel * octave);
+    let along = parcel * 2.6 * vec3<f32>(0.55, 0.42, 0.26) * octave;
+    let slow = shore_noise(vec2<f32>(across * 3.1 + 4.0, parcel * 6.0)) - 0.5;
+    var fine = vec3<f32>(0.7);
+    fine.x = fall_bubbles(vec2<f32>(across * octave.x + slow, along.x));
+    if seen.y > 0.0 {
+        fine.y = fall_bubbles(vec2<f32>(across * octave.y + 3.0 * slow, along.y + 9.0));
+    }
+    if seen.z > 0.0 {
+        fine.z = fall_bubbles(vec2<f32>(across * octave.z, along.z + 5.0));
+    }
+    return dot(mix(vec3<f32>(0.7), fine, seen), vec3<f32>(0.30, 0.38, 0.32));
+}
+
 /// The white water where a fall strikes a pool: cells that well up and are carried off, 0..1. `strength` comes with the mesh.
 fn fall_boil(ground: vec2<f32>, strength: f32) -> f32 {
     if strength < 0.01 {
@@ -928,7 +959,15 @@ fn fall_surface(input: VertexOutput, pixel: f32, axes: mat2x3<f32>) -> vec4<f32>
             clamp(0.55 * body * smoothstep(0.20, 0.78, n + 0.20 * body), 0.0, 1.0) * soft * near_eye);
     }
 
-    let d = fall_density(across, seconds, fallen, now, sheet, pixel);
+    let parcel = seconds - now;
+    let bent = across + 0.26 * sin(parcel * 2.3 + across * 1.7 + sheet) + 0.11 * sin(parcel * 5.9 - across * 3.1);
+    // Near by, white water is foam: without its bubbles the white of a brook read as smooth swooshes of paint.
+    let close = 1.0 - smoothstep(0.45, 1.3, pixel * 31.0);
+    var fine = 0.7;
+    if close > 0.0 {
+        fine = fall_foam(bent, parcel, pixel);
+    }
+    let d = fall_density(across, seconds, fallen, now, sheet, pixel) + (fine - 0.7) * 0.22 * close;
     let step = max(0.14, pixel);
     let aside = fall_density(across + step, seconds, fallen, now, sheet, pixel);
     // Whole at the lip, torn into strands as it falls; the edges tear first and each later sheet is thinner.
@@ -945,23 +984,25 @@ fn fall_surface(input: VertexOutput, pixel: f32, axes: mat2x3<f32>) -> vec4<f32>
     // `grown` (the mesh says it: 0 where the sheet begins, 1 from 1.6 m before the lip): until then the brook's own
     // surface is the water and this sheet only carries its foam, so no seam crosses the stream.
     let grown = clamp(1.0 + min(fallen, 0.0) * 5.0, 0.0, 1.0);
-    let parcel = seconds - now;
-    let bent = across + 0.26 * sin(parcel * 2.3 + across * 1.7 + sheet) + 0.11 * sin(parcel * 5.9 - across * 3.1);
     let run = 0.55 * shore_noise(vec2<f32>(bent * 2.3 + sheet * 3.0, parcel * 1.7)) + 0.45 * shore_noise(vec2<f32>(bent * 6.7, parcel * 4.3));
     let patches = shore_noise(vec2<f32>(across * 0.55 + 7.0, parcel * 0.8 + sheet));
-    let white_run = before * smoothstep(0.50, 0.74, run + 0.34 * (patches - 0.5)) * smoothstep(0.0, 0.3, grown) * mix(0.55, 1.0, grown);
+    let amount = run + 0.34 * (patches - 0.5);
+    let body = smoothstep(0.44, 0.80, amount);
+    let foamed = smoothstep(0.66 - 0.62 * body, 0.90 - 0.50 * body, fine + 0.30 * body) * smoothstep(0.38, 0.52, amount);
+    let white_run = before * mix(smoothstep(0.50, 0.74, amount), foamed, close) * smoothstep(0.0, 0.3, grown) * mix(0.55, 1.0, grown);
     // The first metres are still clear water: dark and glassy, white only where it is already torn.
     let clear = (1.0 - smoothstep(0.3, 3.4, fallen + 4.0 * (d - 0.42) * smoothstep(0.0, 2.0, fallen))) * (1.0 - 0.7 * edge) * (1.0 - 0.85 * white_run);
     let n = normalize(flat_normal + vec3<f32>(0.0, 0.22, 0.0) - side * clamp((aside - d) / step * 0.45, -0.8, 0.8) * (1.0 - 0.85 * clear) + side * before * (run - 0.5) * 0.7);
     let lit_side = clamp((dot(n, sun_l) + 0.40) / 1.40, 0.0, 1.0);
     let moon_side = clamp((dot(n, moon_l) + 0.40) / 1.40, 0.0, 1.0);
     let through = hg_phase(0.55, dot(-v, sun_l)) * (1.0 - 0.5 * thick);
-    let foam = white * mix(0.30, 1.0, smoothstep(0.34, 0.72, max(d, white_run))) * mix(0.72, 1.0, thick)
+    let foam = white * mix(0.30, 1.0, smoothstep(0.34, 0.72, max(d, white_run))) * mix(0.72, 1.0, thick) * mix(1.0, min(0.50 + 0.66 * fine, 1.05), close)
         * (sky * 0.85 + (sun * (lit_side + 1.6 * through) + moon * moon_side) / PI);
     let mirrored = textureSampleLevel(env_cube, env_sampler, reflect(-v, n), 1.5).rgb * light.ibl_intensity;
     let glass = mix(vec3<f32>(0.042, 0.082, 0.076), vec3<f32>(0.034, 0.058, 0.056), before) * (sky + sun * lit_side / PI)
         + mirrored * mix(1.0, 0.30, before) * environment_fresnel(max(abs(dot(n, v)), 0.05), 0.15)
-        + direct_specular(n, v, sun_l, sun, 0.16);
+        // A brook is one facet a station: at 0.16 a single one that faced the sun right was a square of glitter.
+        + direct_specular(n, v, sun_l, sun, mix(0.16, 0.38, before));
     alpha = max(max(alpha, clear * mix(0.66, 0.93, before) * (1.0 - edge)) * smoothstep(0.35, 1.0, grown), white_run * (1.0 - edge));
     // From under it nobody sees a brook: the run-up over the lip showed its underside against the sky, a curl of glass.
     alpha *= 1.0 - (1.0 - smoothstep(0.0, 0.15, fallen)) * (1.0 - smoothstep(-0.03, 0.02, v.y));
