@@ -161,14 +161,16 @@ fn a_quick_turn_leaves_no_print_of_his_hand_on_the_road() {
         }
         println!("turned {turn}: {seen} texels of road, {stained} stained, worst {worst:.3}, {bare} with nothing to go on");
         assert!(seen > 5000 && stained == 0, "{turn}: {stained} of {seen} stained, worst {worst}");
-        assert!(bare * 20 < seen, "{turn}: {bare} of {seen} start from one frame's rays");
+        assert!(bare * 1000 < seen, "{turn}: {bare} of {seen} start from their own rays alone: the open sky stood in");
     }
 }
 
 #[test]
 #[ignore = "Requires a graphics adapter; run for changes to gi_accumulate.wgsl"]
 fn his_hand_moving_over_the_road_takes_none_of_its_light() {
-    let (light, _, _) = after(0.0, 14);
+    let (light, frames, _) = after(0.0, 14);
     let wrong = (0..W * H).filter(|i| hand(i % W, i / W, 14) && (light[*i][0] - HAND[0]).abs() > 0.05).count();
     assert_eq!(wrong, 0, "texels of his hand wear the road's light");
+    let bare = (0..W * H).filter(|i| hand(i % W, i / W, 14) && frames[*i][0] < 2.0).count();
+    assert_eq!(bare, 0, "texels of his hand start from their own rays alone: the blade flashed blue");
 }

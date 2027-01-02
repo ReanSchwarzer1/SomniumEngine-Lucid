@@ -2094,7 +2094,7 @@ struct TracedLight {
     /// the far side sees of the sky, times what the leaf lets through. 0 on anything that is not a leaf.
     through: f32,
     /// The sky's share the settled texels round the pixel found, whatever surface they lie on: what the untraced
-    /// fallback is held under. 1 where none has settled.
+    /// fallback is held under. 1 where nothing was traced.
     around: f32,
 }
 
@@ -2137,7 +2137,6 @@ fn gi_upsample(pixel: vec2<f32>, dist: f32, contact: f32, leaf: f32) -> TracedLi
     // each frame, it never settles, and the fallback was the whole sky, 8 m under ground too: a row of blue dots
     // along the post (oldland's vault, 2 Jan 2027). Its settled neighbours know how much sky there is.
     var near_sky = vec2<f32>(0.0);
-    var most = 0.0;
     for (var k = 0; k < 4; k = k + 1) {
         let d = vec2<i32>(k & 1, k >> 1);
         let at = clamp(g0 + d, vec2<i32>(0), gdims - 1);
@@ -2156,7 +2155,6 @@ fn gi_upsample(pixel: vec2<f32>, dist: f32, contact: f32, leaf: f32) -> TracedLi
         wsum += w;
         let settled = saturate(age / GI_SETTLED_FRAMES);
         near_sky += sums.xy * (settled * settled);
-        most = max(most, settled);
     }
     if wsum <= 0.0 {
         return untraced_light();
@@ -2166,7 +2164,8 @@ fn gi_upsample(pixel: vec2<f32>, dist: f32, contact: f32, leaf: f32) -> TracedLi
     let share = select(1.0, saturate(sky.x / max(sky.y, 1.0e-6)), sky.y > 1.0e-6);
     // The far side's sums are there only on a leaf; without them nothing comes through.
     let far_side = select(0.0, sky.z / max(sky.w, 1.0e-6), sky.w > 1.0e-6);
-    let around = mix(1.0, saturate(near_sky.x / max(near_sky.y, 1.0e-6)), select(0.0, most, near_sky.y > 1.0e-6));
+    // Where none has settled, by what this frame's rays found: a guess, but the open sky is no guess under a tree.
+    let around = select(1.0, saturate(near_sky.x / max(near_sky.y, 1.0e-6)), near_sky.y > 1.0e-6);
     return TracedLight(bounce / wsum, share, saturate(frames / wsum / GI_SETTLED_FRAMES), contact, leaf * far_side, around);
 }
 

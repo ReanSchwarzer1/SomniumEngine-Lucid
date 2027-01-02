@@ -16,8 +16,8 @@
 // A place with no history of its own (a silhouette texel that traced the far side last frame, ground a trunk has just
 // uncovered, the edge the camera is turning towards) borrows: first from the texels beside where it was that lie in
 // the same region of space, then from that region further out, then from whatever stood there unless it hid the place
-// from much nearer, credited with a few frames only so its own rays soon outweigh the loan. What is left with nothing says so in its frame count, and the shading pass leans on its smooth
-// fallback there rather than show one frame's rays.
+// from much nearer, credited with a few frames only so its own rays soon outweigh the loan. What is left with nothing asks this frame's rays from far round it, and its frame count says how
+// many answered: the shading pass leans on its fallback for the rest.
 //
 // The bounce is bounded before it is averaged, by the two rules `gi_despeckle.wgsl` held (this is that pass, grown):
 // no texel may exceed SPECK_RATIO times the second brightest of its same-surface neighbourhood, nor FIREFLY_RATIO
@@ -349,6 +349,31 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
                 bounce = mix(bounce, old_bounce / weight, keep_bounce);
             }
         }
+    }
+
+    if frames <= 0.0 {
+        // Nobody knew this place: the middle of what his arm hid, his blade where nothing of him was. The open sky that
+        // stood in lay as pale squares on shaded ground and flashed blue along the blade (the yard, 2 Jan 2027). This
+        // frame's rays round it know better, three rings of eight on the same region and the same body.
+        let mine = textureLoad(gi_in, g, 0).a < 0.0;
+        var sum_bounce = bounce * sky_n;
+        var sum_sky = sky * sky_n;
+        for (var k = 0; k < 24; k = k + 1) {
+            let angle = 0.7853982 * (f32(k % 8) + f32(k / 8) / 3.0);
+            let at = g + vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * f32(3u << u32(k / 8))));
+            if any(at < vec2<i32>(0)) || any(at >= dims) {
+                continue;
+            }
+            let t = textureLoad(gi_in, at, 0);
+            if (t.a < 0.0) == mine && same_region(c.a, abs(t.a)) {
+                sum_bounce += t.rgb * min(1.0, ceiling / max(accumulate_luma(t.rgb), 1.0e-6));
+                sum_sky += textureLoad(sky_in, at, 0);
+                sky_n += 1.0;
+            }
+        }
+        bounce = sum_bounce / sky_n;
+        sky = sum_sky / sky_n;
+        frames = min(sky_n * 0.25, BORROWED_FRAMES);
     }
 
     textureStore(gi_out, g, 0, vec4<f32>(bounce, c.a));
