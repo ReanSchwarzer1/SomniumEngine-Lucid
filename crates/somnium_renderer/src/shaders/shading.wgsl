@@ -2514,6 +2514,12 @@ fn blocker_search(
     return blocker_sum / blocker_count;
 }
 
+/// Whether it is the player's own body (`FIRST_PERSON`). It is in no traced scene, so only its own shadow in the nearest
+/// cascade shades it, and the epsilon that is right for the ground (5 cm) let the sun through between his fingers.
+var<private> cascade_receiver_own: bool = false;
+/// Metres of that epsilon on him: two texels of the nearest cascade. `body_march` has what is nearer.
+const OWN_SHADOW_BIAS_M: f32 = 0.012;
+
 //!if CASCADE_SUN
 /// How many taps look for a caster above a point (the first on the point itself), and how many weigh its shadow
 /// (`cascade_penumbra_shadow`).
@@ -2690,7 +2696,8 @@ fn sample_shadow_cascade(
 //!if CASCADE_SUN
     var compare_depth = ndc.z - 0.0002;
     if light.shadow_bias_m > 0.0 {
-        compare_depth = ndc.z - min(max(light.shadow_bias_m, texel_world) / cascade_depth_metres(cascade), 0.0002);
+        let bias = select(light.shadow_bias_m, min(light.shadow_bias_m, OWN_SHADOW_BIAS_M), cascade_receiver_own);
+        compare_depth = ndc.z - min(max(bias, texel_world) / cascade_depth_metres(cascade), 0.0002);
     }
 //!else
     let compare_depth = ndc.z - 0.0002;
@@ -4447,6 +4454,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 //!endif
     var shadow_factor: f32;
+    cascade_receiver_own = instance._padding == FIRST_PERSON;
     if (cluster_params.shading_mode & 16u) != 0u {
         // Hybrid (Sunscar, 6 Nov 2026): the traced sun covers opaque casters (TLAS mask 0x1); the cascades hold only
         // what it does not: cut-out leaf and grass cards (alpha-tested in the shadow pass, so light dapples through
@@ -4465,7 +4473,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         shadow_factor *= mix(1.0, smoothstep(-0.05, 0.05, dot(grass_ground, normalize(light.direction))), grass_far);
     }
     var body_lit = 1.0;
-    if BODY_MARCH && (material.subsurface > 0.0 || (material.flags & 24u) != 0u) {
+    if BODY_MARCH && (material.subsurface > 0.0 || (material.flags & 24u) != 0u || cascade_receiver_own) {
         body_lit = body_march(hit_point, geo_normal, normalize(light.direction), view_depth, in.clip_pos.xy);
         // A lock lets a third of the light through: between two strands lies the hair's deep colour, never black.
         if (material.flags & 16u) != 0u { body_lit = mix(0.35, 1.0, body_lit); }

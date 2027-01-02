@@ -1326,7 +1326,9 @@ fn cascade_shadows_take_a_metric_epsilon_and_the_suns_penumbra_behind_switches()
     // The constant stays the default, and the metric epsilon never exceeds it.
     assert!(lookup.contains("var compare_depth = ndc.z - 0.0002;"));
     assert!(lookup.contains("if light.shadow_bias_m > 0.0 {"));
-    assert!(lookup.contains("min(max(light.shadow_bias_m, texel_world) / cascade_depth_metres(cascade), 0.0002)"));
+    assert!(lookup.contains("min(max(bias, texel_world) / cascade_depth_metres(cascade), 0.0002)"));
+    // The player's own body, which no ray sees, takes a smaller one: at 5 cm the sun shone between his fingers.
+    assert!(lookup.contains("select(light.shadow_bias_m, min(light.shadow_bias_m, OWN_SHADOW_BIAS_M), cascade_receiver_own)"));
     // A thin card lit from behind is sampled on its sun side, only with the metric epsilon.
     assert!(lookup.contains("let flip = light.shadow_bias_m > 0.0 && cascade_receiver_thin && sun_ward < 0.0;"));
     assert!(shading.contains("cascade_receiver_thin = (material.flags & 1u) != 0u;"));

@@ -28,10 +28,14 @@ const BASELINE: &[(&str, usize)] = &[
     ("crates/somnium_core/src/app.rs", 28),
     ("crates/somnium_core/src/app_authoring.rs", 1),
     ("crates/somnium_core/src/app_authoring_specialized.rs", 1),
-    ("crates/somnium_core/src/app_designer.rs", 1),
+    // 2 Jan 2027: the second is in a test (a_prop_loaded_from_a_scene_lights_its_parts).
+    ("crates/somnium_core/src/app_designer.rs", 2),
+    // 2 Jan 2027: the editor script's `select:#id`, once a command.
+    ("crates/somnium_core/src/app_editing.rs", 1),
     ("crates/somnium_core/src/authoring/transaction.rs", 3),
     ("crates/somnium_core/src/clipboard.rs", 7),
-    ("crates/somnium_core/src/editor_commands.rs", 12),
+    // 2 Jan 2027: 21 of them count entities in its tests, one is an undo.
+    ("crates/somnium_core/src/editor_commands.rs", 22),
     // 19 Oct 2026: not a world scan. The isometric pick reads the entity of the row it scores, inside a query over
     // the archetypes holding Interactable and WorldTransform. Per frame by design: 1.2 us for 400 interactables
     // from the two columns, against 15 us through iter_with plus a WorldTransform lookup for each.
