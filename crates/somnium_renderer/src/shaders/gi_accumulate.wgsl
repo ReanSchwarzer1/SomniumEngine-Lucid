@@ -127,6 +127,32 @@ fn texel_pixel(g: vec2<i32>) -> vec2<f32> {
     return (vec2<f32>(g) + 0.5) * max(acc.scale, 1.0);
 }
 
+/// This frame's rays from further round a place, on the same region and the same body: their sums and how many.
+struct Around {
+    bounce: vec3<f32>,
+    count: f32,
+    sky: vec4<f32>,
+}
+
+/// Rings `first` up to `end` of eight places each, 3, 6 and 12 texels out.
+fn rays_around(g: vec2<i32>, dims: vec2<i32>, dist: f32, mine: bool, ceiling: f32, first: i32, end: i32) -> Around {
+    var sum = Around(vec3<f32>(0.0), 0.0, vec4<f32>(0.0));
+    for (var k = first * 8; k < end * 8; k = k + 1) {
+        let angle = 0.7853982 * (f32(k % 8) + f32(k / 8) / 3.0);
+        let at = g + vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * f32(3u << u32(k / 8))));
+        if any(at < vec2<i32>(0)) || any(at >= dims) {
+            continue;
+        }
+        let t = textureLoad(gi_in, at, 0);
+        if (t.a < 0.0) == mine && same_region(dist, abs(t.a)) {
+            sum.bounce += t.rgb * min(1.0, ceiling / max(accumulate_luma(t.rgb), 1.0e-6));
+            sum.sky += textureLoad(sky_in, at, 0);
+            sum.count += 1.0;
+        }
+    }
+    return sum;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = vec2<i32>(textureDimensions(gi_in));
@@ -238,6 +264,14 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     bounce = bounce / f32(count);
     sky = sky / sky_n;
+    let mine = textureLoad(gi_in, g, 0).a < 0.0;
+    if mine {
+        // He keeps a quarter of a second only, and nine rays a frame then stood as blotches on his fingers: two rings more.
+        let more = rays_around(g, dims, c.a, mine, ceiling, 0, 2);
+        bounce = (bounce * sky_n + more.bounce) / (sky_n + more.count);
+        sky = (sky * sky_n + more.sky) / (sky_n + more.count);
+        sky_n += more.count;
+    }
     var frames = 0.0;
 
     // ── Last frame: the same place ─────────────────────────────────────────────────────────────────────────
@@ -247,7 +281,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ray = acc.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
         let before = normalize(ray.xyz / ray.w) * c.a + acc.camera_step;
         let clip = acc.prev_view_proj * vec4<f32>(before, 1.0);
-        let own = textureLoad(gi_in, g, 0).a < 0.0;
+        let own = mine;
         if own || clip.w > 1.0e-4 {
             let uv = select(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, texel_pixel(g) * acc.inv_resolution, own);
             let expected = select(length(before), c.a, own);
@@ -355,24 +389,10 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Nobody knew this place: the middle of what his arm hid, his blade where nothing of him was. The open sky that
         // stood in lay as pale squares on shaded ground and flashed blue along the blade (the yard, 2 Jan 2027). This
         // frame's rays round it know better, three rings of eight on the same region and the same body.
-        let mine = textureLoad(gi_in, g, 0).a < 0.0;
-        var sum_bounce = bounce * sky_n;
-        var sum_sky = sky * sky_n;
-        for (var k = 0; k < 24; k = k + 1) {
-            let angle = 0.7853982 * (f32(k % 8) + f32(k / 8) / 3.0);
-            let at = g + vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * f32(3u << u32(k / 8))));
-            if any(at < vec2<i32>(0)) || any(at >= dims) {
-                continue;
-            }
-            let t = textureLoad(gi_in, at, 0);
-            if (t.a < 0.0) == mine && same_region(c.a, abs(t.a)) {
-                sum_bounce += t.rgb * min(1.0, ceiling / max(accumulate_luma(t.rgb), 1.0e-6));
-                sum_sky += textureLoad(sky_in, at, 0);
-                sky_n += 1.0;
-            }
-        }
-        bounce = sum_bounce / sky_n;
-        sky = sum_sky / sky_n;
+        let more = rays_around(g, dims, c.a, mine, ceiling, select(0, 2, mine), 3);
+        bounce = (bounce * sky_n + more.bounce) / (sky_n + more.count);
+        sky = (sky * sky_n + more.sky) / (sky_n + more.count);
+        sky_n += more.count;
         frames = min(sky_n * 0.25, BORROWED_FRAMES);
     }
 

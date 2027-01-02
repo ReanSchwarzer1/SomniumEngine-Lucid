@@ -23,6 +23,8 @@ const SCALE: f32 = 2.0;
 const ROAD: [f32; 3] = [0.1, 0.1, 0.1];
 const HAND: [f32; 3] = [1.0, 0.45, 0.2];
 const REACH: f32 = 0.6;
+/// What one frame's rays may leave on his hand after its history, against its light: 0.0197 from nine places, 0.0123 with two rings more.
+const BLOTCH: f32 = 0.015;
 
 fn hand(x: usize, y: usize, aside: usize) -> bool {
     (110 + aside..150 + aside).contains(&x) && y >= 60
@@ -38,6 +40,11 @@ fn road(inv: Mat4, x: usize, y: usize) -> Option<f32> {
 
 /// One frame after a settled one: the eye turned by `turn` degrees, the hand slid `aside` texels. Out: bounce and frames.
 fn after(turn: f32, aside: usize) -> (Vec<[f32; 4]>, Vec<[f32; 4]>, Mat4) {
+    after_noise(turn, aside, false)
+}
+
+/// `noise`: each ray on his hand brings nothing or twice its share.
+fn after_noise(turn: f32, aside: usize, noise: bool) -> (Vec<[f32; 4]>, Vec<[f32; 4]>, Mat4) {
     let proj = Mat4::perspective_infinite_reverse_rh(55f32.to_radians(), W as f32 / H as f32, 0.1);
     let eye = |degrees: f32| {
         let a = degrees.to_radians();
@@ -52,7 +59,12 @@ fn after(turn: f32, aside: usize) -> (Vec<[f32; 4]>, Vec<[f32; 4]>, Mat4) {
                 (false, Some(d)) => [ROAD[0], ROAD[1], ROAD[2], d],
                 _ => [0.0; 4],
             };
-            light.push(texel(hand(x, y, aside), road(now.inverse(), x, y), -1.0));
+            let mut ray = texel(hand(x, y, aside), road(now.inverse(), x, y), -1.0);
+            if noise && hand(x, y, aside) {
+                let found = ((x * 7919 + y * 104_729) ^ (x * y * 31)) / 64 % 2;
+                (0..3).for_each(|i| ray[i] *= 2.0 * found as f32);
+            }
+            light.push(ray);
             sky.push([1.0, 1.0, 0.0, 0.0f32]);
             history[0].push(texel(hand(x, y, 0), road(before.inverse(), x, y), 1.0));
             history[1].push([1.0, 1.0, 0.0, 0.0]);
@@ -163,6 +175,17 @@ fn a_quick_turn_leaves_no_print_of_his_hand_on_the_road() {
         assert!(seen > 5000 && stained == 0, "{turn}: {stained} of {seen} stained, worst {worst}");
         assert!(bare * 1000 < seen, "{turn}: {bare} of {seen} start from their own rays alone: the open sky stood in");
     }
+}
+
+#[test]
+#[ignore = "Requires a graphics adapter; run for changes to gi_accumulate.wgsl"]
+fn a_frames_rays_leave_no_blotches_on_his_hand() {
+    let (light, _, _) = after_noise(0.0, 0, true);
+    let on: Vec<f32> = (0..W * H).filter(|i| hand(i % W, i / W, 0)).map(|i| light[i][0]).collect();
+    let mean = on.iter().sum::<f32>() / on.len() as f32;
+    let blotch = (on.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / on.len() as f32).sqrt() / mean;
+    println!("his hand: mean {mean:.3}, blotches {blotch:.4} of it");
+    assert!((mean - HAND[0]).abs() < 0.05 && blotch < BLOTCH, "mean {mean}, blotches {blotch}");
 }
 
 #[test]
