@@ -579,6 +579,7 @@ mod tests {
             grass_far: true,
             lamp_memory: 3,
             gi_second_bounce: 1.0,
+            gi_every: 2,
             lamp_soft: 0.1,
             local_exposure: 0.6,
             fog_traced_far: true,

@@ -196,7 +196,7 @@ mod real {
                 return Err(format!("no extension {no:?}"));
             }
             tracing::info!("DLSS: device extensions {extra:?}");
-            let opened = hal.open_with_callback(want.required_features, &want.required_limits, &want.memory_hints, Some(Box::new(move |mut args| {
+            let opened = hal.open_with_callback(want.required_features, &want.required_limits, &want.memory_hints, Some(Box::new(move |args| {
                 for e in extra {
                     // The older name of one that is on already may not stand beside it.
                     if !args.extensions.contains(&e) && !(e == c"VK_EXT_buffer_device_address" && args.extensions.contains(&c"VK_KHR_buffer_device_address")) {
