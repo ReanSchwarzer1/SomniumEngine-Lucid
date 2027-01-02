@@ -1416,6 +1416,8 @@ pub struct Engine<G: GameApp> {
     foliage_visit: Vec<usize>,
     /// `SOMNIUM_FOLIAGE_BATCHES=1`: the instance batches painted foliage is drawn with (`foliage_batches.rs`).
     foliage_batches: crate::foliage_batches::FoliageBatches,
+    /// Each terrain's foliage part lists, kept while nothing they are made from changes.
+    foliage_tables: std::collections::HashMap<u32, crate::foliage_batches::FoliageTables>,
     /// `SOMNIUM_TREE_HIER=1`: the kinds with a cooked tree hierarchy (`tree_hier.rs`), read on first use.
     tree_hier: Option<std::collections::BTreeMap<u16, crate::tree_hier::HierKind>>,
     /// `SOMNIUM_TREE_PATCH`: the forest patches not yet with the tree renderer, by index; read on first use.
@@ -2132,6 +2134,7 @@ impl<G: GameApp + 'static> Engine<G> {
             foliage_grids: std::collections::HashMap::new(),
             foliage_visit: Vec::new(),
             foliage_batches: Default::default(),
+            foliage_tables: Default::default(),
             tree_hier: None,
             tree_patches: None,
             prop_sets: Default::default(),
@@ -9951,13 +9954,17 @@ impl<G: GameApp> Engine<G> {
             self.foliage_batches.begin_frame();
             self.cover_batches.begin_frame();
         }
+        // Milliseconds of this frame in the kinds' tables, the painted cells, the cover's growing and its cells.
+        let mut spent = [0.0f32; 4];
+        let stamp = self.foliage_stamp();
+        // A terrain gone this frame is not put back.
+        let mut kept_tables = std::mem::take(&mut self.foliage_tables);
 
         // Per ground set: how far its cover reaches, and (with a shadow distance) the parts its cover draws. Tiles share
         // them; made for each of a world's loaded tiles, with 1,142 cover kinds, they were 6-7 ms a frame (Sunscar,
         // 31 Dec 2026).
         let mut cover_reach: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
-        let mut cover_parts: std::collections::HashMap<(String, u32), Vec<Option<Vec<somnium_renderer::instance_batch::BatchPart>>>> =
-            std::collections::HashMap::new();
+        let mut cover_parts: std::collections::HashMap<(String, u32), crate::foliage_batches::CoverParts> = std::collections::HashMap::new();
         for (
             terrain_id,
             model,
@@ -9971,6 +9978,7 @@ impl<G: GameApp> Engine<G> {
             layer_set,
         ) in terrains
         {
+            let tabling = std::time::Instant::now();
             // Which palette entries this terrain actually uses, so nothing is
             // loaded for a kind that has never been painted. Kept by the
             // terrain's grid, which rebuilds only when its foliage changes.
@@ -9987,6 +9995,11 @@ impl<G: GameApp> Engine<G> {
             // Kinds generated round the camera need their meshes as painted ones do: the ones this terrain's ground
             // set grows. Every cover kind was loaded for every terrain: Sunscar has 1,142, Monargent's ground grows
             // 707 of them, and the rest were part of a minute of half-second frames after a start (11 Nov 2026).
+            let mut tables = kept_tables.remove(&terrain_id).unwrap_or_default();
+            if tables.layer_set.as_ref() != Some(&layer_set) {
+                tables = Default::default();
+                tables.layer_set = Some(layer_set.clone());
+            }
             // Once a frame for each ground set, not once a tile.
             if !cover_reach.contains_key(&layer_set) {
                 let grown: Vec<(u16, f32)> = self
@@ -10026,36 +10039,46 @@ impl<G: GameApp> Engine<G> {
             // exactly as before. One slot per id up to the palette's last: no
             // kind past it has a mesh.
             let span = self.project_foliage.keys().next_back().map_or(0, |&k| usize::from(k) + 1).max(FOLIAGE_PALETTE.len());
-            let mut kind_cull = vec![cull_sq; span];
-            let mut kind_shadow = vec![shadow_sq; span];
-            let mut kind_lod = vec![f32::INFINITY; span];
-            let mut kind_impostor = vec![f32::INFINITY; span];
-            let mut kind_reach = vec![cull_distance; span];
-            // A kind that grows on others (mistletoe on its trees) waits while one of them is refused or still read.
-            let mut kind_unhosted = vec![false; span];
-            for (kind, entry) in &self.project_foliage {
-                let k = *kind as usize;
-                kind_unhosted[k] = entry.hosts.is_some() && !self.hosts_drawn(*kind);
-                // Ground cover draws as far as it is generated unless told otherwise.
-                if let Some(d) = entry.draw_distance.or(entry.ground_cover.as_ref().map(|g| g.radius)) {
-                    (kind_cull[k], kind_reach[k]) = (d * d, d);
-                }
-                if let Some(s) = entry.shadow_distance {
-                    kind_shadow[k] = s * s;
-                }
-                if let Some(lod) = &entry.lod {
-                    kind_lod[k] = lod.distance * lod.distance;
-                }
-                if let Some(impostor) = &entry.impostor {
-                    kind_impostor[k] = impostor.distance * impostor.distance;
+            let painted_batched = batched && lod_falloff.is_empty();
+            let key = crate::foliage_batches::TablesKey {
+                stamp,
+                distances: [cull_distance, shadow_distance, lod_distance, impostor_distance].map(f32::to_bits),
+                painted_batched,
+                kinds,
+            };
+            let kept = tables.key.as_ref() == Some(&key);
+            if !kept {
+                tables.cover = None;
+                tables.cull = vec![cull_sq; span];
+                tables.shadow = vec![shadow_sq; span];
+                tables.lod = vec![f32::INFINITY; span];
+                tables.impostor = vec![f32::INFINITY; span];
+                tables.reach = vec![cull_distance; span];
+                // A kind that grows on others (mistletoe on its trees) waits while one of them is refused or still read.
+                tables.unhosted = vec![false; span];
+                for (kind, entry) in &self.project_foliage {
+                    let k = *kind as usize;
+                    tables.unhosted[k] = entry.hosts.is_some() && !self.hosts_drawn(*kind);
+                    // Ground cover draws as far as it is generated unless told otherwise.
+                    if let Some(d) = entry.draw_distance.or(entry.ground_cover.as_ref().map(|g| g.radius)) {
+                        (tables.cull[k], tables.reach[k]) = (d * d, d);
+                    }
+                    if let Some(s) = entry.shadow_distance {
+                        tables.shadow[k] = s * s;
+                    }
+                    if let Some(lod) = &entry.lod {
+                        tables.lod[k] = lod.distance * lod.distance;
+                    }
+                    if let Some(impostor) = &entry.impostor {
+                        tables.impostor[k] = impostor.distance * impostor.distance;
+                    }
                 }
             }
             // `SOMNIUM_FOLIAGE_BATCHES=1`: this terrain's foliage as instance batches, one per ground cell and kind,
             // set as cells come within reach, and each copy's parts chosen by distance on the GPU
             // (`foliage_batches.rs`). Not with a falloff curve, which scales every copy every frame. The painted
             // instances then skip the per-instance loop below; anything else it draws still goes through it.
-            let painted_batched = batched && lod_falloff.is_empty();
-            if painted_batched {
+            if painted_batched && !kept {
                 let piece = |p: &FoliagePart| crate::foliage_batches::Piece {
                     vertex_offset: p.vertex_offset,
                     index_offset: p.index_offset,
@@ -10065,9 +10088,9 @@ impl<G: GameApp> Engine<G> {
                     is_leaf: p.is_leaf,
                 };
                 let mut parts: Vec<Option<Vec<somnium_renderer::instance_batch::BatchPart>>> = vec![None; span];
-                for &kind in kinds.iter().filter(|&&kind| usize::from(kind) < span) {
+                for &kind in key.kinds.iter().filter(|&&kind| usize::from(kind) < span) {
                     let k = kind as usize;
-                    let Some(Some(near)) = self.foliage_meshes.get(k).filter(|_| !kind_unhosted[k]) else {
+                    let Some(Some(near)) = self.foliage_meshes.get(k).filter(|_| !tables.unhosted[k]) else {
                         continue;
                     };
                     let near: Vec<_> = near.iter().map(piece).collect();
@@ -10088,7 +10111,7 @@ impl<G: GameApp> Engine<G> {
                             None,
                             None,
                             crate::foliage_batches::KindDistances {
-                                cull_sq: kind_cull[k],
+                                cull_sq: tables.cull[k],
                                 shadow_sq: 0.0,
                                 lod_sq: f32::INFINITY,
                                 impostor_sq: f32::INFINITY,
@@ -10102,7 +10125,7 @@ impl<G: GameApp> Engine<G> {
                         }
                         band
                     });
-                    if hier && kind_shadow[k] <= 0.0 {
+                    if hier && tables.shadow[k] <= 0.0 {
                         parts[k] = Some(far_band);
                         continue;
                     }
@@ -10113,29 +10136,38 @@ impl<G: GameApp> Engine<G> {
                         lod.as_deref(),
                         impostor.as_deref(),
                         crate::foliage_batches::KindDistances {
-                            cull_sq: if hier { kind_cull[k].min(kind_shadow[k]) } else { kind_cull[k] },
-                            shadow_sq: kind_shadow[k],
-                            lod_sq: kind_lod[k],
-                            impostor_sq: if hier { f32::INFINITY } else { kind_impostor[k] },
+                            cull_sq: if hier { tables.cull[k].min(tables.shadow[k]) } else { tables.cull[k] },
+                            shadow_sq: tables.shadow[k],
+                            lod_sq: tables.lod[k],
+                            impostor_sq: if hier { f32::INFINITY } else { tables.impostor[k] },
                             legacy_lod: lod_distance,
                             legacy_impostor: impostor_distance,
                         },
                     ));
                 }
+                tables.painted = parts;
+            }
+            spent[0] += tabling.elapsed().as_secs_f32() * 1000.0;
+            if painted_batched {
                 let since = std::time::Instant::now();
-                let copies = self.foliage_batches.terrain(
-                    terrain_id,
-                    t.edit_revision,
-                    &t.painted_foliage,
-                    model,
-                    camera_local,
-                    &parts,
-                );
-                slow_foliage_step(terrain_id, "painted batches", since);
+                let held = kept
+                    .then(|| self.foliage_batches.hold(terrain_id, t.edit_revision, t.painted_foliage.len(), model, camera_local))
+                    .flatten();
+                let copies = held.unwrap_or_else(|| {
+                    self.foliage_batches.terrain(
+                        terrain_id,
+                        t.edit_revision,
+                        &t.painted_foliage,
+                        model,
+                        camera_local,
+                        &tables.painted,
+                    )
+                });
+                spent[1] += slow_foliage_step(terrain_id, "painted batches", since);
                 counts.submitted_instances = counts.submitted_instances.saturating_add(copies);
             }
             // Only the ground cells within the farthest kind's reach are visited.
-            let reach_sq = kinds.iter().filter_map(|k| kind_cull.get(usize::from(*k))).fold(0.0_f32, |a, &b| a.max(b));
+            let reach_sq = key.kinds.iter().filter_map(|k| tables.cull.get(usize::from(*k))).fold(0.0_f32, |a, &b| a.max(b));
             let reach = if reach_sq >= f32::MAX { f32::INFINITY } else { reach_sq.sqrt() };
             self.foliage_visit.clear();
             if let Some(grid) = self.foliage_grids.get(&terrain_id).filter(|_| !painted_batched) {
@@ -10165,11 +10197,11 @@ impl<G: GameApp> Engine<G> {
                 None if !grows => {}
                 None => self.ground_cover.update(terrain_id, t, &self.project_foliage, focus_local, own_area),
             }
-            slow_foliage_step(terrain_id, "cover generate", since);
+            spent[2] += slow_foliage_step(terrain_id, "cover generate", since);
             // Batched, ground cover is one instanced batch per kind and cell (`CoverBatches`), not a draw per copy.
             if painted_batched && grows {
-                let shared = (layer_set.clone(), shadow_distance.to_bits());
-                if !cover_parts.contains_key(&shared) {
+                // Asked for once it grows something; tiles with the same ground and shadow distance share one list.
+                let cover = tables.cover.get_or_insert_with(|| cover_parts.entry((layer_set.clone(), shadow_distance.to_bits())).or_insert_with(|| {
                     let mut parts: Vec<Option<Vec<somnium_renderer::instance_batch::BatchPart>>> = vec![None; span];
                     // GPU grass draws the sward itself: the kinds it replaces are not drawn while it does.
                     let replaced: Vec<String> =
@@ -10207,7 +10239,7 @@ impl<G: GameApp> Engine<G> {
                             None,
                             crate::foliage_batches::KindDistances {
                                 cull_sq: f32::MAX,
-                                shadow_sq: kind_shadow[k],
+                                shadow_sq: tables.shadow[k],
                                 lod_sq: f32::INFINITY,
                                 impostor_sq: f32::INFINITY,
                                 legacy_lod: 0.0,
@@ -10215,18 +10247,23 @@ impl<G: GameApp> Engine<G> {
                             },
                         ));
                     }
-                    cover_parts.insert(shared.clone(), parts);
-                }
+                    std::sync::Arc::new(parts)
+                }).clone());
                 let since = std::time::Instant::now();
-                let copies = self.cover_batches.terrain(
-                    terrain_id,
-                    &self.ground_cover,
-                    &self.project_foliage,
-                    &cover_parts[&shared],
-                    model,
-                    focus_local,
-                );
-                slow_foliage_step(terrain_id, "cover batches", since);
+                let held = kept
+                    .then(|| self.cover_batches.hold(terrain_id, &self.ground_cover, model, focus_local))
+                    .flatten();
+                let copies = held.unwrap_or_else(|| {
+                    self.cover_batches.terrain(
+                        terrain_id,
+                        &self.ground_cover,
+                        &self.project_foliage,
+                        cover,
+                        model,
+                        focus_local,
+                    )
+                });
+                spent[3] += slow_foliage_step(terrain_id, "cover batches", since);
                 counts.submitted_instances = counts.submitted_instances.saturating_add(copies);
             }
             self.foliage_batch.clear();
@@ -10247,15 +10284,15 @@ impl<G: GameApp> Engine<G> {
                 let d = inst.position - if cover_rotation.is_some() { focus_local } else { camera_local };
                 // Horizontal distance: flying up should not make ground cover
                 // vanish out from under you.
-                if d.x * d.x + d.z * d.z > kind_cull[k] {
+                if d.x * d.x + d.z * d.z > tables.cull[k] {
                     counts.distance_culled = counts.distance_culled.saturating_add(1);
                     continue;
                 }
-                let Some(Some(parts)) = self.foliage_meshes.get(k).filter(|_| !kind_unhosted[k]) else {
+                let Some(Some(parts)) = self.foliage_meshes.get(k).filter(|_| !tables.unhosted[k]) else {
                     counts.unavailable_mesh = counts.unavailable_mesh.saturating_add(1);
                     continue;
                 };
-                let far_parts = if d.x * d.x + d.z * d.z > kind_lod[k] {
+                let far_parts = if d.x * d.x + d.z * d.z > tables.lod[k] {
                     self.foliage_lod_meshes[k].as_ref()
                 } else {
                     None
@@ -10272,10 +10309,10 @@ impl<G: GameApp> Engine<G> {
                 // multiply by one, so an unauthored foliage component cannot
                 // change even by a rounding error.
                 let horizontal_sq = d.x * d.x + d.z * d.z;
-                let scale = if lod_falloff.is_empty() || kind_reach[k] <= 0.0 {
+                let scale = if lod_falloff.is_empty() || tables.reach[k] <= 0.0 {
                     inst.scale
                 } else {
-                    inst.scale * lod_falloff.evaluate(horizontal_sq.sqrt() / kind_reach[k])
+                    inst.scale * lod_falloff.evaluate(horizontal_sq.sqrt() / tables.reach[k])
                 };
                 if scale <= 0.0 {
                     counts.scale_culled = counts.scale_culled.saturating_add(1);
@@ -10297,7 +10334,7 @@ impl<G: GameApp> Engine<G> {
                 // Horizontal, like the draw cull above and for the same
                 // reason: climbing a hill should not switch every shadow below
                 // you back on.
-                let casts = d.x * d.x + d.z * d.z <= kind_shadow[k];
+                let casts = d.x * d.x + d.z * d.z <= tables.shadow[k];
                 let dist = (d.x * d.x + d.z * d.z).sqrt();
                 // Three mesh LODs. The old "impostor" was an untextured ground
                 // plane rotated toward the camera — a black triangle that FSR
@@ -10376,9 +10413,15 @@ impl<G: GameApp> Engine<G> {
                     });
                 }
             }
+            tables.key = Some(key);
+            self.foliage_tables.insert(terrain_id, tables);
         }
         // Once a frame, and before the batches are set: a batch keeps out of the traced scene what is told here.
         if let Some(r) = self.renderer.as_mut() {
+            for (name, ms) in ["Plant tables", "Painted cells", "Cover grow", "Cover cells"].into_iter().zip(spent) {
+                r.profiler.cpu_add(name, ms);
+            }
+            r.profiler.cpu_begin("Plant marks");
             // Kinds kept out of the ray-traced scene (ground cover by default): their meshes still rasterise.
             // Kinds traced only near the camera (their shadow distance, or their own trace distance).
             for (kind, entry) in &self.project_foliage {
@@ -10405,6 +10448,7 @@ impl<G: GameApp> Engine<G> {
                     r.exclude_from_contact_shadows(part.vertex_offset);
                 }
             }
+            r.profiler.cpu_end();
         }
         if batched {
             self.foliage_batches.end_frame();
@@ -15719,9 +15763,10 @@ mod editing_host;
 include!("app_project_foliage.rs");
 
 /// Says which foliage step took a frame's time when one passes 20 ms (Sunscar's tile-arrival hitches, 30 Oct 2026).
-fn slow_foliage_step(terrain: u32, what: &str, since: std::time::Instant) {
+fn slow_foliage_step(terrain: u32, what: &str, since: std::time::Instant) -> f32 {
     let ms = since.elapsed().as_secs_f32() * 1000.0;
     if ms > 20.0 {
         tracing::warn!(terrain, step = what, ms, "slow foliage step");
     }
+    ms
 }

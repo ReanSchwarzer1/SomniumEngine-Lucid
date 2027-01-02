@@ -39,6 +39,9 @@ const GENERATE_MS_PER_FRAME: f32 = 2.0;
 /// Most time one terrain's plan spends reading cells' layers ([`Ground::layer_mask`]) in a frame, nearest first; the
 /// rest are read by the next frames' plans. A tile's first plan reads a thousand cells or more.
 const LAYER_READ_MS_PER_FRAME: f32 = 2.0;
+/// Most candidates of one cell tried in one go: a denser cell is made a slice a frame (7 Nov 2026: one lawn cell,
+/// 14,000 candidates, took 20-58 ms of a frame, past the generation time it could not stop inside).
+const CANDIDATES_PER_SLICE: u64 = 2048;
 /// Most copies of parts (slots) set in batches in one frame, nearest cells first (the rest wait a frame): a tile
 /// streaming in beside the player once set 100,000+ in one frame (40 MB of slots, a 350 ms frame).
 const SLOTS_SET_PER_FRAME: i64 = 48_000;
@@ -198,6 +201,12 @@ struct TerrainCover {
     plan_partial: bool,
     /// Plans made, for the slow-frame line and the tests.
     plans: u64,
+    /// The dense cell being made a slice at a time: its key, its next candidate and its copies so far.
+    building: Option<((u16, i32, i32), u64, Vec<Cover>)>,
+    /// How often the set of cells has changed.
+    changes: u64,
+    /// The palette (its place and length: it is read once) and ground set of the last plan.
+    planned_for: (usize, usize, String),
 }
 
 /// One generated instance: where it stands (its yaw and tilt as a painted one's) and its whole rotation.
@@ -245,6 +254,22 @@ impl GroundCover {
         origin: glam::Vec2,
         layer_set: &str,
     ) {
+        // All made round this cell, and nothing it is made from has changed: no kind is asked.
+        if let Some(cover) = self.terrains.get_mut(&terrain_id) {
+            let here = ((camera.x / CELL).floor() as i32, (camera.z / CELL).floor() as i32);
+            if cover.epoch != 0
+                && (cover.revision, cover.seed, cover.area) == (terrain.edit_revision(), seed_key, area)
+                && cover.plan_key.is_some_and(|(x, z, _)| (x, z) == here)
+                && !cover.plan_partial
+                && cover.plan_at == cover.plan.len()
+                && cover.building.is_none()
+                && (cover.planned_for.0, cover.planned_for.1) == (std::ptr::from_ref(palette) as usize, palette.len())
+                && cover.planned_for.2 == layer_set
+            {
+                cover.focus = camera;
+                return;
+            }
+        }
         let scale = density_scale();
         // Only the kinds this terrain's layer set grows (`GroundCoverRules::layer_sets`; unset grows everywhere).
         let kinds: Vec<(u16, &ProjectEntry, f32, f32, f32)> = palette
@@ -356,6 +381,7 @@ impl GroundCover {
             cover.plan = plan;
             cover.plan_at = 0;
             cover.plan_key = key;
+            cover.planned_for = (std::ptr::from_ref(palette) as usize, palette.len(), layer_set.to_owned());
             cover.plan_partial = partial;
             cover.plans += 1;
         }
@@ -379,14 +405,37 @@ impl GroundCover {
             if !made.is_empty() && generating.elapsed().as_secs_f32() * 1000.0 > GENERATE_MS_PER_FRAME {
                 break;
             }
-            done += 1;
             let (kind, entry, density, radius, inner) = kinds[i];
+            let key = (kind, cx, cz);
             // The plan is kept while the view walks its cell: a job the view has since left behind is not made.
             let d = cell_distance(cx, cz, camera);
-            if d > radius + CELL || inside_inner(d, inner) || cover.cells.contains_key(&(kind, cx, cz)) {
+            if d > radius + CELL || inside_inner(d, inner) || cover.cells.contains_key(&key) {
+                done += 1;
                 continue;
             }
-            made.push(((kind, cx, cz), generate(seed_key, terrain, kind, entry, density, cx, cz, area, origin)));
+            // A slice of the cell's candidates at a time: a dense cell carries on next frame where this one stopped.
+            let (from, mut copies) = match cover.building.take() {
+                Some((k, next, copies)) if k == key => (next, copies),
+                _ => (0, Vec::new()),
+            };
+            let next = generate_into(
+                &mut copies,
+                seed_key,
+                terrain,
+                kind,
+                entry,
+                density,
+                (cx, cz),
+                area,
+                origin,
+                from..from.saturating_add(CANDIDATES_PER_SLICE),
+            );
+            if let Some(next) = next {
+                cover.building = Some((key, next, copies));
+                break;
+            }
+            done += 1;
+            made.push((key, copies));
         }
         cover.plan_at += done;
         changed |= !made.is_empty();
@@ -395,6 +444,7 @@ impl GroundCover {
         cover.cells.extend(made);
         if changed {
             cover.flat_stale = true;
+            cover.changes += 1;
         }
         // A slow frame says where it went (the tile-arrival stalls, 31 Oct - 5 Nov).
         let total = started.elapsed();
@@ -515,6 +565,7 @@ fn keep_weight(terrain: &impl Ground, x: f32, z: f32, layer: u8, habitat: Option
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn generate(
     seed_key: u64,
     terrain: &impl Ground,
@@ -526,6 +577,26 @@ fn generate(
     area: Option<glam::Vec4>,
     origin: glam::Vec2,
 ) -> Vec<Cover> {
+    let mut out = Vec::new();
+    generate_into(&mut out, seed_key, terrain, kind, entry, density, (cx, cz), area, origin, 0..u64::MAX);
+    out
+}
+
+/// [`generate`]'s candidates in `slice` (those the cell has) onto `out`: `Some(next)` while the cell has more past it,
+/// so a dense cell can be made over several frames, each candidate as one pass makes it.
+#[allow(clippy::too_many_arguments)]
+fn generate_into(
+    out: &mut Vec<Cover>,
+    seed_key: u64,
+    terrain: &impl Ground,
+    kind: u16,
+    entry: &ProjectEntry,
+    density: f32,
+    (cx, cz): (i32, i32),
+    area: Option<glam::Vec4>,
+    origin: glam::Vec2,
+    slice: std::ops::Range<u64>,
+) -> Option<u64> {
     let b = &entry.brush;
     let [wx, wz] = terrain.world_size();
     let seed = cell_seed(seed_key, kind, cx, cz);
@@ -536,20 +607,22 @@ fn generate(
     let clump = entry.ground_cover.as_ref().and_then(|g| g.clump);
     let habitat = entry.ground_cover.as_ref().and_then(|g| g.habitat_layers.as_deref());
     let deepest = entry.ground_cover.as_ref().map_or(SWARD_WATER_DEPTH_M, |g| g.deepest_water());
-    let mut out = Vec::new();
-    // A cell with none of the kind's layer on a metre grid grows nothing: skip its candidates. A kind with a habitat
-    // grows wherever its own layer has any weight (the gate is on the habitat's sum, `keep_weight`).
-    let present_at = if habitat.is_some() { 1e-3 } else { least };
-    let present = (0..=16).any(|j| {
-        (0..=16).any(|i| {
-            let (x, z) = ((cx as f32 + i as f32 / 16.0) * CELL, (cz as f32 + j as f32 / 16.0) * CELL);
-            terrain.layer_weight(x.clamp(0.0, wx), z.clamp(0.0, wz), b.layer) >= present_at
-        })
-    });
-    if !present {
-        return out;
+    // A cell with none of the kind's layer on a metre grid grows nothing: skip its candidates (asked on the first slice).
+    // A kind with a habitat grows wherever its own layer has any weight (the gate is on the habitat's sum, `keep_weight`).
+    if slice.start == 0 {
+        let present_at = if habitat.is_some() { 1e-3 } else { least };
+        let present = (0..=16).any(|j| {
+            (0..=16).any(|i| {
+                let (x, z) = ((cx as f32 + i as f32 / 16.0) * CELL, (cz as f32 + j as f32 / 16.0) * CELL);
+                terrain.layer_weight(x.clamp(0.0, wx), z.clamp(0.0, wz), b.layer) >= present_at
+            })
+        });
+        if !present {
+            return None;
+        }
     }
-    for i in 0..count {
+    let end = slice.end.min(count);
+    for i in slice.start..end {
         let h = mix(seed ^ (i + 1).wrapping_mul(0xA24B_AED4_963E_E407));
         let (x, z) = ((cx as f32 + unit(h)) * CELL, (cz as f32 + unit(mix(h))) * CELL);
         if !(0.0..wx).contains(&x) || !(0.0..wz).contains(&z) || !area.is_none_or(|a| inside(a, x, z)) {
@@ -588,7 +661,7 @@ fn generate(
         }
         out.push(Cover { instance, rotation, rank: unit(mix(h ^ 5)) });
     }
-    out
+    (end < count).then_some(end)
 }
 
 /// How many copies of `kind` a square metre at a terrain-local point grows on average, by its rules: its density
@@ -722,12 +795,49 @@ pub(crate) fn drawn_scale(cover: &Cover, focus: Vec3, radius: f32, inner: f32) -
 #[derive(Default)]
 pub(crate) struct CoverBatches {
     /// Batch id -> (signature, frame last needed, copies).
-    live: HashMap<u64, (u64, u64, u32)>,
+    live: HashMap<u64, (u64, u64, u32), std::hash::BuildHasherDefault<IdHasher>>,
     frame: u64,
+    /// Batches of `live` needed this frame.
+    touched: usize,
+    /// Each terrain's last walk over its cells that left nothing waiting, and the terrains held by it this frame.
+    walks: HashMap<u32, Walk>,
+    held: Vec<u32>,
     /// Slots this frame may still set.
     budget: i64,
     pub set: Vec<(u64, InstanceBatch)>,
     pub remove: Vec<u64>,
+}
+
+/// What [`CoverBatches::terrain`] found, for [`CoverBatches::hold`].
+struct Walk {
+    /// The cover's epoch and changes, the terrain's place and where the cover grew round.
+    of: (u64, u64, Mat4, Vec3),
+    frame: u64,
+    batches: usize,
+    copies: u32,
+}
+
+/// How far the eye goes before a tile's cells are walked again, metres: a cell comes, goes, thins or turns to its next
+/// band that much late at most, far inside [`HANDOVER`].
+// ponytail: every tile is walked in the same frame then; stagger them if that frame shows.
+const WALK_AGAIN: f32 = 0.5;
+
+/// Hashes the engine's own ids by [`mix`]: the default hasher took most of the walk over a meadow's cells.
+#[derive(Default)]
+pub(crate) struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, word: u64) {
+        self.0 = mix(self.0 ^ word);
+    }
 }
 
 /// Namespace byte 0xF1, then 12 bits of terrain, 13 of kind (every project id) and 15 each of the cell's x and z.
@@ -746,9 +856,29 @@ fn fold(h: &mut u64, word: u32) {
 impl CoverBatches {
     pub(crate) fn begin_frame(&mut self) {
         self.frame += 1;
+        self.touched = 0;
+        self.held.clear();
         self.budget = SLOTS_SET_PER_FRAME;
         self.set.clear();
         self.remove.clear();
+    }
+
+    /// For a caller whose `parts` are those of the last call, the frame before: `Some` of the copies drawn while that
+    /// left nothing waiting, no cell has come or gone and `focus` is within [`WALK_AGAIN`]; the batches then stay.
+    pub(crate) fn hold(&mut self, terrain_id: u32, cover: &GroundCover, model: Mat4, focus: Vec3) -> Option<u32> {
+        let t = cover.terrains.get(&terrain_id)?;
+        let walk = self.walks.get_mut(&terrain_id)?;
+        let (epoch, changes, place, at) = walk.of;
+        if walk.frame + 1 != self.frame
+            || (epoch, changes, place) != (t.epoch, t.changes, model)
+            || at.distance_squared(focus) > WALK_AGAIN * WALK_AGAIN
+        {
+            return None;
+        }
+        walk.frame = self.frame;
+        self.touched += walk.batches;
+        self.held.push(terrain_id & 0xFFF);
+        Some(walk.copies)
     }
 
     /// One terrain's cells, round `focus` (terrain-local). `parts[kind]` is `None` while a kind's mesh is not loaded.
@@ -763,14 +893,8 @@ impl CoverBatches {
         focus: Vec3,
     ) -> u32 {
         let Some(t) = cover.terrains.get(&terrain_id) else { return 0 };
-        let mut cells: Vec<(f32, (u16, i32, i32), &Vec<Cover>)> = t
-            .cells
-            .iter()
-            .filter(|(_, cell)| !cell.is_empty())
-            .map(|(&key, cell)| (cell_distance(key.1, key.2, focus), key, cell))
-            .collect();
-        cells.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut copies = 0;
+        let (touched, mut waiting) = (self.touched, false);
         // What every cell's signature shares, hashed once a frame (the model) or once a kind (its rule and parts),
         // not once a cell: with a grass's mid and far bands out to 300 m a terrain holds tens of thousands of cells,
         // and each one looked its kind up in the palette and hashed 16 floats and its parts every frame.
@@ -778,10 +902,13 @@ impl CoverBatches {
         for v in model.to_cols_array() {
             fold(&mut frame_sig, v.to_bits());
         }
-        let mut per_kind: HashMap<u16, Option<(f32, f32, u64)>> = HashMap::new();
-        for (d, (kind, cx, cz), cell) in cells {
+        let mut per_kind: Vec<Option<Option<(f32, f32, u64)>>> = vec![None; parts.len()];
+        // The cells whose batch is not as it should be: only they take from the frame's budget, nearest first.
+        let mut stale = Vec::new();
+        for (&(kind, cx, cz), cell) in t.cells.iter().filter(|(_, cell)| !cell.is_empty()) {
+            let d = cell_distance(cx, cz, focus);
             let Some(Some(list)) = parts.get(usize::from(kind)) else { continue };
-            let Some((radius, inner, kind_sig)) = *per_kind.entry(kind).or_insert_with(|| {
+            let Some((radius, inner, kind_sig)) = *per_kind[usize::from(kind)].get_or_insert_with(|| {
                 palette.get(&kind).and_then(|e| e.ground_cover.as_ref()).map(|g| {
                     let mut h = frame_sig;
                     for p in list {
@@ -807,16 +934,30 @@ impl CoverBatches {
             fold(&mut sig, u32::from(casts));
             fold(&mut sig, fade.to_bits());
             let id = cover_batch_id(terrain_id, kind, cx, cz);
-            let live = self.live.get(&id).copied();
-            let n = match live {
-                Some((old, _, n)) if old == sig => n,
+            match self.live.get_mut(&id) {
+                Some((old, last, n)) if *old == sig => {
+                    *last = self.frame;
+                    self.touched += 1;
+                    copies += *n;
+                }
+                _ => stale.push((d, id, sig, fade, casts, radius, inner, list, cell)),
+            }
+        }
+        stale.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, id, sig, fade, casts, radius, inner, list, cell) in stale {
+            let n = match self.live.get(&id).copied() {
                 // Over this frame's budget: an old batch draws on until next frame, a new one waits for it.
                 Some((old, _, n)) if self.budget <= 0 => {
                     self.live.insert(id, (old, self.frame, n));
+                    self.touched += 1;
                     copies += n;
+                    waiting = true;
                     continue;
                 }
-                None if self.budget <= 0 => continue,
+                None if self.budget <= 0 => {
+                    waiting = true;
+                    continue;
+                }
                 _ => {
                     let placements: Vec<Mat4> = cell
                         .iter()
@@ -840,19 +981,31 @@ impl CoverBatches {
                 }
             };
             self.live.insert(id, (sig, self.frame, n));
+            self.touched += 1;
             copies += n;
+        }
+        if waiting {
+            self.walks.remove(&terrain_id);
+        } else {
+            let of = (t.epoch, t.changes, model, focus);
+            self.walks.insert(terrain_id, Walk { of, frame: self.frame, batches: self.touched - touched, copies });
         }
         copies
     }
 
     /// Every batch not needed this frame is removed.
     pub(crate) fn end_frame(&mut self) {
-        let (frame, remove) = (self.frame, &mut self.remove);
+        if self.touched == self.live.len() {
+            return;
+        }
+        let (frame, remove, held) = (self.frame, &mut self.remove, &self.held);
+        self.walks.retain(|_, walk| walk.frame == frame);
         self.live.retain(|&id, &mut (_, last, _)| {
-            if last != frame {
+            let keep = last == frame || held.contains(&((id >> 44) as u32 & 0xFFF));
+            if !keep {
                 remove.push(id);
             }
-            last == frame
+            keep
         });
     }
 }
@@ -1204,6 +1357,31 @@ mod tests {
         }), "and the cells past their reach dropped with it");
     }
 
+    #[test]
+    fn a_dense_cell_is_made_a_slice_a_frame_and_holds_what_one_pass_makes() {
+        let mut palette = grass();
+        palette.get_mut(&132).unwrap().ground_cover.as_mut().unwrap().density = 30.0;
+        let mut cover = GroundCover::default();
+        let ground = Plain { revision: 1 };
+        let camera = Vec3::new(64.0, 2.0, 64.0);
+        cover.update_seeded(3, 3, &ground, &palette, camera, None, glam::Vec2::ZERO, "");
+        assert!(cover.terrains[&3].building.is_some(), "7,680 candidates: the first cell takes more than a slice");
+        for _ in 0..2000 {
+            let t = &cover.terrains[&3];
+            if t.plan_at == t.plan.len() && t.building.is_none() {
+                break;
+            }
+            cover.update_seeded(3, 3, &ground, &palette, camera, None, glam::Vec2::ZERO, "");
+        }
+        let t = &cover.terrains[&3];
+        assert!(t.building.is_none() && t.cells.len() > 4);
+        for (&(kind, cx, cz), copies) in &t.cells {
+            let once = generate(3, &ground, kind, &palette[&kind], 30.0, cx, cz, None, glam::Vec2::ZERO);
+            assert_eq!(copies.len(), once.len(), "cell {cx},{cz}");
+            assert!(copies.iter().zip(&once).all(|(a, b)| a.instance.position == b.instance.position && a.rank == b.rank));
+        }
+    }
+
     fn grass() -> std::collections::BTreeMap<u16, ProjectEntry> {
         let entry: ProjectEntry = serde_json::from_value(serde_json::json!({
             "kind": 132, "name": "grass", "source": "g.gltf", "primitives": [0],
@@ -1397,9 +1575,28 @@ mod tests {
         let all: usize = cover.instances(1).len();
         assert!(copies > 0 && (copies as usize) < all, "{copies} of {all}: far cells thinned");
         assert!(batches.set.iter().all(|(id, b)| id >> 56 == 0xF1 && !b.placements.is_empty()));
+        // The batches hold every copy that draws, and no other.
+        let rule = palette[&132].ground_cover.as_ref().unwrap();
+        let draws = |c: &&Cover| drawn_scale(c, Vec3::new(64.0, 2.0, 64.0), rule.radius, rule.inner).is_some();
+        assert_eq!(copies as usize, cover.instances(1).iter().filter(draws).count());
         let first = batches.set.len();
         let slots: usize = batches.set.iter().map(|(_, b)| b.placements.len()).sum();
         assert!(slots as i64 <= SLOTS_SET_PER_FRAME + 10_000, "a frame's sets stay near its budget");
+        // Held while the eye stays within the step and no cell comes or goes, also when another terrain's batches go.
+        let eye = Vec3::new(64.0, 2.0, 64.0);
+        batches.begin_frame();
+        batches.live.insert(cover_batch_id(2, 132, 0, 0), (0, 0, 1));
+        assert_eq!(batches.hold(1, &cover, Mat4::IDENTITY, eye + Vec3::X * 0.4), Some(copies));
+        batches.end_frame();
+        assert!(batches.set.is_empty());
+        assert_eq!(batches.remove, [cover_batch_id(2, 132, 0, 0)]);
+        batches.begin_frame();
+        assert_eq!(batches.hold(1, &cover, Mat4::IDENTITY, eye + Vec3::X * 0.6), None, "the eye went on");
+        cover.terrains.get_mut(&1).unwrap().changes += 1;
+        assert_eq!(batches.hold(1, &cover, Mat4::IDENTITY, eye), None, "a cell came or went");
+        cover.terrains.get_mut(&1).unwrap().changes -= 1;
+        batches.terrain(1, &cover, &palette, &parts, Mat4::IDENTITY, eye);
+        batches.end_frame();
         // The same frame again: nothing to send. Far away: everything removed.
         batches.begin_frame();
         batches.terrain(1, &cover, &palette, &parts, Mat4::IDENTITY, Vec3::new(64.0, 2.0, 64.0));
@@ -1408,6 +1605,8 @@ mod tests {
         batches.begin_frame();
         batches.end_frame();
         assert_eq!(batches.remove.len(), first);
+        batches.begin_frame();
+        assert_eq!(batches.hold(1, &cover, Mat4::IDENTITY, eye), None, "its batches are gone");
         // Cell ids never collide across kind, terrain or cell.
         assert_ne!(cover_batch_id(1, 200, 3, 4), cover_batch_id(1, 200, 4, 3));
         assert_ne!(cover_batch_id(1, 200, 3, 4), cover_batch_id(2, 200, 3, 4));

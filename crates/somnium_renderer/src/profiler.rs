@@ -662,7 +662,17 @@ impl GpuProfiler {
         let Some((name, t0, depth)) = self.cpu_open.pop() else {
             return;
         };
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.cpu_zone(name, depth, t0.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    /// A CPU zone timed elsewhere, inside the one open now: the sum of what one thing took in several places of a frame.
+    pub fn cpu_add(&mut self, name: &'static str, ms: f32) {
+        if self.enabled {
+            self.cpu_zone(name, u8::try_from(self.cpu_open.len()).unwrap_or(u8::MAX), ms);
+        }
+    }
+
+    fn cpu_zone(&mut self, name: &'static str, depth: u8, ms: f32) {
         let prev = self
             .cpu_results
             .iter()

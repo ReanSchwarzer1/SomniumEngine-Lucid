@@ -176,6 +176,16 @@ struct Cells {
     /// The snapped camera, the kinds' signatures folded, and the copies held, of the last frame that built every
     /// batch it wanted: a frame that finds the same has nothing to change, and keeps the batches without walking them.
     steady: Option<(Vec2, u64, u32)>,
+    /// Revision, copies and place of the last walk ([`FoliageBatches::hold`]).
+    base: u64,
+}
+
+fn base_of(revision: u64, copies: usize, model: Mat4) -> u64 {
+    let mut base = 0xcbf2_9ce4_8422_2325u64 ^ revision.rotate_left(13) ^ copies as u64;
+    for value in model.to_cols_array() {
+        mix(&mut base, value.to_bits());
+    }
+    base
 }
 
 impl Cells {
@@ -228,6 +238,38 @@ impl Cells {
         }
         (self.cells, self.order) = (cells, order);
     }
+}
+
+/// What a terrain's [`FoliageTables`] were made from, besides its ground layer set.
+#[derive(PartialEq)]
+pub(crate) struct TablesKey {
+    /// `Engine::foliage_stamp`.
+    pub stamp: u64,
+    /// The component's draw, shadow, LOD and impostor distances, as bits.
+    pub distances: [u32; 4],
+    pub painted_batched: bool,
+    /// The kinds painted on it.
+    pub kinds: Vec<u16>,
+}
+
+/// What each ground cover kind draws, by kind: one list for all tiles of one ground set.
+pub(crate) type CoverParts = std::sync::Arc<Vec<Option<Vec<BatchPart>>>>;
+
+/// One terrain's distances and part lists by kind (`App::submit_foliage`), kept from frame to frame. Six tiles of
+/// Sunscar's 1,142 kinds were half of the foliage pass's 5 ms when made anew every frame (22 Dec 2026).
+#[derive(Default)]
+pub(crate) struct FoliageTables {
+    pub layer_set: Option<String>,
+    pub key: Option<TablesKey>,
+    pub cull: Vec<f32>,
+    pub shadow: Vec<f32>,
+    pub lod: Vec<f32>,
+    pub impostor: Vec<f32>,
+    pub reach: Vec<f32>,
+    pub unhosted: Vec<bool>,
+    pub painted: Vec<Option<Vec<BatchPart>>>,
+    /// `None` until the tile lies near enough to grow any.
+    pub cover: Option<CoverParts>,
 }
 
 /// What one frame asks of the renderer.
@@ -319,6 +361,21 @@ impl FoliageBatches {
     /// changed), and keep the rest live. `parts[kind]` is `None` while a kind's mesh is not loaded, and a kind past
     /// its end is not drawn. Returns the copies its live batches hold.
     #[allow(clippy::too_many_arguments)]
+    /// For a caller whose part lists are those of the last call: if that one left nothing to do and the terrain, its
+    /// copies and the snapped camera are the same, its batches stay (`Some` of the copies they hold) and no list is read.
+    pub(crate) fn hold(&mut self, terrain: u32, revision: u64, copies: usize, model: Mat4, camera_local: glam::Vec3) -> Option<u32> {
+        let cells = self.cells.get(&terrain)?;
+        let (centre, _, held) = cells.steady?;
+        let here = (Vec2::new(camera_local.x, camera_local.z) / BAND_SNAP).round() * BAND_SNAP;
+        // A terrain without copies is steady wherever the camera is.
+        if cells.base != base_of(revision, copies, model) || (centre != here && !cells.order.is_empty()) {
+            return None;
+        }
+        self.seen.push(terrain);
+        self.steady.push(terrain);
+        Some(held)
+    }
+
     pub(crate) fn terrain(
         &mut self,
         terrain: u32,
@@ -337,10 +394,8 @@ impl FoliageBatches {
         let mut farthest = 0.0f32;
         let hier = |kind: usize| self.hier.get(kind).copied().unwrap_or(false);
         let tree_far = somnium_renderer::pass::tree::far_edge();
-        let mut base = 0xcbf2_9ce4_8422_2325u64 ^ revision.rotate_left(13) ^ instances.len() as u64;
-        for value in model.to_cols_array() {
-            mix(&mut base, value.to_bits());
-        }
+        let base = base_of(revision, instances.len(), model);
+        cells.base = base;
         for (kind, list) in parts.iter().enumerate() {
             let Some(list) = list else { continue };
             let r = if list.iter().any(|p| p.far == 0.0) {
@@ -366,6 +421,12 @@ impl FoliageBatches {
             signature[kind] = h;
         }
         if cells.order.is_empty() {
+            // The frame it empties its old batches are removed; from the next one it changes nothing.
+            let empty = Some((Vec2::ZERO, revision, 0));
+            if cells.steady == empty {
+                self.steady.push(terrain);
+            }
+            cells.steady = empty;
             return 0;
         }
         let centre = (Vec2::new(camera_local.x, camera_local.z) / BAND_SNAP).round() * BAND_SNAP;
@@ -540,6 +601,10 @@ impl FoliageBatches {
     /// End the frame: every live batch not needed this frame (out of reach, a terrain gone or back on the
     /// per-instance path) is removed.
     pub(crate) fn end_frame(&mut self) {
+        // Every terrain that had batches was here and changed nothing: none to remove, so none is walked.
+        if self.steady.len() == self.cells.len() && self.seen.len() == self.cells.len() {
+            return;
+        }
         let frame = self.frame;
         let (remove, remove_trees) = (&mut self.changes.remove, &mut self.changes.remove_trees);
         let steady = &self.steady;
@@ -737,6 +802,19 @@ mod tests {
         batches.begin_frame();
         let again = batches.terrain(1, 1, &instances, Mat4::IDENTITY, glam::Vec3::new(3.0, 0.0, -2.0), &parts);
         assert_eq!(batches.steady, vec![1]);
+        // A caller with the same lists need not have them read; another place, another number of copies or another edit does.
+        let eye = glam::Vec3::new(3.0, 0.0, -2.0);
+        assert_eq!(batches.hold(1, 2, instances.len(), Mat4::IDENTITY, eye), None);
+        assert_eq!(batches.hold(1, 1, instances.len() + 1, Mat4::IDENTITY, eye), None);
+        assert_eq!(batches.hold(1, 1, instances.len(), Mat4::from_translation(eye), eye), None);
+        assert_eq!(batches.hold(1, 1, instances.len(), Mat4::IDENTITY, eye * 20.0), None);
+        batches.end_frame();
+        batches.begin_frame();
+        assert_eq!(batches.hold(1, 1, instances.len(), Mat4::IDENTITY, eye), Some(first));
+        batches.end_frame();
+        assert!(batches.changes.set.is_empty() && batches.changes.remove.is_empty());
+        batches.begin_frame();
+        batches.terrain(1, 1, &instances, Mat4::IDENTITY, eye, &parts);
         batches.end_frame();
         assert_eq!(again, first);
         assert_eq!(batches.live.len(), live);

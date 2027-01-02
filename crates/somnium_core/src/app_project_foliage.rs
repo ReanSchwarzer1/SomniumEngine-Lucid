@@ -251,6 +251,40 @@ impl<G: GameApp> Engine<G> {
         (kind as usize) < FOLIAGE_PALETTE.len() || self.project_foliage.contains_key(&kind)
     }
 
+    /// Everything the terrains' foliage part lists ([`crate::foliage_batches::FoliageTables`]) are made from that is not a
+    /// terrain's own, folded: the kinds' uploaded meshes, the hosts still awaited, the kinds the tree renderer draws and
+    /// those GPU grass replaces. A few thousand words, read off the tables themselves so no writer has to say it changed.
+    fn foliage_stamp(&self) -> u64 {
+        use std::hash::Hasher;
+        let mut h = crate::ground_cover::IdHasher::default();
+        for meshes in [&self.foliage_meshes, &self.foliage_lod_meshes, &self.foliage_impostor_meshes] {
+            for (kind, parts) in meshes.iter().enumerate().filter_map(|(k, m)| Some((k, m.as_ref()?))) {
+                h.write_u64((kind as u64) << 32 | parts.len() as u64);
+                for p in parts {
+                    h.write_u64(u64::from(p.vertex_offset) << 32 | u64::from(p.index_offset));
+                    h.write_u64(u64::from(p.index_count) << 32 | u64::from(p.material_id));
+                }
+            }
+            h.write_u64(u64::MAX);
+        }
+        // What `hosts_drawn` reads. Failures only add up, so their number says them; while sources are being read, which
+        // changes from frame to frame, each kind is asked.
+        h.write_u64(self.foliage_failed.iter().filter(|&&failed| failed).count() as u64);
+        h.write_u64(self.palette_failed.len() as u64);
+        if !self.palette_reads.is_empty() {
+            for (kind, _) in self.project_foliage.iter().filter(|(_, e)| e.hosts.is_some()) {
+                h.write_u64(1 << 33 | u64::from(*kind) << 1 | u64::from(self.hosts_drawn(*kind)));
+            }
+        }
+        for (kind, _) in self.foliage_batches.hier.iter().enumerate().filter(|(_, on)| **on) {
+            h.write_u64(1 << 32 | kind as u64);
+        }
+        for name in self.renderer.as_ref().map_or(&[][..], |r| r.grass_replaces()) {
+            h.write(name.as_bytes());
+        }
+        h.finish()
+    }
+
     /// Whether a kind's hosts (`ProjectEntry::hosts`) let it draw this frame: none has failed and none is still
     /// being read. A kind without hosts always may.
     pub(super) fn hosts_drawn(&self, kind: u16) -> bool {
