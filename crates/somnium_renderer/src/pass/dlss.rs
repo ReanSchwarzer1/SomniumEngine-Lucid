@@ -282,6 +282,8 @@ mod real {
                 let feature = Self::raw(&mut making, |c| unsafe { self.make(c, i) })?;
                 queue.submit([making.finish()]);
                 self.feature = Some((feature, i.render, i.upscale));
+                // wgpu does not see NVIDIA's code write: a picture it holds for never written it wipes at its first reading.
+                encoder.clear_texture(i.output, &wgpu::ImageSubresourceRange::default());
                 reset = true;
             }
             let (feature, ..) = self.feature.expect("made above");
@@ -415,7 +417,7 @@ mod tests {
         how.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(how);
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })).expect("a card");
-        let want = wgpu::DeviceDescriptor { required_features: wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES, ..Default::default() };
+        let want = wgpu::DeviceDescriptor { required_features: wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | wgpu::Features::CLEAR_TEXTURE, ..Default::default() };
         let (device, queue) = unsafe { super::real::try_open(&adapter, &want) }.expect("opened for DLSS");
         let mut dlss = super::Dlss::new(&device).expect("DLSS starts");
         let (render, upscale) = ([1280, 720], [2560, 1440]);
@@ -434,6 +436,7 @@ mod tests {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * 1280), rows_per_image: None }, depth.size());
         for frame in 0..4 {
             let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.clear_texture(&motion, &wgpu::ImageSubresourceRange::default());
             dlss.record(&queue, &mut encoder, &super::Inputs {
                 color: &color, depth: &depth, motion: &motion, output: &output, jitter: [0.25, -0.25], render, upscale, frame_ms: 16.6, reset: frame == 0,
             }).expect("a picture");
