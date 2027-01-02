@@ -2508,7 +2508,8 @@ impl somnium_ecs::Component for ImportedMesh {}
 /// the whole pass is skipped when no `Transform`, `Parent` or `WorldTransform`
 /// was written since it last ran. The world says who was written (`World::written_since`): only those, where their own
 /// `Transform` is another one or somebody else wrote their `WorldTransform`, and what hangs on them are worked out and
-/// written again. A boat that bobs cost a city's 38,000 things 1.7 ms a frame (Sunscar, 2 Jan 2027).
+/// written again. A boat that bobs cost a city's 38,000 things 1.7 ms a frame (Sunscar, 2 Jan 2027). In a new order
+/// whatever hangs where it hung keeps what it had: each frame of a cell streaming in makes one.
 pub fn propagate_transforms(world: &mut World) {
     use somnium_ecs::ComponentId;
 
@@ -2527,22 +2528,32 @@ pub fn propagate_transforms(world: &mut World) {
         .wrapping_add(world.population_tick(ComponentId::of::<Transform>()));
     let own = world.written_since(watched[0], &mut cache.read_own);
     let foreign = world.written_since(watched[2], &mut cache.read_world);
-    let new_order = cache.hierarchy != Some(hierarchy);
-    if new_order {
+    let mut fresh: Vec<u32> = Vec::new();
+    if cache.hierarchy != Some(hierarchy) {
+        let before = std::mem::take(&mut cache);
         cache.rebuild(world);
         cache.hierarchy = Some(hierarchy);
+        (cache.read_own, cache.read_world) = (before.read_own, before.read_world);
+        cache.local.resize(cache.order.len(), None);
+        cache.world.resize(cache.order.len(), glam::Mat4::IDENTITY);
+        for i in 0..cache.order.len() {
+            let kept = before.place_of(cache.order[i].0).map(|at| at as usize);
+            match kept.filter(|&at| before.above(at) == cache.above(i)) {
+                Some(at) => (cache.local[i], cache.world[i]) = (before.local[at], before.world[at]),
+                None => fresh.push(i as u32),
+            }
+        }
     }
-    cache.local.resize(cache.order.len(), None);
-    cache.world.resize(cache.order.len(), glam::Mat4::IDENTITY);
 
     // Parents stand before children in the order, and a child is put behind again when its parent is worked out.
     let (all, mut due) = match (own, foreign) {
-        (Some(own), Some(foreign)) if !new_order => {
-            let mut due: Vec<u32> = own
-                .iter()
-                .filter_map(|e| cache.place_of(*e))
-                .filter(|&i| cache.local[i as usize].as_ref() != world.get::<Transform>(cache.order[i as usize].0))
-                .collect();
+        (Some(own), Some(foreign)) => {
+            let mut due = fresh;
+            due.extend(
+                own.iter()
+                    .filter_map(|e| cache.place_of(*e))
+                    .filter(|&i| cache.local[i as usize].as_ref() != world.get::<Transform>(cache.order[i as usize].0)),
+            );
             due.extend(foreign.iter().filter_map(|e| cache.place_of(*e)));
             due.sort_unstable();
             due.dedup();
@@ -2598,6 +2609,11 @@ impl TransformOrder {
     fn place_of(&self, entity: Entity) -> Option<u32> {
         let at = *self.place.get(entity.index() as usize)?;
         (self.order.get(at as usize)?.0 == entity).then_some(at)
+    }
+
+    /// What the one at `place` in the order hangs on.
+    fn above(&self, place: usize) -> Option<Entity> {
+        self.order.get(self.order[place].1 as usize).map(|above| above.0)
     }
 
     /// Roots are entities with a `Transform` and no live parent (no `Parent`,
@@ -2670,6 +2686,17 @@ mod propagate_tests {
     /// one its chain of parents gives, as if all had been worked out.
     #[test]
     fn only_what_was_written_is_worked_out_and_nothing_else_is_wrong() {
+        // A thing that stays where it was is not written again when another comes.
+        let mut world = World::new();
+        let stays = world.spawn((Transform::from_translation(Vec3::X),));
+        propagate_transforms(&mut world);
+        let mut read = None;
+        let id = somnium_ecs::ComponentId::of::<WorldTransform>();
+        let _ = world.written_since(id, &mut read);
+        let comes = world.spawn((Transform::from_translation(Vec3::Y), Parent { entity: stays }));
+        propagate_transforms(&mut world);
+        assert_eq!(world.written_since(id, &mut read), Some(vec![comes]));
+
         let mut world = World::new();
         let mut all: Vec<Entity> = Vec::new();
         let mut seed = 7_u32;
