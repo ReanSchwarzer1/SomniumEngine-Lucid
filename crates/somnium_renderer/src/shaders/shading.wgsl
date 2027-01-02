@@ -2070,11 +2070,14 @@ struct TracedLight {
     /// The sky's light that comes through a thin leaf from its far side, as a share of the open sky overhead: what
     /// the far side sees of the sky, times what the leaf lets through. 0 on anything that is not a leaf.
     through: f32,
+    /// The sky's share the settled texels round the pixel found, whatever surface they lie on: what the untraced
+    /// fallback is held under. 1 where none has settled.
+    around: f32,
 }
 
 /// No traced estimate: the sky under the surface's occlusion, as on a device without ray query.
 fn untraced_light() -> TracedLight {
-    return TracedLight(vec3<f32>(0.0), 1.0, 0.0, 1.0, 0.0);
+    return TracedLight(vec3<f32>(0.0), 1.0, 0.0, 1.0, 0.0, 1.0);
 }
 
 /// Frames in view after which a place's traced estimate stands alone. Under that it is a handful of rays, and what
@@ -2107,6 +2110,11 @@ fn gi_upsample(pixel: vec2<f32>, dist: f32, contact: f32, leaf: f32) -> TracedLi
     var sky = vec4<f32>(0.0);
     var frames = 0.0;
     var wsum = 0.0;
+    // Beside a thin post the jitter lets a texel see now the post, now the ground behind it: its memory starts anew
+    // each frame, it never settles, and the fallback was the whole sky, 8 m under ground too: a row of blue dots
+    // along the post (oldland's vault, 2 Jan 2027). Its settled neighbours know how much sky there is.
+    var near_sky = vec2<f32>(0.0);
+    var most = 0.0;
     for (var k = 0; k < 4; k = k + 1) {
         let d = vec2<i32>(k & 1, k >> 1);
         let at = clamp(g0 + d, vec2<i32>(0), gdims - 1);
@@ -2118,9 +2126,14 @@ fn gi_upsample(pixel: vec2<f32>, dist: f32, contact: f32, leaf: f32) -> TracedLi
         let wd = exp(-abs(t.a - dist) / (dist * 0.025 + 0.05));
         let w = (wb + 0.002) * (wd + 1.0e-4);
         bounce += t.rgb * w;
-        sky += textureLoad(restir_gi, at, 1, 0) * w;
-        frames += textureLoad(restir_gi, at, 2, 0).r * w;
+        let sums = textureLoad(restir_gi, at, 1, 0);
+        let age = textureLoad(restir_gi, at, 2, 0).r;
+        sky += sums * w;
+        frames += age * w;
         wsum += w;
+        let settled = saturate(age / GI_SETTLED_FRAMES);
+        near_sky += sums.xy * (settled * settled);
+        most = max(most, settled);
     }
     if wsum <= 0.0 {
         return untraced_light();
@@ -2130,7 +2143,8 @@ fn gi_upsample(pixel: vec2<f32>, dist: f32, contact: f32, leaf: f32) -> TracedLi
     let share = select(1.0, saturate(sky.x / max(sky.y, 1.0e-6)), sky.y > 1.0e-6);
     // The far side's sums are there only on a leaf; without them nothing comes through.
     let far_side = select(0.0, sky.z / max(sky.w, 1.0e-6), sky.w > 1.0e-6);
-    return TracedLight(bounce / wsum, share, saturate(frames / wsum / GI_SETTLED_FRAMES), contact, leaf * far_side);
+    let around = mix(1.0, saturate(near_sky.x / max(near_sky.y, 1.0e-6)), select(0.0, most, near_sky.y > 1.0e-6));
+    return TracedLight(bounce / wsum, share, saturate(frames / wsum / GI_SETTLED_FRAMES), contact, leaf * far_side, around);
 }
 
 /// The terrain bake's sky visibility at this pixel (1 off terrain). `surface.occlusion` carries it for the sky light;
@@ -2173,12 +2187,14 @@ fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) ->
         return untraced;
     }
     let fine = surface.occlusion / (max(screen_occlusion, 0.004) * max(baked_sky_vis, 0.05));
+    // `untraced` has the bake in it already, and the rays behind `around` met the same crowns.
+    let around = saturate(traced.around / max(baked_sky_vis, 0.05));
 //!if GROUND_BLEND
     // A blended mesh's band shades as the ground: its share of the sky, for the light it gathers and the sky it
     // reflects, opens toward the ground's (ground_blend.wgsl).
-    gi_sky_seen = mix(1.0, saturate(mix(traced.sky, 1.0, ground_blend_open) / max(baked_sky_vis, 0.05)), traced.trust);
+    gi_sky_seen = mix(around, saturate(mix(traced.sky, 1.0, ground_blend_open) / max(baked_sky_vis, 0.05)), traced.trust);
 //!else
-    gi_sky_seen = mix(1.0, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
+    gi_sky_seen = mix(around, saturate(traced.sky / max(baked_sky_vis, 0.05)), traced.trust);
 //!endif
     var bounce = traced.bounce;
     var share = min(traced.sky, traced.contact);
@@ -2195,7 +2211,7 @@ fn gathered_light(surface: Surface, traced: TracedLight, open_sky: vec3<f32>) ->
         gathered += textureSampleLevel(env_cube, env_sampler, vec3<f32>(0.0, 1.0, 0.0), ENV_MAX_MIP).rgb
             * (light.ibl_intensity * traced.through);
     }
-    return mix(untraced, gathered * fine, traced.trust);
+    return mix(untraced * around, gathered * fine, traced.trust);
 }
 
 fn evaluate_ibl_diffuse(surface: Surface, traced_diffuse: TracedLight) -> vec3<f32> {
@@ -4852,7 +4868,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let g = gi_upsample(ground_blend_pixel, ground_blend_dist, ground_blend_contact, 0.0);
             gi_texel = TracedLight(mix(gi_texel.bounce, g.bounce, ground_blend_w), mix(gi_texel.sky, g.sky, ground_blend_w),
                 mix(gi_texel.trust, g.trust, ground_blend_w), mix(gi_texel.contact, g.contact, ground_blend_w),
-                gi_texel.through);
+                gi_texel.through, mix(gi_texel.around, g.around, ground_blend_w));
         }
 //!endif
         // Skin has pores and down and throws no mirror's rim at its edge: the sky behind a cheek drew a bright line along

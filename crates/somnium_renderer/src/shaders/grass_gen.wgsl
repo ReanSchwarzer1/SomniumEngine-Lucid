@@ -459,7 +459,9 @@ fn grow(cell: u32, tile: GrassTile, k: u32, rank: f32) -> Grown {
         // From 8 m a tiller's leaves widen fully: the model counts a leaf's whole side, a grazing view sees under half.
         widen_cover = mix(widen_cover, 4.0, far_short);
     }
-    g.width = width * s * widen * widen_cover;
+    // No blade is widened past what a blade can be: 12 mm near by, 5 cm from 40 m. Four times a broad blade at a
+    // clearing's edge stood as a dark slab several centimetres wide (oldland's count, 2 Jan 2027).
+    g.width = min(width * s * widen * widen_cover, max(width * s * widen, mix(0.012, 0.05, smoothstep(12.0, 40.0, d))));
     g.facing = c_face + (unit(h5) - 0.5) * 3.7699;
     // Lodged and trodden places: where the small patches peak, most blades lie over, the same way. Only a sward tall
     // enough to fall over lodges: a grazed turf lying flat all but vanishes from a standing eye (fr_gk_2, 20 Nov: the
