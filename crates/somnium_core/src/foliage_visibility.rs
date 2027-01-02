@@ -107,13 +107,31 @@ pub fn draw_policy(
 pub struct ImportedDraws {
     owners: std::collections::HashMap<Entity, Option<Entity>, EntityHash>,
     verdicts: std::collections::HashMap<Entity, Option<bool>, EntityHash>,
+    /// The parents, foliage and entities `owners` was found in ([`World::change_signature`]).
+    owners_of: Option<u64>,
+    /// The last parent asked and its verdict: a building's parts stand one after another.
+    last: Option<(Entity, Option<bool>)>,
 }
 
 impl ImportedDraws {
     /// Forget last frame's owners and verdicts.
     pub fn begin_frame(&mut self) {
         self.owners.clear();
+        self.owners_of = None;
         self.verdicts.clear();
+        self.last = None;
+    }
+
+    /// [`Self::begin_frame`] that keeps the owners while no parent, foliage component or entity has changed since: a
+    /// city's thousands of parents were each walked to their root every frame.
+    pub fn begin_frame_of(&mut self, world: &World) {
+        let of = world.change_signature(&[ComponentId::of::<Parent>(), ComponentId::of::<FoliageComponent>()]);
+        if self.owners_of != Some(of) {
+            self.owners.clear();
+            self.owners_of = Some(of);
+        }
+        self.verdicts.clear();
+        self.last = None;
     }
 
     /// [`imported_draw`]'s verdict for `entity` this frame.
@@ -147,7 +165,14 @@ impl ImportedDraws {
         let parent = archetype
             .column_index(ComponentId::of::<Parent>())
             .map(|c| unsafe { archetype.column(c).get::<Parent>(row) }.entity);
-        self.verdict(world, entity, own, parent, camera)
+        if !own && let (Some(parent), Some((last, verdict))) = (parent, self.last) && last == parent {
+            return verdict;
+        }
+        let verdict = self.verdict(world, entity, own, parent, camera);
+        if !own && let Some(parent) = parent {
+            self.last = Some((parent, verdict));
+        }
+        verdict
     }
 
     fn verdict(&mut self, world: &World, entity: Entity, own: bool, parent: Option<Entity>, camera: Vec3) -> Option<bool> {
@@ -256,21 +281,28 @@ mod tests {
         let dangling = world.spawn((Transform::default(), Parent { entity: Entity::DANGLING }, ImportedMesh::default()));
         let all = [near_far, sibling, plain, under_off, part, own, orphan, dangling];
         let mut cache = ImportedDraws::default();
-        for camera in [Vec3::ZERO, Vec3::new(50.0, 3.0, 0.0), Vec3::new(45.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 400.0)] {
+        let mut kept = ImportedDraws::default();
+        let cameras = [Vec3::ZERO, Vec3::new(50.0, 3.0, 0.0), Vec3::new(45.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 400.0)];
+        for (round, camera) in cameras.into_iter().chain(cameras).enumerate() {
+            if round == cameras.len() {
+                // The kept owners must not outlive what they were found in.
+                world.get_mut::<FoliageComponent>(off_root).unwrap().enabled = true;
+                world.get_mut::<Parent>(level).unwrap().entity = near_far_root;
+            }
             cache.begin_frame();
             for entity in all {
                 assert_eq!(cache.draw(&world, entity, camera), imported_draw(&world, entity, camera), "{camera}");
             }
             // The same through the loop's own archetype rows (their entities from the component query, which visits
             // the same archetypes in the same order).
-            cache.begin_frame();
+            kept.begin_frame_of(&world);
             let required = somnium_ecs::ComponentSet::from_ids(vec![ComponentId::of::<Transform>()]);
             let mut entities = world.entities_with::<Transform>();
             for archetype in world.query_archetypes(&required, &somnium_ecs::ComponentSet::empty()) {
                 for row in 0..archetype.len() {
                     let entity = entities.next().expect("one entity a row");
                     let expected = imported_draw(&world, entity, camera);
-                    assert_eq!(cache.draw_row(&world, archetype, row, entity, camera), expected, "{camera} row");
+                    assert_eq!(kept.draw_row(&world, archetype, row, entity, camera), expected, "{camera} row");
                 }
             }
             assert!(entities.next().is_none());

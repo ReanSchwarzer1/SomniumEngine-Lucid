@@ -2899,7 +2899,7 @@ impl GameApp for HelloGame {
             self.lods.update(ctx.world, draw_eye);
             renderer.profiler.cpu_end();
             renderer.profiler.cpu_begin("Shell draws");
-            self.imported_draws.begin_frame();
+            self.imported_draws.begin_frame_of(ctx.world);
 
             // Phase 11.5A-2: Use WorldTransform for rendering instead of Transform::to_matrix().
             let required = ComponentSet::from_ids(vec![

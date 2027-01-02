@@ -88,7 +88,7 @@ fn cached_loop(
     camera: Vec3,
     out: &mut Vec<(u32, Mat4, bool)>,
 ) {
-    draws.begin_frame();
+    draws.begin_frame_of(world);
     let required = ComponentSet::from_ids(vec![
         ComponentId::of::<WorldTransform>(),
         ComponentId::of::<MeshComponent>(),
