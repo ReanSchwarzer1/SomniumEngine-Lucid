@@ -52,6 +52,8 @@ struct AccumulateParams {
 @group(0) @binding(2) var history: texture_2d_array<f32>;
 @group(0) @binding(3) var gi_out: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(4) var<uniform> acc: AccumulateParams;
+/// Where each pixel's surface stood in the last picture, as now to then in uv (velocity.wgsl).
+@group(0) @binding(5) var velocity_tex: texture_2d<f32>;
 
 const SPECK_RATIO: f32 = 1.25;
 const FIREFLY_RATIO: f32 = 2.5;
@@ -125,6 +127,14 @@ fn one_plane(dist: f32, a: f32, b: f32) -> bool {
 /// each texel's history exactly on a texel: nothing is resampled, so nothing blurs however long the history.
 fn texel_pixel(g: vec2<i32>) -> vec2<f32> {
     return (vec2<f32>(g) + 0.5) * max(acc.scale, 1.0);
+}
+
+/// How far the surface a GI texel traced has come since the last picture, now to then in uv. For his own body: a swung blade
+/// was looked up at its own pixel, where the road had been, and one picture's rays stood on it as rust (2 Jan 2027).
+fn texel_moved(g: vec2<i32>) -> vec2<f32> {
+    let s = max(u32(acc.scale), 1u);
+    let traced = vec2<u32>(g) * s + vec2<u32>(acc.frame % s, (acc.frame / s) % s);
+    return textureLoad(velocity_tex, vec2<i32>(min(traced, textureDimensions(velocity_tex) - vec2<u32>(1u))), 0).xy;
 }
 
 /// This frame's rays from further round a place, on the same region and the same body: their sums and how many.
@@ -283,7 +293,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         let clip = acc.prev_view_proj * vec4<f32>(before, 1.0);
         let own = mine;
         if own || clip.w > 1.0e-4 {
-            let uv = select(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, texel_pixel(g) * acc.inv_resolution, own);
+            let uv = select(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, texel_pixel(g) * acc.inv_resolution + texel_moved(g), own);
             let expected = select(length(before), c.a, own);
             // In GI texels by the grid's step, not by `dims`: the grid rounds up, so its last texel overhangs.
             let at = uv / (acc.inv_resolution * max(acc.scale, 1.0)) - 0.5;

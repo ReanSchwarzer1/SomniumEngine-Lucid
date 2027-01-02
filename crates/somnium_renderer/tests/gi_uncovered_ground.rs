@@ -94,6 +94,22 @@ fn after_noise(turn: f32, aside: usize, noise: bool) -> (Vec<[f32; 4]>, Vec<[f32
     };
     let (light, sky) = (filled(&[&light]), filled(&[&sky]));
     let history = filled(&[&history[0], &history[1], &history[2]]);
+    // Where his hand came from, for each pixel of the picture; the road's motion is the eye's, which the shader knows.
+    let full = wgpu::Extent3d { width: W as u32 * 2, height: H as u32 * 2, depth_or_array_layers: 1 };
+    let slid = -(aside as f32) / W as f32;
+    let moved: Vec<[f32; 2]> = (0..4 * W * H).map(|i| [if hand(i % (2 * W) / 2, i / (2 * W) / 2, aside) { slid } else { 0.0 }, 0.0]).collect();
+    let velocity = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: full,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(full.width * 8), rows_per_image: Some(full.height) };
+    queue.write_texture(velocity.as_image_copy(), bytemuck::cast_slice(&moved), rows, full);
     let out = made(3, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC);
     let mut words: Vec<f32> = Vec::new();
     words.extend(now.inverse().to_cols_array());
@@ -129,6 +145,7 @@ fn after_noise(turn: f32, aside: usize, noise: bool) -> (Vec<[f32; 4]>, Vec<[f32
             gpu::view(2, &views[2]),
             gpu::view(3, &views[3]),
             wgpu::BindGroupEntry { binding: 4, resource: params.as_entire_binding() },
+            gpu::view(5, &velocity.create_view(&Default::default())),
         ],
     });
     let row = W * 8; // 1536, a multiple of 256
@@ -180,12 +197,15 @@ fn a_quick_turn_leaves_no_print_of_his_hand_on_the_road() {
 #[test]
 #[ignore = "Requires a graphics adapter; run for changes to gi_accumulate.wgsl"]
 fn a_frames_rays_leave_no_blotches_on_his_hand() {
-    let (light, _, _) = after_noise(0.0, 0, true);
-    let on: Vec<f32> = (0..W * H).filter(|i| hand(i % W, i / W, 0)).map(|i| light[i][0]).collect();
-    let mean = on.iter().sum::<f32>() / on.len() as f32;
-    let blotch = (on.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / on.len() as f32).sqrt() / mean;
-    println!("his hand: mean {mean:.3}, blotches {blotch:.4} of it");
-    assert!((mean - HAND[0]).abs() < 0.05 && blotch < BLOTCH, "mean {mean}, blotches {blotch}");
+    // Still, and swung by more than its own width in one picture.
+    for aside in [0, 41] {
+        let (light, _, _) = after_noise(0.0, aside, true);
+        let on: Vec<f32> = (0..W * H).filter(|i| hand(i % W, i / W, aside)).map(|i| light[i][0]).collect();
+        let mean = on.iter().sum::<f32>() / on.len() as f32;
+        let blotch = (on.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / on.len() as f32).sqrt() / mean;
+        println!("his hand, moved by {aside}: mean {mean:.3}, blotches {blotch:.4} of it");
+        assert!((mean - HAND[0]).abs() < 0.05 && blotch < BLOTCH, "moved by {aside}: mean {mean}, blotches {blotch}");
+    }
 }
 
 #[test]

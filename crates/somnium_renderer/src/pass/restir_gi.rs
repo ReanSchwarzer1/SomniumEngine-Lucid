@@ -521,6 +521,16 @@ impl RestirGiPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 16,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -695,6 +705,7 @@ impl RestirGiPass {
                     },
                     count: None,
                 },
+                loaded(5, wgpu::TextureViewDimension::D2),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -839,6 +850,7 @@ impl RestirGiPass {
         tlas: &wgpu::Tlas,
         depth: &wgpu::TextureView,
         vis: &wgpu::TextureView,
+        velocity: &wgpu::TextureView,
     ) {
         if self.bind.is_some() {
             return;
@@ -936,6 +948,10 @@ impl RestirGiPass {
                     binding: 15,
                     resource: wgpu::BindingResource::TextureView(before),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: wgpu::BindingResource::TextureView(velocity),
+                },
             ],
         }));
     }
@@ -992,6 +1008,8 @@ impl RestirGiPass {
         tlas: &wgpu::Tlas,
         depth_view: &wgpu::TextureView,
         vis_view: &wgpu::TextureView,
+        // This picture's (`pass/velocity.rs`), recorded before this pass.
+        velocity_view: &wgpu::TextureView,
         view_proj: glam::Mat4,
         // The same without the frame's jitter (camera-relative too), kept to find this frame's surfaces next frame.
         view_proj_unjittered: glam::Mat4,
@@ -1028,7 +1046,7 @@ impl RestirGiPass {
             self.history_valid = false;
             self.last_light = Some(light_key);
         }
-        self.ensure_bind(device, tlas, depth_view, vis_view);
+        self.ensure_bind(device, tlas, depth_view, vis_view, velocity_view);
         let (Some(initial), Some(spatial), Some(params), Some(bind)) = (
             self.initial.as_ref(),
             self.spatial.as_ref(),
@@ -1145,6 +1163,7 @@ impl RestirGiPass {
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(history) },
                         wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(result) },
                         wgpu::BindGroupEntry { binding: 4, resource: accumulate_params.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(velocity_view) },
                     ],
                 })
             });

@@ -189,6 +189,8 @@ const GI_EVERY: u32 = 1u;
 const GI_SETTLED: f32 = 32.0;
 /// Last frame's result (`gi_accumulate.wgsl`, layer 0: the bounce, and the camera distance it was traced at, 0: none).
 @group(1) @binding(15) var gi_before: texture_2d_array<f32>;
+/// Where each pixel's surface stood in the last picture, as now to then in uv (velocity.wgsl).
+@group(1) @binding(16) var velocity_tex: texture_2d<f32>;
 /// What was gathered at the place this texel's ray starts from: the bounce, and in alpha the share of the sky.
 var<private> gi_own_place: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);
 
@@ -664,7 +666,7 @@ fn gi_primary_surface(coord: vec2<i32>, dims: vec2<u32>) -> GiSurface {
 }
 
 /// The GI texel that showed this surface in the last picture; x below 0: none did. His own body goes where the eye
-/// goes and stood where it stands. Another thing at that place is told by its distance (the width of
+/// goes, and where its bones take it. Another thing at that place is told by its distance (the width of
 /// gi_accumulate.wgsl `same_region`: a crown's leaves lie at every depth).
 fn gi_texel_before(here: vec2<i32>, dims: vec2<u32>, pos: vec3<f32>, own: bool) -> vec2<i32> {
     let none = vec2<i32>(-1);
@@ -683,9 +685,13 @@ fn gi_texel_before(here: vec2<i32>, dims: vec2<u32>, pos: vec3<f32>, own: bool) 
         if any(abs(g - (vec2<f32>(here) + 0.5)) > vec2<f32>(0.75)) {
             at = vec2<i32>(floor(g));
         }
-        if any(at < vec2<i32>(0)) || any(at >= vec2<i32>(dims)) {
-            return none;
-        }
+    } else {
+        let full = textureDimensions(velocity_tex);
+        let moved = textureLoad(velocity_tex, gi_full_coord(vec2<u32>(here), full), 0).xy;
+        at = here + vec2<i32>(round(moved / (gi.inv_resolution * max(gi.scale, 1.0))));
+    }
+    if any(at < vec2<i32>(0)) || any(at >= vec2<i32>(dims)) {
+        return none;
     }
     let stood = textureLoad(gi_before, at, 0, 0).a;
     let far = length(before);

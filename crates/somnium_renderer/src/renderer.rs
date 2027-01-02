@@ -7370,6 +7370,7 @@ impl SomniumRenderer {
                     tlas,
                     &self.vis_pass.depth_view,
                     &self.vis_pass.view,
+                    self.velocity_pass.view(),
                     self.view_proj_rel,
                     self.view_proj_unjittered_rel,
                     self.camera_pos,
